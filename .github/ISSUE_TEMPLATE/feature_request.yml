@@ -1,0 +1,34 @@
+name: Feature request
+description: Suggest a new service, download option, or quality-of-life change
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+      description: Describe the problem or workflow you want FTA to support.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds you tried
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - New service / registry row
+        - Download format / quality / subtitles
+        - Queue / library / interface
+        - Automation (watchlists, subscriptions, DVR)
+        - Command line
+        - Docs / packaging
+        - Other
+  - type: checkboxes
+    id: safe
+    attributes:
+      label: Please confirm
+      options:
+        - label: This request does not ask to bundle binaries, bypass payment/authentication, or add telemetry.
+          required: true

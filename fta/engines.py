@@ -1,0 +1,610 @@
+"""Download engines: stock yt-dlp, N_m3u8DL-RE, direct HTTP, ffmpeg helpers."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from . import config
+from .model import MediaPlan, StreamVariant, ResolveError, DownloadError, DownloadCanceled
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+_BAD_STEM = re.compile(r'[\\/:*?"<>|]+')
+MEDIA_EXTS = (".mp4", ".mkv", ".webm", ".m4a", ".mp3", ".mov", ".ts")
+
+
+def safe_stem(text: str) -> str:
+    s = _BAD_STEM.sub(" ", (text or "").strip())
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    if s.lower().endswith(".mp4"):
+        s = s[:-4].strip()
+    return s[:120] or "video"
+
+
+def find_tool(name: str):
+    """Locate a helper binary: bundled bin/ first, then PATH."""
+    exe = name if name.lower().endswith(".exe") else name + ".exe"
+    b = config.bin_dir()
+    for pat in (exe, name):
+        p = b / pat
+        if p.is_file():
+            return str(p)
+    return shutil.which(name)
+
+
+def ytdlp_path():
+    return find_tool("yt-dlp")
+
+
+# ---------- active child-process registry -----------------------------------
+# Lets the app terminate engine processes on quit/cancel; also keeps track so
+# nothing is left running in the background after the window closes.
+
+_ACTIVE = set()
+_ACTIVE_LOCK = threading.Lock()
+
+
+def _register(p):
+    with _ACTIVE_LOCK:
+        _ACTIVE.add(p)
+    return p
+
+
+def _unregister(p):
+    if p is None:
+        return
+    with _ACTIVE_LOCK:
+        _ACTIVE.discard(p)
+
+
+def active_processes() -> list:
+    with _ACTIVE_LOCK:
+        return list(_ACTIVE)
+
+
+def _kill_tree(p):
+    """Kill |p| and any child processes it spawned."""
+    if p is None:
+        return
+    if os.name == "nt":
+        # PyInstaller one-file helpers (yt-dlp.exe, N_m3u8DL-RE.exe) run a
+        # child process that inherits stdout; killing only the launcher leaves
+        # the real worker running and keeps our stdout pipe open, which blocks
+        # cancellation until the download finishes.
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=CREATE_NO_WINDOW, timeout=10, check=False)
+        except Exception:
+            pass
+    try:
+        p.kill()
+    except Exception:
+        pass
+
+
+def terminate_all():
+    """Kill every child process the engines started (used when quitting)."""
+    for p in active_processes():
+        _kill_tree(p)
+
+
+def _start_cancel_watch(p, cancel_event):
+    """Kill |p| as soon as |cancel_event| is set (covers quiet phases where no
+    output arrives to check between lines)."""
+    if cancel_event is None:
+        return
+
+    def watch():
+        try:
+            while p.poll() is None:
+                if cancel_event.is_set():
+                    _kill_tree(p)
+                    return
+                time.sleep(0.15)
+        except Exception:
+            pass
+
+    threading.Thread(target=watch, name="fta-cancel-watch", daemon=True).start()
+
+
+def _run(cmd, timeout=None, env=None):
+    e = dict(os.environ)
+    e.setdefault("PYTHONIOENCODING", "utf-8")
+    if env:
+        e.update(env)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, env=e,
+                         creationflags=CREATE_NO_WINDOW, text=True,
+                         encoding="utf-8", errors="replace")
+    return _register(p)
+
+
+# ---------- yt-dlp extract -------------------------------------------------
+
+_PROTO_KIND = {
+    "m3u8": "hls", "m3u8_native": "hls", "http_dash_segments": "dash",
+    "dash": "dash", "http": "mp4", "https": "mp4", "rtmp": "page", "rtsp": "page",
+}
+
+
+def parse_ytdlp_info(info: dict, page_url: str = "") -> MediaPlan:
+    """Turn `yt-dlp -J` output into a MediaPlan."""
+    fmts = info.get("formats") or []
+    streams = []
+    saw_protected = False
+    for f in fmts:
+        url = f.get("url") or ""
+        if not url:
+            continue
+        if f.get("protocol") == "mhtml":
+            continue
+        if f.get("has_drm") or info.get("has_drm"):
+            saw_protected = True
+            continue
+        kind = _PROTO_KIND.get(f.get("protocol") or "", "mp4")
+        ext = f.get("ext") or ""
+        if ext in ("m3u8",):
+            kind = "hls"
+        elif ext == "mpd":
+            kind = "dash"
+        elif ext in ("mp4", "webm", "mkv", "mov") and kind == "mp4":
+            kind = "webm" if ext == "webm" else "mp4"
+        h = f.get("height")
+        quality = ("%dp" % h) if h else (f.get("format_note") or f.get("resolution") or "")
+        streams.append(StreamVariant(
+            url=url, kind=kind, quality=str(quality),
+            source="yt-dlp",
+            note=f.get("format_id") or "",
+            headers={"Referer": page_url} if page_url else {},
+        ))
+    if saw_protected and not streams:
+        raise ResolveError("Protected streams are not supported in this build.")
+    plan = MediaPlan(
+        title=(info.get("title") or "").strip(),
+        page_url=page_url or (info.get("webpage_url") or ""),
+        streams=streams,
+        subtitles=[s.get("url") for s in (info.get("subtitles") or {}).values() for s in s if s.get("url")],
+        poster=info.get("thumbnail") or "",
+        engine="yt-dlp",
+        auth="cookies" if (info.get("cookies") or False) else "none",
+        extra={
+            "extractor": info.get("extractor_key") or info.get("extractor") or "",
+            "ytdlp_url": page_url or info.get("webpage_url") or "",
+            "format_id": info.get("format_id") or "",
+            "uploader": info.get("uploader") or info.get("channel") or "",
+        },
+    )
+    # media length for display/provenance only - never a taping cap
+    dur = info.get("duration")
+    if isinstance(dur, (int, float)) and dur > 0:
+        plan.extra["duration"] = int(dur)
+    return plan
+
+
+def _relay_proxy(url: str):
+    try:
+        from . import relay
+        return relay.route_proxy_for_url(url)
+    except Exception:
+        return None
+
+
+def _safe_engine_creds(proxy, cookie_file, headers, log=None):
+    """Keep login cookies and auth headers off untrusted relays.
+
+    Trust must be carried on a relay.ProxyRoute chosen by the relay module.
+    Bare proxy strings (unknown/resolver-supplied) and free public relays are
+    untrusted and never receive cookies or auth headers."""
+    if not proxy:
+        return cookie_file, headers
+    try:
+        from . import relay
+        trusted = isinstance(proxy, relay.ProxyRoute) and proxy.trusted
+    except Exception:
+        trusted = False
+    if trusted:
+        return cookie_file, headers
+    if cookie_file and log:
+        log.warn("untrusted relay in use - cookies and auth headers are not sent through it")
+    if headers:
+        from . import net
+        headers = net.strip_credentials(headers) or None
+    return None, headers
+
+
+def ytdlp_extract(url: str, cookie_file=None, timeout=90, log=None, proxy=None) -> MediaPlan:
+    exe = ytdlp_path()
+    if not exe:
+        raise ResolveError("yt-dlp is not installed (run the Setup wizard or FTA.bat again)")
+    proxy = proxy or _relay_proxy(url)
+    cookie_file, _ = _safe_engine_creds(proxy, cookie_file, None, log)
+    cmd = [exe, "--ignore-config", "--no-warnings", "--no-playlist", "--dump-single-json",
+           "--skip-download", "--socket-timeout", "20", "--retries", "1"]
+    if cookie_file:
+        cmd += ["--cookies", str(cookie_file)]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    cmd += [url]
+    if log:
+        log.info("asking yt-dlp about %s" % url)
+    p = _run(cmd)
+    try:
+        try:
+            out, _ = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(p)
+            raise ResolveError("yt-dlp timed out reading the page")
+    finally:
+        _unregister(p)
+    if p.returncode != 0:
+        err = ""
+        for line in (out or "").splitlines():
+            if "ERROR" in line:
+                err = line.strip()
+        if "known to use DRM" in err or "known to use DRM" in (out or ""):
+            raise ResolveError("Protected streams are not supported in this build.")
+        raise ResolveError(err[:300] or "yt-dlp could not read this link")
+    try:
+        start = out.find("{")
+        info = json.loads(out[start:])
+    except ValueError as ex:
+        raise ResolveError("yt-dlp returned unexpected output: %s" % ex)
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = info["entries"][0] or info
+    plan = parse_ytdlp_info(info, page_url=url)
+    # keep the raw extractor JSON so the download step can reuse it
+    # (--load-info-json) instead of extracting the page a second time
+    try:
+        plan.extra["ytdlp_info"] = out[start:].strip()
+    except Exception:
+        pass
+    return plan
+
+
+# ---------- yt-dlp download ------------------------------------------------
+
+_PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+_SPEED_RE = re.compile(r"\bat\s+([0-9.]+\s*[KMGT]?i?B/s)")
+_ETA_RE = re.compile(r"\bETA\s+([0-9]+:[0-9]+(?::[0-9]+)?)")
+
+
+def _emit(cb, kind, **data):
+    if cb:
+        try:
+            cb(kind, data)
+        except Exception:
+            pass
+
+
+def _media_snapshot(outdir: Path) -> dict:
+    """{name: (mtime_ns, size)} for media files already in outdir."""
+    snap = {}
+    try:
+        for c in Path(outdir).iterdir():
+            if c.is_file() and c.suffix.lower() in MEDIA_EXTS:
+                try:
+                    st = c.stat()
+                    snap[c.name] = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return snap
+
+
+def ytdlp_playlist_entries(url: str, cookie_file=None, proxy=None, timeout=90,
+                           limit=500, log=None) -> dict:
+    """Expand a playlist / channel link into its items:
+    {'title': ..., 'entries': [{'title', 'url'}]} (flat, nothing downloaded)."""
+    exe = ytdlp_path()
+    if not exe:
+        raise ResolveError("yt-dlp is not installed (run the Setup wizard or FTA.bat again)")
+    cookie_file, _ = _safe_engine_creds(proxy, cookie_file, None, log)
+    cmd = [exe, "--ignore-config", "--no-warnings", "--yes-playlist", "--flat-playlist",
+           "--dump-single-json", "--skip-download", "--socket-timeout", "20", "--retries", "1"]
+    if cookie_file:
+        cmd += ["--cookies", str(cookie_file)]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    cmd += [url]
+    if log:
+        log.info("asking yt-dlp to list the playlist %s" % url[:100])
+    p = _run(cmd)
+    try:
+        try:
+            out, _ = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(p)
+            raise ResolveError("yt-dlp timed out listing the playlist")
+    finally:
+        _unregister(p)
+    if p.returncode != 0:
+        err = ""
+        for line in (out or "").splitlines():
+            if "ERROR" in line:
+                err = line.strip()
+        raise ResolveError(err[:300] or "yt-dlp could not list that playlist")
+    try:
+        info = json.loads(out[out.find("{"):])
+    except ValueError as ex:
+        raise ResolveError("yt-dlp returned unexpected playlist output: %s" % ex)
+    entries = []
+    ext = (info.get("extractor_key") or info.get("extractor") or "").lower()
+    for e in info.get("entries") or []:
+        if not isinstance(e, dict):
+            continue
+        u = e.get("url") or e.get("webpage_url") or ""
+        if not str(u).startswith("http"):
+            vid = e.get("id")
+            if vid and "youtube" in ext:
+                u = "https://www.youtube.com/watch?v=" + str(vid)
+            else:
+                continue
+        entries.append({"title": str(e.get("title") or u)[:200], "url": str(u)})
+        if len(entries) >= limit:
+            break
+    return {"title": info.get("title") or "", "entries": entries}
+
+
+def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
+                   cookie_file=None, fmt=None, headers=None, write_subs=True,
+                   progress=None, log=None, extra_args=None, timeout=None,
+                   proxy=None, embed_subs=True, archive_metadata=True,
+                   duration=None, sub_langs="en.*,en", container=None,
+                   sub_mode="embed", audio_lang="", audio_codec="",
+                   threads=0, info_json=None, cancel_event=None,
+                   rate_limit_kbps=0) -> list:
+    exe = ytdlp_path()
+    if not exe:
+        raise DownloadError("yt-dlp is not installed")
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    proxy = proxy or _relay_proxy(url)
+    cookie_file, headers = _safe_engine_creds(proxy, cookie_file, headers, log)
+    cmd = [exe, "--ignore-config", "--newline", "--no-warnings", "--no-playlist",
+           "--ignore-errors",
+           "-o", str(outdir / name), "--print", "after_move:filepath"]
+    ffb = find_tool("ffmpeg")
+    if ffb:
+        # don't depend on PATH: point yt-dlp at our bundled ffmpeg directly
+        cmd += ["--ffmpeg-location", ffb]
+    if fmt:
+        cmd += ["-f", fmt]
+    if container in ("mp4", "mkv"):
+        cmd += ["--merge-output-format", container]
+    if threads and int(threads) > 1:
+        # fast mode: fetch fragments concurrently
+        cmd += ["-N", str(int(threads))]
+    try:
+        rate = int(rate_limit_kbps or 0)
+    except (TypeError, ValueError):
+        rate = 0
+    if rate > 0:
+        cmd += ["--limit-rate", "%dK" % rate]
+    sort = []
+    if audio_lang:
+        sort.append("lang:%s" % audio_lang)
+    if audio_codec:
+        sort.append("acodec:%s" % audio_codec)
+    if sort:
+        cmd += ["-S", ",".join(sort)]
+    if cookie_file:
+        cmd += ["--cookies", str(cookie_file)]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    # A duration-capped live recording can't finish a live subtitle playlist;
+    # yt-dlp would leave a separate ffmpeg stuck on it after the media ends.
+    want_subs = sub_mode != "none" and write_subs and not duration
+    if want_subs:
+        cmd += ["--write-subs", "--write-auto-subs", "--sub-langs",
+                str(sub_langs or "en.*,en")]
+        if ffb:
+            # always convert to SRT; embed only when the mode asks for it
+            cmd += ["--convert-subs", "srt"]
+            if sub_mode == "embed":
+                cmd += ["--embed-subs"]
+    if headers:
+        for k, v in headers.items():
+            cmd += ["--add-header", "%s: %s" % (k, v)]
+    if duration:
+        # cap the recording (live taping); ffmpeg needs to be the downloader
+        cmd += ["--downloader", "ffmpeg",
+                "--downloader-args", "ffmpeg_i:-t %d" % int(duration)]
+    if archive_metadata:
+        cmd += ["--write-info-json", "--write-thumbnail"]
+        if ffb:
+            cmd += ["--embed-metadata"]
+    if extra_args:
+        cmd += list(extra_args)
+    info_file = None
+    if info_json:
+        # reuse the resolve step's extractor output instead of extracting again
+        try:
+            fd, info_file = tempfile.mkstemp(prefix="fta-", suffix=".info.json",
+                                             dir=str(outdir))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(info_json)
+            cmd += ["--load-info-json", info_file]
+        except OSError:
+            info_file = None
+            cmd += [url]
+    else:
+        cmd += [url]
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCanceled("download canceled")
+    before = _media_snapshot(outdir)
+    if log:
+        log.info("yt-dlp downloading %s" % url[:120])
+    p = _run(cmd)
+    files = []
+    last_emit = 0.0
+    buf = []
+    try:
+        _start_cancel_watch(p, cancel_event)
+        try:
+            for line in p.stdout:
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCanceled("download canceled")
+                buf.append(line)
+                m = _PROGRESS_RE.search(line)
+                if m:
+                    now = time.time()
+                    if now - last_emit > 0.4:
+                        last_emit = now
+                        sp = _SPEED_RE.search(line)
+                        et = _ETA_RE.search(line)
+                        _emit(progress, "progress", percent=float(m.group(1)),
+                              speed=sp.group(1) if sp else "",
+                              eta=et.group(1) if et else "")
+                elif line.startswith(outdir_str(outdir)) or (
+                        len(line) > 3 and line[1:3] == ":\\" and Path(line).exists()):
+                    files.append(line)
+            p.wait(timeout=timeout)
+        except Exception:
+            _kill_tree(p)
+            raise
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCanceled("download canceled")
+    finally:
+        _unregister(p)
+        if info_file:
+            try:
+                os.unlink(info_file)
+            except OSError:
+                pass
+    # the --print after_move:filepath line is the final path; fall back to files
+    # that appeared/changed during THIS run (never a pre-existing old media file)
+    seen = []
+    for line in buf:
+        if line.startswith(outdir_str(outdir)) and Path(line).is_file():
+            seen.append(line)
+    for f in files:
+        if f not in seen:
+            seen.append(f)
+    seen = [f for f in seen if Path(f).is_file()
+            and Path(f).suffix.lower() in MEDIA_EXTS]
+    if not seen:
+        after = _media_snapshot(outdir)
+        fresh = [name_ for name_, sig in after.items() if before.get(name_) != sig]
+        cands = sorted((outdir / n for n in fresh), key=lambda x: x.stat().st_mtime,
+                       reverse=True)
+        if cands:
+            seen = [str(cands[0])]
+    if p.returncode != 0:
+        err = ""
+        for line in buf:
+            if "ERROR" in line:
+                err = line
+        # sidecars/subtitles can fail (rate limits, dead tracks) without the
+        # media being lost - only fatal when nothing was produced
+        if seen:
+            if log:
+                log.warn("yt-dlp finished with an error but the media file is "
+                         "there: %s" % err[:200])
+        else:
+            raise DownloadError("yt-dlp failed: %s" % (err[:300] or ("exit %s" % p.returncode)))
+    _emit(progress, "progress", percent=100.0)
+    return seen
+
+
+def outdir_str(outdir: Path) -> str:
+    return str(Path(outdir).resolve())
+
+
+# ---------- N_m3u8DL-RE ----------------------------------------------------
+
+def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None,
+                     progress=None, log=None, timeout=None, extra_args=None,
+                     proxy=None, live_limit=None, cancel_event=None) -> str:
+    exe = find_tool("N_m3u8DL-RE")
+    if not exe:
+        raise DownloadError("N_m3u8DL-RE is not installed")
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    cmd = [exe, url, "--save-dir", str(outdir), "--save-name", name,
+           "--mux-after-done", "format=mp4", "--auto-select",
+           "--select-video", "best", "--select-audio", "best",
+           "--no-log"]
+    if live_limit:
+        cmd += ["--live-record-limit", "%02d:%02d:%02d"
+                % (int(live_limit) // 3600, (int(live_limit) % 3600) // 60,
+                   int(live_limit) % 60)]
+    if proxy:
+        cmd += ["--custom-proxy", proxy]
+    _cookie, headers = _safe_engine_creds(proxy, None, headers, log)
+    for k, v in (headers or {}).items():
+        cmd += ["-H", "%s: %s" % (k, v)]
+    if extra_args:
+        cmd += list(extra_args)
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCanceled("download canceled")
+    if log:
+        log.info("stream engine fetching %s" % name)
+    p = _run(cmd)
+    buf = []
+    try:
+        _start_cancel_watch(p, cancel_event)
+        try:
+            for line in p.stdout:
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCanceled("download canceled")
+                buf.append(line)
+                m = re.search(r"(\d+(?:\.\d+)?)%", line)
+                if m:
+                    _emit(progress, "progress", percent=float(m.group(1)))
+            p.wait(timeout=timeout)
+        except Exception:
+            _kill_tree(p)
+            raise
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCanceled("download canceled")
+    finally:
+        _unregister(p)
+    if p.returncode != 0:
+        raise DownloadError("stream engine failed: %s" % (" | ".join(buf[-3:])[:300] or ("exit %s" % p.returncode)))
+    _emit(progress, "progress", percent=100.0)
+    # prefix match (never a glob pattern: titles legitimately contain [brackets])
+    cands = []
+    try:
+        for c in outdir.iterdir():
+            if (c.is_file() and c.name.startswith(name)
+                    and c.suffix.lower() in (".mp4", ".mkv", ".ts", ".m4a")):
+                cands.append(c)
+    except OSError:
+        cands = []
+    cands.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+    if cands:
+        return str(cands[0])
+    raise DownloadError("stream engine finished but produced no media file")
+
+
+# ---------- stream proof ---------------------------------------------------
+
+def proof_manifest(media_url: str, headers=None, log=None, timeout=15) -> str:
+    """Fetch the first bytes of a manifest; verify it starts with #EXTM3U.
+    Returns the text or raises ResolveError."""
+    from . import net
+    try:
+        raw = net.fetch_bytes(media_url, headers=headers, timeout=timeout, max_bytes=4096)
+    except Exception as ex:
+        raise ResolveError("the stream did not answer (%s)" % str(ex)[:80])
+    text = raw.decode("utf-8", "replace").lstrip("\ufeff")
+    if not text.startswith("#EXTM3U"):
+        raise ResolveError("the stream answer was not a playlist")
+    if log:
+        log.info("stream check ok (%d bytes)" % len(raw))
+    return text

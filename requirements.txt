@@ -1,0 +1,5 @@
+# FTA runtime Python libraries (installed into libs/ on first run by fta.bootstrap).
+# Kept out of the repository/zip: scripts only, no binaries.
+requests>=2.32.5
+pycryptodome>=3.23.0
+PySocks>=1.7.1

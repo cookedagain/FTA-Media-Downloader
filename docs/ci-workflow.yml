@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install test tooling
+        run: python -m pip install --disable-pip-version-check pyflakes -r requirements.txt
+
+      - name: Static checks (pyflakes)
+        run: python -m pyflakes fta fta_app.py tests tools
+
+      - name: Unit tests
+        run: python -X utf8 -m unittest tests.test_fta
+
+      - name: GUI smoke (headless, throwaway FTA_HOME)
+        shell: pwsh
+        run: |
+          $env:FTA_HOME = Join-Path $env:RUNNER_TEMP "fta-ci-home"
+          python -X utf8 tools/gui_smoke.py
+
+      - name: Build and verify release zip
+        run: python -X utf8 tools/make_release.py
+
+      - name: Release zip smoke
+        run: python -X utf8 tools/smoke_release.py

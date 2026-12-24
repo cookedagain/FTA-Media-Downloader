@@ -1,0 +1,1165 @@
+"""FTA - Media Downloader command line: `python -m fta.cli <command>`.
+
+Commands:
+  probe URL                  inspect what FTA resolves for a link
+  get URL                    resolve and download (see --help for flags)
+  batch FILE                 download a list of URLs (one per line, - for stdin)
+  services                   list or check the service registry
+  find <title>               title search (TVmaze, registry, local library)
+  verify | repair | organize | dupes   library maintenance
+  sub ...                    RSS/Atom/podcast/playlist subscriptions
+  watch ...                  watchlists for show pages
+  dvr ...                    scheduled live recordings
+  archive ...                Internet Archive search and Wayback lookups
+  cookies ...                per-service browser session cookies
+  relay ...                  region relays and routing
+  backup | restore | log     settings backup, restore and log export
+  update | doctor            engine updates, release check and diagnostics
+  completion SHELL           print a bash completion script
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import sys
+
+from . import VERSION, config, pipeline, registry, relay
+from .model import FtaError
+
+
+def _utf8_out():
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def cmd_probe(args):
+    url = args.url
+    svc = registry.match(url)
+    print("service:", (svc.name + " (" + svc.id + ", " + ",".join(svc.regions) + ")") if svc else "unmatched")
+    log = config.log("probe")
+    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    try:
+        plan = pipeline.resolve(url, log=log)
+    except FtaError as ex:
+        print("result: NOT RESOLVED -", ex)
+        return 2
+    print("title:", plan.title or "(untitled)")
+    print("engine:", plan.engine, "| notes:", plan.notes or "-")
+    for s in plan.streams[:12]:
+        print("  stream: %-5s %-8s %s  [%s]" % (s.kind, s.quality, s.url[:110], s.source))
+    print("streams total:", len(plan.streams))
+    eps = plan.extra.get("episodes") or []
+    if eps:
+        print("episodes: %d" % len(eps))
+        for e in eps[:15]:
+            print("  ep:", (e.get("url") if isinstance(e, dict) else e)[:120])
+    return 0
+
+
+def _dl_opts(args):
+    """Download option overrides from the CLI flags (None = use settings)."""
+    opts = {}
+    q = getattr(args, "quality", None)
+    if q:
+        opts["quality"] = q
+    cont = getattr(args, "container", None)
+    if cont is not None:
+        opts["container"] = "" if cont == "auto" else cont
+    af = getattr(args, "audio_format", None)
+    if af:
+        opts["audio_format"] = af
+    ac = getattr(args, "audio_codec", None)
+    if ac is not None:
+        opts["audio_track"] = "" if ac == "auto" else ac
+    al = getattr(args, "audio_lang", None)
+    if al is not None:
+        opts["audio_lang"] = al
+    sub = getattr(args, "subs", None)
+    if sub:
+        opts["subtitle_mode"] = sub
+    sl = getattr(args, "sub_langs", None)
+    if sl:
+        opts["subtitle_langs"] = sl
+    th = getattr(args, "threads", None)
+    if th is not None:
+        opts["threads"] = int(th)
+    rl = getattr(args, "rate_limit", None)
+    if rl is not None:
+        opts["rate_limit_kbps"] = max(0, int(rl))
+    return opts
+
+
+def _add_download_opts(p):
+    p.add_argument("--quality", choices=["best", "2160p", "1080p", "720p", "480p"],
+                   default=None)
+    p.add_argument("--container", choices=["auto", "mp4", "mkv"], default=None)
+    p.add_argument("--audio-format", dest="audio_format",
+                   choices=["mp3", "m4a", "flac", "opus", "vorbis", "wav"],
+                   default=None)
+    p.add_argument("--audio-codec", dest="audio_codec",
+                   choices=["auto", "ec-3", "ac-3", "aac", "opus"], default=None)
+    p.add_argument("--audio-lang", dest="audio_lang", default=None)
+    p.add_argument("--subs", choices=["embed", "srt", "none"], default=None,
+                   help="subtitle handling: embed, separate srt files, or none")
+    p.add_argument("--sub-langs", dest="sub_langs", default=None,
+                   help="subtitle language pattern, e.g. en.*,en or en,fr")
+    p.add_argument("--threads", type=int, default=None,
+                   help="concurrent fragment downloads (0/1 = off)")
+    p.add_argument("--rate-limit", dest="rate_limit", type=int, default=None,
+                   help="bandwidth cap in KB/s for yt-dlp (0 = unlimited)")
+
+
+def cmd_completion(args):
+    commands = ("probe get batch services find verify repair organize dupes sub watch "
+                "dvr archive cookies relay backup restore log "
+                "update doctor completion")
+    shell = args.shell
+    if shell == "bash":
+        print("# fta bash completion: source this file or put it in /etc/bash_completion.d")
+        print("_fta_complete() {")
+        print("  local cur=\"${COMP_WORDS[COMP_CWORD]}\"")
+        print("  if [ $COMP_CWORD -eq 1 ]; then")
+        print("    COMPREPLY=( $(compgen -W \"%s\" -- \"$cur\") )" % commands)
+        print("    return 0")
+        print("  fi")
+        print("  case \"${COMP_WORDS[1]}\" in")
+        print("    get|batch) COMPREPLY=( $(compgen -W \"--out --audio --quality "
+              "--container --audio-format --audio-codec --audio-lang --subs "
+              "--sub-langs --threads --rate-limit --hook --archive\" -- \"$cur\") ) ;;")
+        print("  esac")
+        print("}")
+        print("complete -F _fta_complete fta")
+        return 0
+    return 1
+
+
+def cmd_get(args):
+    log = config.log("cli")
+    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    opts = _dl_opts(args)
+    try:
+        plan = pipeline.resolve(args.url, log=log)
+        print("title:", plan.title or "(untitled)")
+        eps = plan.extra.get("episodes") or []
+        if eps and not plan.streams:
+            # a show/playlist link resolves to an episode list: download each
+            print("show/playlist: %d episode(s) - downloading all" % len(eps))
+            files, fails = [], 0
+            for j, ep in enumerate(eps, 1):
+                u = ep.get("url") if isinstance(ep, dict) else ep
+                label = (ep.get("title") if isinstance(ep, dict) else "") or str(u)[:70]
+                try:
+                    p2 = pipeline.resolve(u, log=log)
+                    r2 = pipeline.download(
+                        p2, outdir=args.out, log=log, progress=lambda kind, d: None,
+                        audio_only=bool(getattr(args, "audio", False)),
+                        post_hook=(args.hook or None),
+                        duration=int(getattr(args, "duration", 0) or 0),
+                        archive_mode=(True if getattr(args, "archive", False) else None),
+                        **opts)
+                    got = r2.get("files", []) if isinstance(r2, dict) else []
+                    files.extend(got)
+                    print("  [%d/%d] %s -> %s" % (j, len(eps), label[:60],
+                                                  ", ".join(got) or "(nothing)"))
+                except Exception as ex:
+                    fails += 1
+                    print("  [%d/%d] failed: %s" % (j, len(eps), ex))
+            print("saved:", ", ".join(files) or "(nothing)")
+            if fails:
+                print("%d episode(s) failed" % fails)
+            return 0 if files else 1
+        res = pipeline.download(plan, outdir=args.out, log=log,
+                                progress=lambda kind, d: None,
+                                audio_only=bool(getattr(args, "audio", False)),
+                                post_hook=(args.hook or None),
+                                duration=int(getattr(args, "duration", 0) or 0),
+                                archive_mode=(True if getattr(args, "archive", False) else None),
+                                **opts)
+    except FtaError as ex:
+        print("failed:", ex)
+        return 2
+    print("saved:", ", ".join(res.get("files", [])) or "(nothing)")
+    return 0 if res.get("files") else 1
+
+
+def cmd_services(args):
+    svcs = registry.all_services()
+    if args.region:
+        svcs = [s for s in svcs if args.region.lower() in [r.lower() for r in s.regions]]
+    if args.status:
+        want = args.status.lower()
+        svcs = [s for s in svcs if s.status == want]
+    if getattr(args, "check", False):
+        from . import health
+        n = len(svcs)
+        print("checking %d service%s..." % (n, "" if n == 1 else "s"))
+        last = [0]
+
+        def prog(_r, done, total):
+            if done - last[0] >= 50 or done == total:
+                last[0] = done
+                print("  %d/%d" % (done, total))
+        res = health.sweep(svcs, workers=int(args.workers or 8), progress=prog)
+        counts = health.summary(res)
+        print("verdicts: " + (", ".join("%s=%d" % kv for kv in sorted(counts.items()))
+                              or "none"))
+        for r in sorted(res, key=lambda x: (x["verdict"] != "dead", x["verdict"] != "blocked")):
+            if r["verdict"] in ("dead", "blocked"):
+                print("  %-8s %-12s %s" % (r["verdict"], r["id"], r.get("detail", "")[:60]))
+        return 0
+    for s in sorted(svcs, key=lambda x: (x.regions[0] if x.regions else "", x.name.lower())):
+        st = " [%s]" % s.status if s.status else ""
+        print("%-24s %-4s %-6s %-8s %s%s" % (s.name, ",".join(s.regions), s.category,
+                                             s.access, s.id, st))
+    print(len(svcs), "services")
+    return 0
+
+
+def cmd_relay(args):
+    action = args.action
+    if action == "add":
+        relay.add_relay(args.id, args.region, args.url, note=args.note or "")
+        print("relay %s (%s) saved" % (args.id, args.region.upper()))
+        return 0
+    if action == "remove":
+        print("removed" if relay.remove_relay(args.id) else "no relay named " + args.id)
+        return 0
+    if action == "route":
+        service = args.service or args.id
+        relay_id = args.relay_id or args.region or "none"
+        relay.set_route(service, None if relay_id in ("", "none") else relay_id)
+        print("route %s -> %s" % (service, relay_id or "direct"))
+        return 0
+    if action == "free":
+        from . import freeproxy
+        region = (args.id or args.region or "UK")
+        res = freeproxy.scan(region)
+        total = 0
+        for code, rows in res.items():
+            print("free relays for %s: %d working" % (code, len(rows)))
+            for r in rows[:10]:
+                print("  %-4s %.1fs %s" % (r.get("country"), r.get("latency", 0.0), r.get("url")))
+            total += len(rows)
+        return 0 if total else 1
+    if action == "list":
+        rows = relay.load_relays()
+        if not rows:
+            print("no relays saved. add one: fta relay add uk1 UK http://user:pass@host:port")
+        for r in rows:
+            print("%-10s %-4s %s  %s" % (r.get("id"), r.get("region"),
+                                          relay.mask_proxy(r.get("url")), r.get("note", "")))
+        routes = relay.load_routes()
+        for sid, rid in sorted(routes.items()):
+            print("route:", sid, "->", rid)
+        try:
+            from . import freeproxy
+            cache = freeproxy.load_cache()
+            for code, entry in sorted(cache.items()):
+                n = len(entry.get("proxies") or [])
+                age = int((__import__("time").time() - float(entry.get("checked") or 0)) // 60)
+                print("free pool %s: %d working (checked %d min ago)" % (code, n, age))
+        except Exception:
+            pass
+        return 0
+    if action == "check":
+        rows = relay.load_relays()
+        if args.id:
+            rows = [r for r in rows if r.get("id") == args.id]
+        if not rows:
+            print("no relay to check")
+            return 1
+        bad = 0
+        for r in rows:
+            try:
+                info = relay.check_relay(r["url"])
+                ok = info["country"].upper() == str(r.get("region") or "").upper()
+                print("%-10s exits in %s (%s) %s" % (
+                    r.get("id"), info["country"] or "?", info["ip"],
+                    "OK" if ok else "expected " + str(r.get("region"))))
+                if not ok:
+                    bad += 1
+            except Exception as ex:
+                print("%-10s FAILED: %s" % (r.get("id"), str(ex)[:120]))
+                bad += 1
+        return 1 if bad else 0
+    if action in ("speed", "bench"):
+        target = (args.id or args.region or "").strip()
+        rows = relay.load_relays()
+        is_id = any(r.get("id") == target for r in rows)
+        log = config.log("relay")
+        log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+        res = relay.benchmark_relays(relay_id=target if is_id else "",
+                                     region="" if is_id else target, log=log)
+        if not res:
+            print("no relays to test" + ((" for " + target) if target else ""))
+            return 1
+        for r in res:
+            print("%-10s %-4s %-8s %6.2fs  %s  %s%s" % (
+                r.get("id"), r.get("region"), r.get("country") or "-",
+                float(r.get("latency") or 0), relay.mask_proxy(r.get("url")),
+                r.get("ip") or "", ("  FAILED: " + r["error"]) if r.get("error") else ""))
+        return 0 if any(r.get("ok") for r in res) else 1
+    if action == "best":
+        region = (args.id or args.region or "").strip().upper()
+        if not region:
+            print("usage: fta relay best REGION [--service SERVICE]")
+            return 2
+        log = config.log("relay")
+        log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+        best = relay.pick_fastest(region, log=log)
+        if not best:
+            print("no working relays for %s - add one: fta relay add <id> %s <url>, "
+                  "or cache free relays: fta relay free %s" % (region, region, region))
+            return 1
+        print("fastest %s relay for %s: %s  %.2fs  %s%s" % (
+            best["kind"], region, relay.mask_proxy(best["url"]),
+            float(best.get("latency") or 0),
+            best.get("country") or "",
+            ("  id=" + best["id"]) if best.get("id") else ""))
+        if args.service:
+            if best["kind"] == "user":
+                relay.set_route(args.service, best["id"])
+                print("route %s -> %s" % (args.service, best["id"]))
+            else:
+                print("note: free relays are chosen automatically by region; "
+                      "add a user relay to pin a route")
+        return 0
+    print("usage: fta relay add|list|check|remove|route|free|speed|best")
+    return 1
+
+
+def cmd_batch(args):
+    """Download a list of URLs (file: one per line, # comments ok; or - for stdin)."""
+    from pathlib import Path
+    log = config.log("cli")
+    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    src = args.file
+    try:
+        if src == "-":
+            lines = sys.stdin.read().splitlines()
+        else:
+            lines = Path(src).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as ex:
+        print("couldn't read %s (%s)" % (src, ex))
+        return 2
+    urls = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+    if not urls:
+        print("no URLs in", src)
+        return 2
+    print("batch: %d URL(s)" % len(urls))
+    ok = fail = 0
+    audio = True if args.audio else None
+    hook = args.hook or None
+    arch = True if getattr(args, "archive", False) else None
+    opts = _dl_opts(args)
+    for i, u in enumerate(urls, 1):
+        print("[%d/%d] %s" % (i, len(urls), u[:110]))
+        try:
+            plan = pipeline.resolve(u, log=log)
+            eps = plan.extra.get("episodes") or []
+            if eps and not plan.streams:
+                print("  (%d episodes - expanding)" % len(eps))
+                for j, ep in enumerate(eps, 1):
+                    eu = ep.get("url") if isinstance(ep, dict) else ep
+                    try:
+                        p2 = pipeline.resolve(eu, log=log)
+                        r = pipeline.download(p2, outdir=args.out, log=log,
+                                              progress=lambda *a: None, audio_only=audio,
+                                              post_hook=hook, archive_mode=arch,
+                                              **opts)
+                        print("  ep %d/%d -> %s" % (j, len(eps),
+                                                    ", ".join(r.get("files", [])) or "(nothing)"))
+                        ok += 1
+                    except Exception as ex:
+                        print("  ep %d ERROR: %s" % (j, ex))
+                        fail += 1
+                continue
+            res = pipeline.download(plan, outdir=args.out, log=log,
+                                    progress=lambda *a: None, audio_only=audio,
+                                    post_hook=hook, archive_mode=arch,
+                                    **opts)
+            print("  saved:", ", ".join(res.get("files", [])) or "(nothing)")
+            ok += 1
+        except Exception as ex:
+            print("  ERROR:", ex)
+            fail += 1
+    print("batch done: %d ok, %d failed" % (ok, fail))
+    return 0 if fail == 0 else 1
+
+
+def cmd_cookies(args):
+    from . import cookies as ck
+    action = args.action
+    if action == "list":
+        rows = ck.status()
+        if not rows:
+            print("no cookie files saved (config/cookies/<service-id>.txt)")
+        for r in rows:
+            print("%-16s %-24s %3d cookies  %s" % (r["service"], r["name"], r["cookies"], r["path"]))
+        return 0
+    if action == "remove":
+        print("removed" if ck.remove(args.service or "") else "no cookie file for " + str(args.service))
+        return 0
+    if action == "check":
+        if not args.service:
+            print("usage: fta cookies check <service-id>")
+            return 2
+        res = ck.check(args.service)
+        print(res["message"])
+        return 0 if res.get("ok") else 2
+    if action == "from-browser":
+        if not args.service:
+            print("usage: fta cookies from-browser <service-id> "
+                  "[--browser firefox|waterfox|librewolf|palemoon|chrome|edge|"
+                  "brave|opera|vivaldi|chromium]")
+            return 2
+        from . import browsers as br
+        want = [args.browser] if args.browser else None
+        res = br.import_from_browser(args.service, browsers=want)
+        if not res.get("ok"):
+            print("failed:", res.get("error"))
+            return 2
+        by = ", ".join("%s: %d" % (k, v) for k, v in (res.get("by_browser") or {}).items())
+        print("imported %d cookie(s) for %s from %s -> %s" % (
+            res["written"], res.get("service"), by or "browser", res["path"]))
+        return 0
+    if action == "import":
+        if not args.service or not args.value:
+            print("usage: fta cookies import SERVICE FILE-OR-TEXT [--domain HOST]")
+            return 2
+        from pathlib import Path
+        p = Path(args.value)
+        if p.is_file():
+            res = ck.import_file(args.service, p, domain=args.domain or "")
+        else:
+            res = ck.import_text(args.service, args.value, domain=args.domain or "")
+        if not res.get("ok"):
+            print("failed:", res.get("error"))
+            return 2
+        print("imported %d cookie(s) for %s (%s) -> %s" % (
+            res["written"], res.get("service"), args.service, res["path"]))
+        return 0
+    print("usage: fta cookies list|import|remove|check|from-browser")
+    return 1
+
+
+def cmd_watch(args):
+    from . import watch
+    action = args.action or "list"
+    if action == "add":
+        if not args.target:
+            print("usage: fta watch add <show-url> [--backlog]")
+            return 2
+        item = watch.add(args.target, backlog=bool(args.backlog),
+                         log=config.log("watch"))
+        print("watching %s (%s) - %d episode%s on record" % (
+            item["title"], item["id"],
+            len(item["episodes"]), "" if len(item["episodes"]) == 1 else "s"))
+        return 0
+    if action == "remove":
+        print("removed" if watch.remove(args.target) else "no watch item " + str(args.target))
+        return 0
+    if action == "check":
+        wlog = config.log("watch")
+
+        def wdl(url):
+            plan = pipeline.resolve(url, log=wlog)
+            return pipeline.download(plan, log=wlog)
+
+        res = watch.check_all(download=wdl, log=wlog)
+        new = sum(r.get("new", 0) for r in res if r.get("ok"))
+        fails = sum(1 for r in res if not r.get("ok"))
+        for r in res:
+            if not r.get("ok"):
+                print("  %-32s check failed (%s)" % (r.get("item", "?"), r.get("error", "")))
+            elif r.get("new"):
+                tail = (" (%d file(s))" % len(r.get("files") or [])) if r.get("files") else ""
+                print("  %-32s %d new episode(s) downloaded%s" % (
+                    r["item"], r["new"], tail))
+            else:
+                print("  %-32s no new episodes" % r["item"])
+        print("checked %d watch item(s): %d new episode(s)%s" % (
+            len(res), new, ", %d failed" % fails if fails else ""))
+        return 0 if not fails else 1
+    rows = watch.load()
+    if not rows:
+        print("not watching anything yet (add: fta watch add <show-url>)")
+    for it in rows:
+        print("%-10s %-36s %3d episode(s)  %s" % (
+            it["id"], it["title"][:36], len(it.get("episodes") or []), it["url"]))
+    return 0
+
+
+def cmd_backup(args):
+    from . import backup
+    try:
+        res = backup.create_backup(args.out or None)
+    except Exception as ex:
+        print("backup failed:", ex)
+        return 1
+    print("backup saved: %s (%d files, %d bytes)" % (
+        res["path"], len(res["files"]), res["size"]))
+    for f in res["files"]:
+        print("  " + f)
+    return 0
+
+
+def cmd_restore(args):
+    from . import backup
+    try:
+        res = backup.restore_backup(args.file, dry_run=bool(args.dry_run))
+    except Exception as ex:
+        print("restore failed:", ex)
+        return 1
+    for f in res["restored"]:
+        print(("would restore: " if res["dry_run"] else "restored: ") + f)
+    for f in res["skipped"]:
+        print("skipped: " + f)
+    print("restore%s: %d file(s)" % (" (dry run)" if res["dry_run"] else "",
+                                     len(res["restored"])))
+    return 0
+
+
+def cmd_log(args):
+    from . import diagnostics
+    action = getattr(args, "action", "export") or "export"
+    if action != "export":
+        print("usage: fta log export [FILE]")
+        return 1
+    try:
+        res = diagnostics.export_logs(args.target or None)
+    except Exception as ex:
+        print("log export failed:", ex)
+        return 1
+    print("redacted log saved: %s (%d lines, %d bytes)" % (
+        res["path"], res["lines"], res["bytes"]))
+    return 0
+
+
+def cmd_update(args):
+    """Refresh the engines in bin/: yt-dlp self-updates; ffmpeg/N_m3u8DL-RE
+    are reinstalled from their latest builds with --force. --check asks
+    GitHub Releases for a newer FTA version."""
+    if getattr(args, "check", False):
+        from . import updater
+        res = updater.check()
+        if not res.get("ok"):
+            print("couldn't check for updates:", res.get("error") or "unknown error")
+            return 1
+        if res.get("update_available"):
+            print("new FTA release available: v%s (you have %s)" % (
+                res["latest"], res["current"]))
+            if res.get("url"):
+                print("  " + res["url"])
+        else:
+            print("FTA %s is up to date (latest release: v%s)" % (
+                res["current"], res["latest"]))
+        return 0
+    import subprocess
+    from . import engines
+    ydl = engines.ytdlp_path()
+    if not ydl:
+        print("yt-dlp is not installed (run the Setup wizard or FTA.bat again)")
+        return 1
+    print("updating yt-dlp ...")
+    p = subprocess.run([ydl, "-U"], capture_output=True, text=True, timeout=300)
+    out = ((p.stdout or "") + (p.stderr or "")).strip()
+    for line in out.splitlines()[-3:]:
+        print("  " + line)
+    if args.force:
+        from . import bootstrap
+        b = config.bin_dir()
+        for name in ("ffmpeg.exe", "ffprobe.exe", "N_m3u8DL-RE.exe"):
+            try:
+                (b / name).unlink()
+            except OSError:
+                pass
+        try:
+            bootstrap.install_ffmpeg()
+            print("  ffmpeg/ffprobe: latest build installed")
+        except Exception as ex:
+            print("  ffmpeg reinstall failed: %s" % str(ex)[:120])
+        try:
+            bootstrap.install_nm3u8dl()
+            print("  N_m3u8DL-RE: latest build installed")
+        except Exception as ex:
+            print("  N_m3u8DL-RE reinstall failed: %s" % str(ex)[:120])
+    for t in ("yt-dlp", "ffmpeg", "N_m3u8DL-RE"):
+        print("%-12s %s" % (t, "ok" if engines.find_tool(t) else "MISSING"))
+    return 0
+
+
+def cmd_verify(args):
+    """Re-hash the library against the archive sidecars; flag missing/corrupt."""
+    from . import library
+    root = getattr(args, "library", None) or None
+    report = library.verify(root=root)
+    for r in report["rows"]:
+        if r["status"] == "missing":
+            print("missing: %s" % r["file"])
+        elif r["status"] == "corrupt":
+            print("corrupt: %s (sidecar sha256 mismatch)" % r["file"])
+    print("verified %d file(s): %d ok, %d missing, %d corrupt" % (
+        report["checked"], report["ok"], report["missing"], report["corrupt"]))
+    return 0 if not (report["missing"] or report["corrupt"]) else 1
+
+
+def cmd_repair(args):
+    """Re-download missing/corrupt library files from history."""
+    from . import library
+    log = config.log("repair")
+    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    res = library.repair(root=getattr(args, "root", None) or None,
+                         dry_run=bool(getattr(args, "dry_run", False)), log=log)
+    for row in res["rows"]:
+        if row["action"] == "skipped":
+            print("skipped: %s (%s)" % (row["file"], row.get("error", "")))
+        elif row["action"] == "failed":
+            print("failed: %s (%s)" % (row["file"], row.get("error", "")))
+        elif row["action"] == "would-repair":
+            print("would repair: %s (%s)" % (row["file"], row["status"]))
+        elif row["action"] == "repaired":
+            print("repaired: %s -> %s" % (row["file"], ", ".join(row.get("files") or [])))
+            if row.get("backup"):
+                print("  corrupt copy kept at %s" % row["backup"])
+    print("repair%s: %d planned, %d repaired, %d failed, %d skipped" % (
+        " (dry run)" if res["dry_run"] else "", res["planned"], res["repaired"],
+        res["failed"], res["skipped"]))
+    return 0 if not res["failed"] else 1
+
+
+def cmd_organize(args):
+    """Move library files into the Show/Season folder layout."""
+    from . import library
+    layout = getattr(args, "layout", None) or config.settings().get("library_layout") or "plex"
+    res = library.organize(layout=layout, root=getattr(args, "root", None) or None,
+                           dry_run=bool(getattr(args, "dry_run", False)),
+                           log=config.log("organize"))
+    for row in res["planned"]:
+        print("would move: %s -> %s" % (row["file"], row["target"]))
+    for row in res["skipped"]:
+        print("skipped: %s (%s)" % (row["file"], row.get("reason", "target exists")))
+    for row in res["errors"]:
+        print("error: %s (%s)" % (row["file"], row.get("error", "")))
+    print("organize%s [%s]: %d moved, %d planned, %d skipped, %d errors" % (
+        " (dry run)" if res["dry_run"] else "", layout, res["moved"],
+        len(res["planned"]), len(res["skipped"]), len(res["errors"])))
+    return 0 if not res["errors"] else 1
+
+
+def cmd_dupes(args):
+    """Find duplicate library files by SHA-256 (optionally remove extras)."""
+    from . import library
+    root = getattr(args, "root", None) or None
+    groups = library.find_duplicates(root=root)
+    if not groups:
+        print("no duplicate files found")
+        return 0
+    for g in groups:
+        print("duplicate group %s:" % g["sha256"][:16])
+        for f in g["files"]:
+            print("  " + f)
+    if getattr(args, "delete", False):
+        res = library.remove_duplicates(root=root, dry_run=False, log=config.log("dupes"))
+        for f in res["removed"]:
+            print("removed duplicate:", f)
+        print("removed %d duplicate file(s), kept %d" % (len(res["removed"]), len(res["kept"])))
+    else:
+        print("%d duplicate group(s); re-run with --delete to remove the extra copies" % len(groups))
+    return 0
+
+
+def cmd_sub(args):
+    """Subscriptions: feeds/podcasts/playlists auto-download unseen entries."""
+    from . import subscriptions
+    action = args.action or "list"
+    log = config.log("cli")
+    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    if action == "add":
+        if not args.target:
+            print("usage: fta sub add <feed-or-playlist-url> [--limit N] "
+                  "[--keep-latest N] [--audio] [--backlog]")
+            return 2
+        try:
+            item = subscriptions.add(
+                args.target, title=args.title or "", backlog=bool(args.backlog),
+                limit=int(args.limit), keep_latest=int(args.keep_latest),
+                audio_only=bool(args.audio), log=log)
+        except Exception as ex:
+            print("failed:", ex)
+            return 2
+        print("subscribed %s (%s) - %d seen entries, newest %s per check at most%s" % (
+            item["title"], item["id"], len(item.get("seen") or []),
+            item.get("limit") if item.get("limit") else "all",
+            ", keeping latest %d" % item["keep_latest"] if item.get("keep_latest") else ""))
+        return 0
+    if action == "remove":
+        print("removed" if subscriptions.remove(args.target or "") else
+              "no subscription " + str(args.target))
+        return 0
+    if action == "import":
+        if not args.target:
+            print("usage: fta sub import <file.opml>")
+            return 2
+        try:
+            res = subscriptions.import_opml(
+                args.target, backlog=bool(args.backlog), limit=int(args.limit),
+                keep_latest=int(args.keep_latest), audio_only=bool(args.audio),
+                log=log)
+        except Exception as ex:
+            print("failed:", ex)
+            return 2
+        for row in res["added"]:
+            print("  + %-34s %s" % (row["title"][:34], row["url"]))
+        for row in res["failed"]:
+            print("  failed: %s (%s)" % (row["url"], row["error"]))
+        print("imported %d subscription(s), %d already present, %d failed" % (
+            len(res["added"]), res["skipped"], len(res["failed"])))
+        return 0 if not res["failed"] else 1
+
+    def dl(url, audio_only=False):
+        plan = pipeline.resolve(url, log=log)
+        return pipeline.download(plan, log=log,
+                                 audio_only=(True if audio_only else None))
+
+    if action == "check":
+        if args.target:
+            res = [subscriptions.check(args.target, download=dl, log=log)]
+        else:
+            res = subscriptions.check_all(download=dl, log=log)
+        new = sum(r.get("new", 0) for r in res if r.get("ok"))
+        fails = sum(1 for r in res if not r.get("ok"))
+        for r in res:
+            if not r.get("ok"):
+                print("  %-32s check failed (%s)" % (r.get("item", "?"), r.get("error", "")))
+            elif r.get("new"):
+                tail = " (%d file(s), %d old pruned)" % (
+                    len(r.get("files") or []), r.get("pruned") or 0) if (
+                    r.get("files") or r.get("pruned")) else ""
+                print("  %-32s %d new item(s)%s" % (r["item"], r["new"], tail))
+            elif r.get("error"):
+                print("  %-32s no new items (%s)" % (r["item"], r.get("error")))
+            else:
+                print("  %-32s no new items" % r["item"])
+        print("checked %d subscription(s): %d new item(s)%s" % (
+            len(res), new, ", %d failed" % fails if fails else ""))
+        return 0 if not fails else 1
+    rows = subscriptions.load()
+    if not rows:
+        print("no subscriptions yet (add: fta sub add <feed-or-playlist-url>)")
+    for it in rows:
+        print("%-10s %-36s %3d seen  %s" % (
+            it["id"], (it.get("title") or "")[:36],
+            len(it.get("seen") or []), it["url"]))
+    return 0
+
+
+def cmd_archive(args):
+    """Internet Archive search and Wayback Machine snapshot lookup."""
+    from . import archiver
+    action = args.action or "search"
+    target = " ".join(args.target or []).strip()
+    log = config.log("archive")
+    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    if action == "search":
+        if not target:
+            print("usage: fta archive search <query> [--rows N] [--mediatype movies]")
+            return 2
+        try:
+            docs = archiver.archive_search(target, rows=int(args.rows or 20),
+                                           mediatype=args.mediatype or "", log=log)
+        except Exception as ex:
+            print("failed:", ex)
+            return 2
+        if not docs:
+            print("no Internet Archive items found for", target)
+            return 1
+        for d in docs:
+            print("%-36s %s" % ((d["title"] or d["identifier"])[:36], d["url"]))
+        print("%d item(s)" % len(docs))
+        return 0
+    if action == "wayback":
+        if not target:
+            print("usage: fta archive wayback <url> [--timestamp YYYYMMDD] [--download]")
+            return 2
+        info = archiver.wayback_lookup(target, timestamp=args.timestamp or "")
+        if not info:
+            print("no Wayback Machine snapshot found for", target)
+            return 1
+        print("snapshot:", info["url"])
+        print("timestamp:", info["timestamp"], "status:", info["status"])
+        if args.download:
+            try:
+                plan = pipeline.resolve(info["url"], log=log)
+                res = pipeline.download(plan, outdir=args.out or None, log=log,
+                                        archive_mode=True)
+            except Exception as ex:
+                print("failed:", ex)
+                return 2
+            print("saved:", ", ".join(res.get("files") or []) or "(nothing)")
+            return 0 if res.get("files") else 1
+        return 0
+    return 1
+
+
+def cmd_dvr(args):
+    """Scheduled live recordings: add, list, remove, cancel, channels, tick, run."""
+    import time as _time
+    from . import dvr
+    action = args.action or "list"
+    log = config.log("dvr")
+    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    if action == "add":
+        if not args.target or not args.at:
+            print("usage: fta dvr add <live-channel-url> --at 'YYYY-MM-DD HH:MM' "
+                  "[--duration 3600|90m|2h] [--pad-start S] [--pad-end S] "
+                  "[--recur daily|weekly|weekdays] [--title T]")
+            return 2
+        try:
+            job = dvr.add(args.target, args.at, duration=args.duration,
+                          pad_start=args.pad_start, pad_end=args.pad_end,
+                          recur=args.recur, title=args.title or "",
+                          service=args.service or "", log=log)
+        except Exception as ex:
+            print("failed:", ex)
+            return 2
+        print("scheduled %s (%s) at %s for %ds%s" % (
+            job["title"], job["id"],
+            _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(job["start_at"])),
+            job["duration"], (" (%s)" % job["recur"]) if job.get("recur") else ""))
+        return 0
+    if action == "remove":
+        print("removed" if dvr.remove(args.target or "") else "no recording " + str(args.target))
+        return 0
+    if action == "cancel":
+        print("canceled" if dvr.cancel(args.target or "") else "no scheduled recording " + str(args.target))
+        return 0
+    if action == "channels":
+        rows = dvr.channels(args.target or "", log=log)
+        for r in rows:
+            print("%-8s %-34s %s" % (r["service"], (r.get("title") or "")[:34], r["url"]))
+        print("%d live channel(s)" % len(rows))
+        return 0 if rows else 1
+
+    def dl(url, duration=0, job_id=""):
+        plan = pipeline.resolve(url, log=log)
+        return pipeline.download(plan, log=log, duration=int(duration or 0))
+
+    if action == "tick":
+        res = dvr.tick(download=dl, log=log)
+        failed = 0
+        for s in res["started"]:
+            if s.get("ok") is False:
+                failed += 1
+                print("recording failed: %s (%s) -> %s" % (
+                    s["title"], s.get("error", "failed"), s["url"]))
+            else:
+                print("recording %s (%ds) -> %s" % (s["title"], s["duration"], s["url"]))
+        for m in res["missed"]:
+            print("missed:", m)
+        print("dvr tick: %d started, %d missed%s" % (
+            len(res["started"]), len(res["missed"]),
+            (", %d failed" % failed) if failed else ""))
+        return 0 if not failed else 1
+    if action == "run":
+        interval = max(1, int(args.interval or 5))
+        print("DVR scheduler running every %ds (Ctrl+C to stop)" % interval)
+        try:
+            while True:
+                res = dvr.tick(download=dl, log=log)
+                for s in res["started"]:
+                    print("recording %s (%ds) -> %s" % (s["title"], s["duration"], s["url"]))
+                for m in res["missed"]:
+                    print("missed:", m)
+                _time.sleep(interval)
+        except KeyboardInterrupt:
+            print("DVR scheduler stopped")
+        return 0
+    rows = dvr.load()
+    if not rows:
+        print("no scheduled recordings (add: fta dvr add <url> --at 'YYYY-MM-DD HH:MM')")
+    for it in rows:
+        when = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(int(it.get("start_at") or 0)))
+        print("%-10s %-16s %-10s %-9s %5ds %-8s %-30s %s" % (
+            it["id"], when, it.get("status", ""),
+            it.get("recur") or "once", int(it.get("duration") or 0),
+            it.get("service") or "-", (it.get("title") or "")[:30],
+            it.get("url") or ""))
+    return 0
+
+
+def cmd_find(args):
+    """Paste-a-title discovery (TVmaze + registry + local library)."""
+    import json as _json
+    from . import discovery
+    q = " ".join(args.query or []).strip()
+    if not q:
+        print("usage: fta find <title> [--region AU] [--json]")
+        return 2
+    region = getattr(args, "region", "") or ""
+    try:
+        res = discovery.discover(q, region=region)
+    except Exception as ex:
+        print("failed:", ex)
+        return 2
+    if getattr(args, "json", False):
+        print(_json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if (res["shows"] or res["local"]) else 1
+    print("Search: %s%s" % (res["query"], (" [%s]" % res["region"]) if res["region"] else ""))
+    if not res["shows"]:
+        print("  no TVmaze shows/movies matched")
+    for i, show in enumerate(res["shows"], 1):
+        year = (" (%s)" % show["year"]) if show.get("year") else ""
+        net = (" - %s" % show["network"]) if show.get("network") else ""
+        print("%d. %s%s%s" % (i, show.get("name") or "?", year, net))
+        if show.get("summary"):
+            print("   " + show["summary"][:150])
+        for svc in show.get("services") or []:
+            print("   service: %s (%s)%s" % (
+                svc["name"], svc["id"],
+                ("  " + svc["search_url"]) if svc.get("search_url") else ""))
+    if res["local"]:
+        print("Local matches:")
+        for row in res["local"]:
+            print("  [%s] %s  %s" % (row["kind"], row["title"], row["url"]))
+    if res["search_links"]:
+        print("Search links:")
+        for row in res["search_links"]:
+            print("  %-18s %s" % (row["name"][:18], row["url"]))
+    return 0 if (res["shows"] or res["local"]) else 1
+
+
+def cmd_doctor(args):
+    import platform
+    from . import cookies, relay, freeproxy, engines
+    print("FTA %s | Python %s | %s" % (VERSION, platform.python_version(), platform.system()))
+    print("home:", config.install_dir())
+    import importlib
+    try:
+        importlib.import_module("tkinter")
+        tk = "ok"
+    except Exception:
+        tk = "missing"
+    print("tkinter:", tk)
+    tool_txt = []
+    for t in ("yt-dlp", "ffmpeg", "ffprobe", "N_m3u8DL-RE"):
+        tool_txt.append("%s=%s" % (t, "ok" if engines.find_tool(t) else "MISSING"))
+    print("tools:", ", ".join(tool_txt))
+    libs = []
+    try:
+        libs_dir = config.libs_dir()
+        if libs_dir.is_dir() and str(libs_dir) not in sys.path:
+            sys.path.insert(0, str(libs_dir))
+    except Exception:
+        pass
+    for mod in ("requests", "socks"):
+        try:
+            importlib.import_module(mod)
+            libs.append("%s=ok" % mod)
+        except Exception:
+            libs.append("%s=missing" % mod)
+    print("libraries:", ", ".join(libs))
+    cfg = config.settings()
+    print("relays: user=%d free_pools=%s use_free_relays=%s" % (
+        len(relay.load_relays()), ",".join(sorted(freeproxy.load_cache().keys())) or "none",
+        cfg.get("use_free_relays", False)))
+    print("cookies:", len(cookies.status()), "service session(s)")
+    print("protected streams: not supported in this build")
+    return 0
+
+
+def main(argv=None):
+    try:
+        return _main(argv)
+    except FtaError as ex:
+        print("error:", ex)
+        return 2
+
+
+def _main(argv=None):
+    _utf8_out()
+    ap = argparse.ArgumentParser(prog="fta")
+    ap.add_argument("--version", action="version", version="FTA " + VERSION)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("probe")
+    p.add_argument("url")
+    g = sub.add_parser("get")
+    g.add_argument("url")
+    g.add_argument("--out", default=None)
+    g.add_argument("--audio", action="store_true",
+                   help="extract audio only (format from Settings > Audio)")
+    g.add_argument("--duration", type=int, default=0,
+                   help="cap the recording at N seconds (live taping)")
+    g.add_argument("--hook", default="", help="post-download command ({file} {title} {service})")
+    g.add_argument("--archive", action="store_true",
+                   help="archive mode: save the source page snapshot + metadata hash")
+    _add_download_opts(g)
+    b = sub.add_parser("batch")
+    b.add_argument("file", help="text file with one URL per line (- for stdin)")
+    b.add_argument("--out", default=None)
+    b.add_argument("--audio", action="store_true",
+                   help="extract audio only (format from Settings > Audio)")
+    b.add_argument("--hook", default="", help="post-download command ({file} {title} {service})")
+    b.add_argument("--archive", action="store_true",
+                   help="archive mode: save the source page snapshot + metadata hash")
+    _add_download_opts(b)
+    w = sub.add_parser("watch")
+    w.add_argument("action", nargs="?", default="list", choices=["add", "list", "remove", "check"])
+    w.add_argument("target", nargs="?", default="",
+                   help="show URL for add / watch id for remove")
+    w.add_argument("--backlog", action="store_true",
+                   help="also queue everything already listed")
+    cp = sub.add_parser("completion", help="print a bash completion script")
+    cp.add_argument("shell", nargs="?", default="bash",
+                    choices=["bash"])
+    s = sub.add_parser("services")
+    s.add_argument("--region", default=None)
+    s.add_argument("--status", default="", help="filter: ok|blocked|dead")
+    s.add_argument("--check", action="store_true",
+                   help="live-check services (slow sweep, verdicts saved)")
+    s.add_argument("--workers", type=int, default=8)
+    r = sub.add_parser("relay")
+    r.add_argument("action", choices=["add", "list", "check", "remove", "route", "free",
+                                      "speed", "best"])
+    r.add_argument("id", nargs="?", default=None)
+    r.add_argument("region", nargs="?", default="")
+    r.add_argument("url", nargs="?", default="")
+    r.add_argument("--note", default="")
+    r.add_argument("--service", default="")
+    r.add_argument("--relay-id", dest="relay_id", default="")
+    c = sub.add_parser("cookies")
+    c.add_argument("action", choices=["list", "import", "remove", "check", "from-browser"])
+    c.add_argument("service", nargs="?", default="")
+    c.add_argument("value", nargs="?", default="")
+    c.add_argument("--domain", default="")
+    c.add_argument("--browser", default="",
+                   choices=["", "firefox", "waterfox", "librewolf", "palemoon",
+                            "chrome", "edge", "brave", "opera", "vivaldi", "chromium"])
+    sub.add_parser("doctor")
+    u = sub.add_parser("update")
+    u.add_argument("--force", action="store_true",
+                   help="also reinstall ffmpeg/N_m3u8DL-RE from their latest builds")
+    u.add_argument("--check", action="store_true",
+                   help="check GitHub Releases for a newer FTA version")
+    bk = sub.add_parser("backup")
+    bk.add_argument("--out", default=None)
+    rs = sub.add_parser("restore")
+    rs.add_argument("file")
+    rs.add_argument("--dry-run", dest="dry_run", action="store_true")
+    lg = sub.add_parser("log")
+    lg.add_argument("action", nargs="?", default="export", choices=["export"])
+    lg.add_argument("target", nargs="?", default="")
+    vp = sub.add_parser("verify")
+    vp.add_argument("--library", default=None,
+                    help="verify a library folder (also scans its sidecars)")
+    rp = sub.add_parser("repair")
+    rp.add_argument("--root", default=None)
+    rp.add_argument("--dry-run", dest="dry_run", action="store_true")
+    og = sub.add_parser("organize")
+    og.add_argument("--layout", default=None,
+                    choices=["plex", "jellyfin", "kodi", "flat"])
+    og.add_argument("--root", default=None)
+    og.add_argument("--dry-run", dest="dry_run", action="store_true")
+    dp = sub.add_parser("dupes")
+    dp.add_argument("--root", default=None)
+    dp.add_argument("--delete", action="store_true")
+    sb = sub.add_parser("sub")
+    sb.add_argument("action", nargs="?", default="list",
+                    choices=["add", "list", "remove", "check", "import"])
+    sb.add_argument("target", nargs="?", default="",
+                    help="feed/playlist URL for add, id for remove/check, OPML file for import")
+    sb.add_argument("--title", default="")
+    sb.add_argument("--limit", type=int, default=1,
+                    help="newest N unseen entries per check (0 = all)")
+    sb.add_argument("--keep-latest", dest="keep_latest", type=int, default=0,
+                    help="keep only the newest N downloaded items (0 = unlimited)")
+    sb.add_argument("--audio", action="store_true",
+                    help="extract audio only (format from Settings > Audio)")
+    sb.add_argument("--backlog", action="store_true",
+                    help="queue everything already listed on the first check")
+    ar = sub.add_parser("archive")
+    ar.add_argument("action", nargs="?", default="search",
+                    choices=["search", "wayback"])
+    ar.add_argument("target", nargs="+", help="search query or URL")
+    ar.add_argument("--rows", type=int, default=20)
+    ar.add_argument("--mediatype", default="")
+    ar.add_argument("--timestamp", default="")
+    ar.add_argument("--download", action="store_true",
+                    help="resolve + download the Wayback snapshot (archive mode)")
+    ar.add_argument("--out", default=None)
+    dv = sub.add_parser("dvr")
+    dv.add_argument("action", nargs="?", default="list",
+                    choices=["add", "list", "remove", "cancel", "channels", "tick", "run"])
+    dv.add_argument("target", nargs="?", default="",
+                    help="channel URL for add / job id for remove/cancel / service for channels")
+    dv.add_argument("--at", default="",
+                    help="local time: 'YYYY-MM-DD HH:MM', 'HH:MM', 'now', 'in 30m'")
+    dv.add_argument("--duration", default="3600",
+                    help="recording length in seconds or e.g. 90m, 2h")
+    dv.add_argument("--pad-start", dest="pad_start", type=int, default=0)
+    dv.add_argument("--pad-end", dest="pad_end", type=int, default=0)
+    dv.add_argument("--recur", default="", choices=["", "daily", "weekly", "weekdays"])
+    dv.add_argument("--title", default="")
+    dv.add_argument("--service", default="")
+    dv.add_argument("--interval", type=int, default=5)
+    fp = sub.add_parser("find")
+    fp.add_argument("query", nargs="+", help="show or movie title")
+    fp.add_argument("--region", default="")
+    fp.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if a.cmd == "probe":
+        return cmd_probe(a)
+    if a.cmd == "get":
+        return cmd_get(a)
+    if a.cmd == "batch":
+        return cmd_batch(a)
+    if a.cmd == "services":
+        return cmd_services(a)
+    if a.cmd == "relay":
+        if a.action == "add" and not (a.id and a.region and a.url):
+            print("usage: fta relay add ID REGION URL")
+            return 2
+        if a.action == "route" and not (a.service or a.id):
+            print("usage: fta relay route SERVICE RELAY")
+            return 2
+        return cmd_relay(a)
+    if a.cmd == "cookies":
+        return cmd_cookies(a)
+    if a.cmd == "watch":
+        return cmd_watch(a)
+    if a.cmd == "doctor":
+        return cmd_doctor(a)
+    if a.cmd == "completion":
+        return cmd_completion(a)
+    if a.cmd == "update":
+        return cmd_update(a)
+    if a.cmd == "backup":
+        return cmd_backup(a)
+    if a.cmd == "restore":
+        return cmd_restore(a)
+    if a.cmd == "log":
+        return cmd_log(a)
+    if a.cmd == "verify":
+        return cmd_verify(a)
+    if a.cmd == "repair":
+        return cmd_repair(a)
+    if a.cmd == "organize":
+        return cmd_organize(a)
+    if a.cmd == "dupes":
+        return cmd_dupes(a)
+    if a.cmd == "sub":
+        return cmd_sub(a)
+    if a.cmd == "archive":
+        return cmd_archive(a)
+    if a.cmd == "dvr":
+        return cmd_dvr(a)
+    if a.cmd == "find":
+        return cmd_find(a)
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

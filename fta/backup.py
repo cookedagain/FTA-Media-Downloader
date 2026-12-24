@@ -1,0 +1,98 @@
+"""Settings state backup/restore.
+
+Only safe configuration/data files are included - never cookies or free-relay
+caches. Existing files are preserved as <name>.pre-restore before being
+overwritten.
+"""
+from __future__ import annotations
+
+import json
+import time
+import zipfile
+from pathlib import Path
+
+from . import VERSION, config
+from .model import ResolveError
+
+SAFE_CONFIG = (
+    "settings.json",
+    "watchlists.json",
+    "subscriptions.json",
+    "recordings.json",
+    "relays.json",
+    "relay_routes.json",
+)
+SAFE_DATA = (
+    "history.jsonl",
+    "service_status.json",
+    "tvmaze_cache.json",
+    "tvmaze_search_cache.json",
+)
+
+
+def default_path() -> Path:
+    return config.install_dir() / ("fta-backup-%s.zip" % time.strftime("%Y%m%d-%H%M%S"))
+
+
+def create_backup(out_path=None) -> dict:
+    out = Path(out_path) if out_path else default_path()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    included = []
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in SAFE_CONFIG:
+            src = config.config_dir() / name
+            if src.is_file():
+                z.write(src, "config/" + name)
+                included.append("config/" + name)
+        for name in SAFE_DATA:
+            src = config.data_dir() / name
+            if src.is_file():
+                z.write(src, "data/" + name)
+                included.append("data/" + name)
+        manifest = {"tool": "FTA", "version": VERSION,
+                    "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "files": included}
+        z.writestr("manifest.json", json.dumps(manifest, indent=1))
+    return {"ok": True, "path": str(out), "files": included,
+            "size": out.stat().st_size}
+
+
+def restore_backup(path, dry_run: bool = False) -> dict:
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError("backup file not found: %s" % path)
+    cfg_names = set(SAFE_CONFIG)
+    data_names = set(SAFE_DATA)
+    out = {"ok": True, "path": str(p), "dry_run": bool(dry_run),
+           "restored": [], "skipped": []}
+    try:
+        zf = zipfile.ZipFile(p)
+    except zipfile.BadZipFile as ex:
+        raise ResolveError("that backup file is not a valid zip archive: %s" % ex)
+    with zf as z:
+        for name in z.namelist():
+            if name == "manifest.json":
+                continue
+            parts = name.split("/")
+            if len(parts) != 2 or parts[0] not in ("config", "data"):
+                out["skipped"].append(name)
+                continue
+            ready = cfg_names if parts[0] == "config" else data_names
+            if parts[1] not in ready or ".." in parts[1] or "\\" in parts[1]:
+                out["skipped"].append(name)
+                continue
+            dest = (config.config_dir() if parts[0] == "config"
+                    else config.data_dir()) / parts[1]
+            if dry_run:
+                out["restored"].append(str(dest))
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.is_file():
+                try:
+                    dest.with_name(dest.name + ".pre-restore").write_bytes(dest.read_bytes())
+                except OSError:
+                    pass
+            dest.write_bytes(z.read(name))
+            out["restored"].append(str(dest))
+    config.reset_cache()
+    return out

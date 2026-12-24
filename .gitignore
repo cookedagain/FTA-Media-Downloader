@@ -1,0 +1,23 @@
+__pycache__/
+*.pyc
+libs/
+bin/
+config/
+/data/
+downloads/
+logs/
+*.tar.gz
+dist/
+build/
+recon/
+# internal working notes (kept local, not published)
+docs/FTA-NOTES.md
+docs/PLAN-*.md
+# local secrets and credentials (never commit)
+.env
+.env.*
+*.pem
+*.key
+cookies.txt
+cookies*.txt
+*.cookies

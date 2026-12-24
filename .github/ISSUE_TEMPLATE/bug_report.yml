@@ -1,0 +1,53 @@
+name: Bug report
+description: Something broke or did not download as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please do **not** include cookie values, tokens,
+        or unredacted logs.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you try (link/service, GUI or CLI) and what went wrong?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: FTA version and Windows version
+      placeholder: "e.g. 1.1.0 on Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Interface
+      options:
+        - Desktop GUI
+        - Command line
+        - Launcher (FTA.bat)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted log or error text
+      description: Use Tools > Export redacted log... or `fta log export`, then paste the relevant lines.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I removed cookies, tokens and personal paths from everything pasted.
+          required: true
+        - label: I tried the latest release or the current `main` branch.

@@ -1,0 +1,523 @@
+"""Australia batch: ABC iView, 7plus, 9Now, 10 Play, SBS On Demand.
+
+Single-video pages resolve to direct streams where the site exposes them
+(iView: plain HLS; SBS: playback API), and show/season pages expand into an
+episode list that the queue fans out. Where stock yt-dlp already reads the
+page well (7plus episodes, 9Now episodes, 10 episodes), the resolver returns
+None so the pipeline's yt-dlp path handles it.
+"""
+from __future__ import annotations
+
+import html
+import json
+import re
+import urllib.parse
+
+from .. import config, net
+from ..model import MediaPlan, StreamVariant, ResolveError
+
+OG_TITLE_RX = re.compile(r'property=["\']og:title["\']\s+content=["\']([^"\']+)')
+IVIEW_VIDEO_RX = re.compile(r"iview\.abc\.net\.au/(?:show/[a-z0-9-]+/(?:series/\d+/)?)?video/([A-Za-z0-9]+)", re.I)
+IVIEW_VIDEO_LINK_RX = re.compile(r"/video/([A-Za-z0-9]+)")
+IVIEW_EP_TITLE_RX = re.compile(r'<title>([^<|]+?)(?:\s*:\s*(?:ABC iview|Watch[^<]*))?</title>', re.I)
+IVIEW_HLS_RX = re.compile(r'https://iview-vod-hls\.akamaized\.net/[^\s"\'<>\\]+?/hls/(?:v3/)?(\d+)\.m3u8')
+IVIEW_MPD_RX = re.compile(r'https://iview-vod\.akamaized\.net/[^\s"\'<>\\]+?/mpegdash-drm-free/(\d+)\.mpd')
+
+SEVEN_SHOW_RX = re.compile(r"7plus\.com\.au/([a-z0-9][a-z0-9-]*)/?(?:\?|$)", re.I)
+SEVEN_NOT_SHOWS = {"live", "shows", "movies", "sport", "news", "search", "account", "login",
+                   "signin", "signup", "register", "tv-guide", "guide", "categories", "category"}
+
+NINE_SHOW_RX = re.compile(r"9now\.com\.au/([a-z0-9][a-z0-9-]*)/?(?:\?|$)", re.I)
+NINE_NOT_SHOWS = {"live", "shows", "search", "account", "login", "signin", "signup", "register",
+                  "tv-guide", "guide", "categories", "category", "catch-up", "movies", "sport", "news"}
+NINE_EP_RX = re.compile(r"9now\.com\.au/([a-z0-9-]+/season-\d+/episode-\d+)", re.I)
+
+TEN_SHOW_RX = re.compile(r"10(?:play)?\.com\.au/show/([a-z0-9][a-z0-9-]*)(?:/[a-z0-9]+)?/?$", re.I)
+TEN_EP_RX = re.compile(r"10(?:play)?\.com\.au/(?:show/[a-z0-9-]+/(?:season-\d+/episodes/)?video|([a-z0-9-]+)/sh[a-z0-9]+/video)/?(tpv[a-z0-9]+)", re.I)
+TEN_TEN_SHOW_RX = re.compile(r"10(?:play)?\.com\.au/([a-z0-9][a-z0-9-]*)/?(?:\?|$)", re.I)
+TEN_NOT_SHOWS = {"live", "shows", "search", "account", "login", "signin", "signup", "tv-guide",
+                 "guide", "categories", "category", "news", "sport", "movies", "help"}
+
+SBS_SHOW_RX = re.compile(
+    r"sbs\.com\.au/ondemand/(tv-series|movie|tv-program|news-series|tv|program)/([a-z0-9][a-z0-9-]*)(?:/season-\d+)?/?$",
+    re.I)
+SBS_VIDEO_RX = re.compile(r"sbs\.com\.au/(?:ondemand|news)/[^\s]*?(\d{10,14})", re.I)
+SBS_LIVE_RX = re.compile(r"sbs\.com\.au/ondemand/live(?:/([a-z0-9-]+))?/?", re.I)
+SBS_EPG_URL = "https://tv-epg.pr.sbsod.com/guides-v2"
+SBS_LD_RX = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S)
+SBS_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-AU,en;q=0.9", "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none",
+    "Upgrade-Insecure-Requests": "1",
+}
+SBS_UUID_RX = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+SBS_AUTH_KEY_RX = re.compile(
+    r'apiKey\s*:\s*["\'](' + SBS_UUID_RX.pattern + r')["\']', re.I)
+SBS_JS_RX = re.compile(
+    r'["\']((?:https?://www\.sbs\.com\.au)?/ondemand/assets/[A-Za-z0-9_./-]+\.js(?:\?[^"\']*)?)["\']')
+SBS_AUTH_ASSET_HINTS = ("queries-", "user-store-", "app-config-", "constant-",
+                        "root-", "base-", "client-", "entry.")
+SBS_PLAYBACK_BODY = {
+    "deviceClass": "web",
+    "streamOptions": {"audio": "demuxed"},
+    "streamProviders": ["GoogleDAI_AES_HLS", "AES_HLS"],
+}
+
+
+def _title_of(text, fallback=""):
+    m = OG_TITLE_RX.search(text)
+    if m:
+        return html.unescape(m.group(1)).strip()
+    m = re.search(r"<title>([^<]+)</title>", text, re.I)
+    if m:
+        return html.unescape(m.group(1)).strip()
+    return fallback
+
+
+def _episodes_plan(service_id, service_name, title, page_url, episodes, log=None):
+    if log:
+        log.info("%s: %d episode(s) found" % (service_name, len(episodes)))
+    return MediaPlan(service=service_id, service_name=service_name, title=title,
+                     page_url=page_url, streams=[], engine="auto",
+                     notes="%d episodes queued from this page" % len(episodes),
+                     extra={"episodes": episodes, "expand": True})
+
+
+# ---------- ABC iView -------------------------------------------------------
+
+def iview(url, log=None):
+    """iView video pages go to yt-dlp (it builds the signed stream addresses);
+    show and series pages expand into their /video/ links."""
+    if IVIEW_VIDEO_RX.search(url):
+        return None
+    return iview_show(url, log)
+
+
+def iview_show(url, log=None):
+    try:
+        text = net.fetch_text(url, timeout=30)
+    except Exception as e:
+        raise ResolveError("couldn't read the iView show page: %s" % e)
+    ids = []
+    for m in IVIEW_VIDEO_LINK_RX.finditer(text.replace("\\/", "/")):
+        v = m.group(1)
+        if v not in ids:
+            ids.append(v)
+    if ids:
+        eps = [{"title": v, "url": "https://iview.abc.net.au/video/" + v} for v in ids]
+        return _episodes_plan("abc-iview", "ABC iView", _title_of(text, "ABC iView"), url, eps, log)
+    # series pages list season links instead
+    slug_m = re.search(r"/show/([a-z0-9-]+)", url)
+    if slug_m:
+        seasons = []
+        for mm in re.finditer(r"/show/%s/series/(\d+)" % re.escape(slug_m.group(1)), text):
+            s = "https://iview.abc.net.au/show/%s/series/%s" % (slug_m.group(1), mm.group(1))
+            if s not in seasons:
+                seasons.append(s)
+        if seasons:
+            eps = [{"title": "Series " + s.rsplit("/", 1)[-1], "url": s} for s in seasons]
+            return _episodes_plan("abc-iview", "ABC iView", _title_of(text, "ABC iView"), url, eps, log)
+    return None
+
+
+# ---------- 7plus -----------------------------------------------------------
+
+def _walk(obj, out):
+    if isinstance(obj, dict):
+        out.append(obj)
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _walk(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk(v, out)
+
+
+def _seven_show_slug(url):
+    m = SEVEN_SHOW_RX.search(url)
+    if not m:
+        return ""
+    slug = m.group(1).lower()
+    return "" if slug in SEVEN_NOT_SHOWS else slug
+
+
+def sevenplus(url, log=None):
+    if "episode-id=" in url or "/shows/" in url or "/live" in url:
+        return None  # single episode / live -> yt-dlp
+    slug = _seven_show_slug(url)
+    if not slug:
+        return None
+    try:
+        raw = net.fetch_text(
+            "https://component-cdn.swm.digital/content/%s?market-id=4" % slug, timeout=30)
+        data = json.loads(raw)
+    except Exception as e:
+        raise ResolveError("couldn't read 7plus's show data: %s" % e)
+    nodes = []
+    _walk(data, nodes)
+    eps, seen = [], set()
+    for d in nodes:
+        link = d.get("contentLink")
+        s = link if isinstance(link, str) else json.dumps(link or "")
+        m = re.search(r"episode-id=([A-Za-z0-9][A-Za-z0-9-]*)", s or "")
+        if m and m.group(1) not in seen:
+            seen.add(m.group(1))
+            title = d.get("title") or (d.get("cardData") or {}).get("title") or m.group(1)
+            eps.append({"title": str(title).strip(),
+                        "url": "https://7plus.com.au/%s?episode-id=%s" % (slug, m.group(1))})
+    if not eps:
+        raise ResolveError("7plus listed no episodes for that show")
+    return _episodes_plan("7plus", "7plus", slug.replace("-", " ").title(), url, eps, log)
+
+
+# ---------- 9Now ------------------------------------------------------------
+
+def _nine_slug(url):
+    m = NINE_SHOW_RX.search(url)
+    if not m:
+        return ""
+    slug = m.group(1).lower()
+    return "" if slug in NINE_NOT_SHOWS else slug
+
+
+def ninenow(url, log=None):
+    if NINE_EP_RX.search(url):
+        return None  # single episode -> yt-dlp (Brightcove)
+    slug = _nine_slug(url)
+    if not slug:
+        return None
+    try:
+        data = net.fetch_text(
+            "https://api.9now.com.au/web/tv-series?region=nsw&tvSeries=%s"
+            % urllib.parse.quote(slug), timeout=30)
+    except Exception as e:
+        raise ResolveError("couldn't read 9Now's show data: %s" % e)
+    eps, seen = [], set()
+    for m in re.finditer(r"(%s/season-\d+/episode-\d+)" % re.escape(slug), data):
+        path = m.group(1)
+        if path not in seen:
+            seen.add(path)
+            tail = path.rsplit("/", 1)[-1]
+            eps.append({"title": "%s %s" % (slug.replace("-", " ").title(), tail.replace("-", " ").title()),
+                        "url": "https://www.9now.com.au/" + path})
+    if not eps:
+        raise ResolveError("9Now listed no episodes for that show")
+    return _episodes_plan("9now", "9Now", slug.replace("-", " ").title(), url, eps, log)
+
+
+# ---------- 10 Play ---------------------------------------------------------
+
+def _ten_slug(url):
+    m = TEN_SHOW_RX.search(url)
+    if m:
+        slug = m.group(1).lower()
+        return "" if slug in TEN_NOT_SHOWS else slug
+    m = TEN_TEN_SHOW_RX.search(url)
+    if m:
+        slug = m.group(1).lower()
+        return "" if slug in TEN_NOT_SHOWS else slug
+    return ""
+
+
+def tenplay(url, log=None):
+    if TEN_EP_RX.search(url):
+        return None  # single episode -> yt-dlp (login if the site wants one)
+    slug = _ten_slug(url)
+    if not slug:
+        return None
+    try:
+        text = net.fetch_text(url, timeout=30)
+    except Exception as e:
+        raise ResolveError("couldn't read the 10 Play page: %s" % e)
+    links = []
+    for m in re.finditer(r'href=["\']([^"\']*?/video/(tpv[a-z0-9]+))["\']', text):
+        href = m.group(1)
+        u = urllib.parse.urljoin(url, href)
+        if u not in links:
+            links.append(u)
+    if not links:
+        tpv = []
+        for m in re.finditer(r'tpv\d{6}[a-z]{5}', text):
+            if m.group(0) not in tpv:
+                tpv.append(m.group(0))
+        for t in tpv:
+            u = "https://10.com.au/show/%s/season-1/episodes/video/%s" % (slug, t)
+            if u not in links:
+                links.append(u)
+    if not links:
+        raise ResolveError("10 Play listed no episodes for that show")
+    eps = [{"title": u.rsplit("/", 1)[-1], "url": u} for u in links]
+    return _episodes_plan("10play", "10 Play", slug.replace("-", " ").title(), url, eps, log)
+
+
+# ---------- SBS On Demand ---------------------------------------------------
+
+_EPG_CACHE = {"at": 0.0, "data": []}
+_EPG_TTL = 900.0
+_AUTH_KEY_CACHE = {"at": 0.0, "key": ""}
+
+
+def _sbs_cookie(name):
+    """Value of a cookie from config/cookies/sbs.txt (Netscape format)."""
+    path = config.config_dir() / "cookies" / "sbs.txt"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):].strip()
+            else:
+                continue
+        parts = line.split("\t")
+        if len(parts) >= 7 and parts[5] == name:
+            return parts[6]
+    return ""
+
+
+def _sbs_auth_key(page_text=""):
+    """The public auth API key SBS's own On Demand page scripts send."""
+    import time as _time
+    if _AUTH_KEY_CACHE["key"] and (_time.time() - _AUTH_KEY_CACHE["at"]) < 3600.0:
+        return _AUTH_KEY_CACHE["key"]
+    page_text = page_text or ""
+    m = SBS_AUTH_KEY_RX.search(page_text)
+    if m:
+        _AUTH_KEY_CACHE.update({"at": _time.time(), "key": m.group(1)})
+        return m.group(1)
+    urls = []
+    for m in SBS_JS_RX.finditer(page_text):
+        u = m.group(1)
+        if u.startswith("//"):
+            u = "https:" + u
+        elif u.startswith("/"):
+            u = "https://www.sbs.com.au" + u
+        if u not in urls:
+            urls.append(u)
+
+    def rank(u):
+        base = u.rsplit("/", 1)[-1].lower()
+        for i, hint in enumerate(SBS_AUTH_ASSET_HINTS):
+            if base.startswith(hint):
+                return i
+        return len(SBS_AUTH_ASSET_HINTS)
+
+    urls.sort(key=rank)
+    for u in urls[:5]:
+        if rank(u) >= len(SBS_AUTH_ASSET_HINTS):
+            break
+        try:
+            script = net.fetch_text(u, timeout=15)
+        except Exception:
+            continue
+        m = SBS_AUTH_KEY_RX.search(script or "")
+        if m:
+            import time as _time
+            _AUTH_KEY_CACHE.update({"at": _time.time(), "key": m.group(1)})
+            return m.group(1)
+    return ""
+
+
+def _sbs_access_token(page_text=""):
+    """Exchange the saved SBS refresh cookie for an access token."""
+    refresh = _sbs_cookie("auth.refresh-token")
+    if not refresh:
+        return ""
+    headers = {"Content-Type": "application/json",
+               "Origin": "https://www.sbs.com.au",
+               "Referer": "https://www.sbs.com.au/",
+               "Cookie": "auth.refresh-token=" + refresh}
+    key = _sbs_auth_key(page_text)
+    if key:
+        headers["x-api-key"] = key
+    try:
+        raw = net.fetch_json(
+            "https://auth.sbs.com.au/refresh", data=json.dumps({"deviceName": "Chrome - Linux"}),
+            headers=headers, timeout=20)
+        return (raw or {}).get("accessToken") or ""
+    except Exception:
+        return ""
+
+
+def sbs_playback(video_id, log=None, page_text=""):
+    """SBS stream list from the playback API (with the user's own SBS session)."""
+    token = _sbs_access_token(page_text)
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "Origin": "https://www.sbs.com.au",
+               "Referer": "https://www.sbs.com.au/ondemand/video/%s" % video_id}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    url = "https://playback.pr.sbsod.com/stream/%s" % video_id
+    page_url = "https://www.sbs.com.au/ondemand/video/%s" % video_id
+    try:
+        _s, _f, raw = net.request_bytes(url, data=json.dumps(SBS_PLAYBACK_BODY),
+                                        method="POST", headers=headers, timeout=30)
+    except Exception as e:
+        status = getattr(e, "status", None)
+        if status == 401 or (status is None and "401" in str(e)):
+            raise ResolveError(
+                "SBS On Demand needs a signed-in SBS session for this stream - "
+                "import cookies with Tools > Import cookies (or `fta cookies "
+                "from-browser sbs-ondemand`), saving the session at "
+                "config/cookies/sbs.txt")
+        raise ResolveError("SBS playback didn't answer: %s" % e)
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        raise ResolveError("SBS playback returned an unreadable reply")
+    out = []
+    for sp in data.get("streamProviders") or []:
+        u = (sp or {}).get("url") or ""
+        if not u:
+            continue
+        kind = "hls" if ".m3u8" in u else ("dash" if ".mpd" in u else "mp4")
+        out.append(StreamVariant(url=u, kind=kind, headers={"Referer": page_url},
+                                 source="sbs playback", note=str((sp or {}).get("type") or "")))
+    return out
+
+
+def sbs_live_channels(timeout: int = 25) -> list:
+    """SBS On Demand's public live guide (tv-epg.pr.sbsod.com/guides-v2)."""
+    import time as _time
+    now = _time.time()
+    if _EPG_CACHE["data"] and (now - _EPG_CACHE["at"]) < _EPG_TTL:
+        return [dict(c) for c in _EPG_CACHE["data"]]
+    data = json.loads(net.fetch_text(SBS_EPG_URL, timeout=timeout))
+    out, seen = [], set()
+    for item in (data.get("items") or []):
+        if not isinstance(item, dict):
+            continue
+        ch = item.get("channel") or {}
+        mpx = str(ch.get("mpxMediaID") or "").strip()
+        if not mpx or mpx in seen:
+            continue
+        seen.add(mpx)
+        code = str(ch.get("v3ChannelCode") or ch.get("ibmsChannelCode") or mpx)
+        slug = re.sub(r"[^a-z0-9]+", "-", code.lower()).strip("-") or mpx
+        title = str(ch.get("title") or code)
+        out.append({
+            "id": str(ch.get("id") or ""),
+            "mpx_id": mpx,
+            "code": code,
+            "slug": slug,
+            "title": title,
+            "url": "https://www.sbs.com.au/ondemand/live/" + slug,
+        })
+    _EPG_CACHE["at"] = now
+    _EPG_CACHE["data"] = [dict(c) for c in out]
+    return out
+
+
+def sbs_live(url: str, log=None):
+    """SBS On Demand live channels: EPG -> playback API with the user's SBS session."""
+    m = SBS_LIVE_RX.search(url or "")
+    if not m:
+        return None
+    try:
+        channels = sbs_live_channels()
+    except Exception as ex:
+        raise ResolveError("couldn't read SBS On Demand's live guide: %s" % ex)
+    slug = (m.group(1) or "").lower()
+    if not slug:
+        eps = [{"title": c["title"], "url": c["url"]} for c in channels]
+        if not eps:
+            raise ResolveError("SBS On Demand's live guide listed no channels")
+        return MediaPlan(service="sbs-ondemand", service_name="SBS On Demand",
+                         title="SBS On Demand live channels", page_url=url, streams=[],
+                         notes="%d live channel(s)" % len(eps),
+                         extra={"episodes": eps, "expand": True})
+    pick = None
+    for c in channels:
+        if slug in (c["slug"].lower(), c["code"].lower(), c["mpx_id"].lower()):
+            pick = c
+            break
+    if not pick:
+        raise ResolveError("SBS On Demand's live guide has no channel matching %r" % slug)
+    page_text = ""
+    try:
+        page_text = net.fetch_text("https://www.sbs.com.au/ondemand/live",
+                                   headers=SBS_HEADERS, timeout=30)
+    except Exception:
+        pass
+    streams = sbs_playback(pick["mpx_id"], log, page_text=page_text)
+    if not streams:
+        raise ResolveError("SBS playback listed no streams for live channel %s" % pick["title"])
+    if log:
+        log.info("SBS On Demand live channel: %s" % pick["title"])
+    return MediaPlan(
+        service="sbs-ondemand", service_name="SBS On Demand",
+        title="%s (live)" % pick["title"], page_url=url, streams=streams,
+        engine="auto", notes="SBS On Demand live channel (your SBS session)",
+        extra={"download_name": _safe(pick["title"], "SBS live") + " [SBS live].mp4"})
+
+
+def sbs(url, log=None):
+    """SBS On Demand: video page -> playback streams; show/season page -> episodes
+    from the page's own ld+json season tree; live page -> EPG channels."""
+    if SBS_LIVE_RX.search(url or ""):
+        return sbs_live(url, log=log)
+    m = SBS_VIDEO_RX.search(url)
+    is_show = SBS_SHOW_RX.search(url)
+    if m and not is_show:
+        vid = m.group(1)
+        try:
+            text = net.fetch_text(url, headers=SBS_HEADERS, timeout=30)
+        except Exception as e:
+            raise ResolveError("couldn't read the SBS page: %s" % e)
+        title = _title_of(text, "")
+        title = re.sub(r"\s*\|\s*Stream free on SBS On Demand\s*$", "", title, flags=re.I)
+        title = re.sub(r"^Watch\s+", "", title).strip()
+        streams = sbs_playback(vid, log, page_text=text)
+        if not streams:
+            raise ResolveError("SBS playback listed no streams for this video")
+        return MediaPlan(service="sbs-ondemand", service_name="SBS On Demand",
+                         title=title or ("SBS video " + vid), page_url=url,
+                         streams=streams, engine="auto",
+                         extra={"download_name": _safe(title or vid, "SBS") + " [SBS].mp4"})
+    if is_show:
+        try:
+            text = net.fetch_text(url, headers=SBS_HEADERS, timeout=30)
+        except Exception as e:
+            raise ResolveError("couldn't read the SBS show page: %s" % e)
+        eps, seen = [], set()
+        for block in SBS_LD_RX.findall(text):
+            try:
+                j = json.loads(block)
+            except ValueError:
+                continue
+            me = j.get("mainEntity") or {}
+            seasons = me.get("containsSeason") if isinstance(me, dict) else None
+            branches = seasons if isinstance(seasons, list) and seasons else [me]
+            for season in branches:
+                if not isinstance(season, dict):
+                    continue
+                for ep in season.get("episode") or []:
+                    if not isinstance(ep, dict):
+                        continue
+                    u = ep.get("url") or ep.get("@id") or ""
+                    if u and u not in seen:
+                        seen.add(u)
+                        eps.append({"title": str(ep.get("name") or u.rsplit("/", 1)[-1]).strip(),
+                                    "url": u})
+        if not eps:
+            # season page: episode links in the markup
+            for mm in re.finditer(r'(/ondemand/[a-z-]+/[^"\']+/\d{10,14})', text):
+                p = mm.group(1)
+                if p not in seen:
+                    seen.add(p)
+                    eps.append({"title": p.rsplit("/", 1)[-1],
+                                "url": "https://www.sbs.com.au" + p})
+        if not eps:
+            raise ResolveError("SBS listed no episodes on that page")
+        stitle = re.sub(r"^Watch\s+", "", _title_of(text, "SBS On Demand")).strip()
+        return _episodes_plan("sbs-ondemand", "SBS On Demand", stitle, url, eps, log)
+    return None
+
+
+def _safe(text, fallback):
+    s = re.sub(r'[\\/:*?"<>|]+', " ", text or "").strip()
+    return s[:120] or fallback

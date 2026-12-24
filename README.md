@@ -1,0 +1,380 @@
+# FTA - Media Downloader
+
+FTA is a free, open-source (GPL-3.0-or-later) media downloader for Windows. It
+is portable: unzip it anywhere (including a USB drive) and run `FTA.bat`. On
+first launch the setup wizard downloads FTA's helper tools into `bin\`; nothing
+binary ships in the repository.
+
+Paste a link into the link box and press **Download**: FTA identifies the
+service and region, selects the best stream, and saves it into a single
+library folder. The default **Simple mode** keeps the everyday flow to a few
+clicks and hides expert tools until you switch to Advanced mode. No installer,
+no account, no telemetry.
+
+The desktop application is the primary interface. A command line
+(`python -m fta.cli`) provides the same core operations for scripting and
+automation.
+
+## Features
+
+### Simple by default
+
+- **Home tab** with a big **Paste link and Download** button, popular service
+  tiles, recent downloads with **Play** / **Show in folder**, and a
+  detected-link strip with **Follow this show**, **Subscribe** and
+  **Schedule live**.
+- **Simple / Advanced mode** toggle in the top bar (or Tools). Simple mode is
+  the default and hides the full services table and Log tab; Advanced mode
+  restores every power tool.
+- **Guided sign-in**: click a service tile to open its sign-in page, then
+  import cookies for that one service from your browser, check the saved
+  session, or paste cookies manually. Chrome/Edge v20 app-bound cookies are
+  not supported; use Firefox or paste manually. On a login-required error the
+  error bar offers **Import cookies & retry** for that service only and
+  retries the download once automatically. Tiles show Ready / Signed in /
+  Sign in / Region.
+- **First-run wizard** installs the helper tools with progress and verified
+  SHA-256 checks, picks the download folder, and offers a desktop shortcut.
+- **Friendly errors**: failed downloads show plain-language messages with
+  one-click **Import cookies & retry**, **Sign in**, **Retry**, **Details**
+  and **Dismiss** actions.
+- **Quality-of-life**: drag links/files onto the window, taskbar flash when
+  downloads finish, start minimized, and text-size scaling (85%-150%).
+
+### Downloads
+
+- **Omnibox** accepts a single link, a list of links (one per line), or a
+  title (which opens title search).
+- **1028 services** in the registry (`fta/data/services.json`; full list in
+  [`docs/SERVICES.md`](docs/SERVICES.md)) plus direct media URLs
+  (`.m3u8`, `.mpd`, `.mp4`, `.mp3`, ...).
+- **Episode selection** for shows, seasons, playlists and channels: FTA asks
+  which episodes to queue (Settings > Ask which episodes to queue). Whole
+  seasons and playlists fan out into one queue item per episode.
+- **Quality and format**: quality cap (`best`, `2160p`, `1080p`, `720p`,
+  `480p`), container (`auto`, `mp4`, `mkv`), audio-only extraction (`mp3`,
+  `m4a`, `flac`, `opus`, `vorbis`, `wav`), audio track preference (`auto`,
+  `ec-3`, `ac-3`, `aac`, `opus`), audio language, subtitle handling (`embed`,
+  `srt`, `none`), subtitle languages, and fragment threading (1-16).
+- **Queue** with live progress, speed and ETA, filter box, multi-select
+  cancel/retry/remove, retry-all-failed, pause/resume, duplicate suppression
+  and automatic retries (`auto_retry`). Cancel terminates the engine process.
+  Downloads run in parallel (configurable); closing the app with active
+  downloads asks first. An optional bandwidth limit (`bandwidth_limit_kbps`,
+  KB/s) caps yt-dlp downloads.
+- **Watch clipboard** fills copied links into the omnibox.
+
+### Library and metadata
+
+- **History** records every finished download (`data/history.jsonl`) and is
+  shown in the Library tab with a filter box, sortable columns, play in the
+  default player, and CSV export (`Export list...`).
+- **Provenance sidecar** `<file>.fta.json` records title, service, source page,
+  UTC timestamp, stream choices, file sizes, SHA-256 and a canonical
+  `metadata_sha256`.
+- **Metadata**: yt-dlp saves `.info.json`, thumbnail and embedded tags; TVmaze
+  enriches titles; Kodi/Jellyfin `.nfo` files are written per video.
+- **Folder layouts**: `flat`, `plex`, `jellyfin` or `kodi`
+  (e.g. `Show/Season 01/Show S01E02 - Title.mp4`).
+- **Library tools**: verify hashes, repair missing/corrupt files (corrupt
+  copies kept as `.corrupt`), organize into folders, remove duplicate copies.
+- **Archive mode**: also saves the source page as `<file>.source.html` with a
+  size and SHA-256 in the sidecar.
+- **Internet Archive** search, native archive.org item downloads, and Wayback
+  Machine snapshot lookup.
+
+### Automation
+
+- **Watchlists**: follow a show page; new episodes are queued automatically
+  when checked (optionally including the existing back catalog).
+- **Subscriptions**: RSS/Atom/podcast feeds, YouTube channels/playlists, and
+  OPML import. Each subscription supports newest-N per check, keep-latest
+  retention and audio-only.
+- **Scheduled recordings (DVR)**: one-off or recurring (daily, weekly,
+  weekdays) recordings of live channels, with start/end padding and a live
+  channel guide for CBC Gem, Xumo Play, Pluto TV and SBS On Demand. Missed
+  windows reschedule; interrupted jobs recover.
+- **Off-peak taping**: run watchlist/subscription checks and recordings daily
+  at a chosen hour.
+
+### Access
+
+- **Per-service cookies**: paste a cookies.txt, `Set-Cookie:` lines, a
+  `name=value; ...` header, or click **From browser** to import only the
+  selected service from installed Firefox-family or Chromium-family browsers.
+  Browsers are read only on that click — never at startup or in the
+  background. Modern Chrome/Edge v20 app-bound cookies are **not supported**:
+  use Firefox (read automatically) or paste cookies manually. Includes a
+  saved-session check and an "Open sign-in page" shortcut. When a download
+  says login is required, the error bar offers **Import cookies & retry** for
+  that service only: it imports once and retries the download once
+  automatically.
+- **Region relays**: split-tunnel routing for region-locked services, with
+  user relays (HTTP/SOCKS5/Tor, or the bundled `tools/relay_server.py`),
+  per-service route overrides and `FTA_PROXY`. Free public relay pools (run by
+  third parties) are available but **off by default**; enable them explicitly
+  in Settings > Behavior. Login cookies and auth headers are never sent through
+  free public relays.
+- **Protected streams**: not supported in this build; FTA shows a clear
+  not-supported message when a title is protected.
+- **Generic fallback**: pages outside the registry are scanned for `og:video`,
+  JSON-LD video data, `<video>`/`<source>` elements, embedded player iframes
+  and linked RSS/Atom feeds.
+
+### Interface
+
+- **Themes**: Dark, Light, or System (follows the Windows app mode), applied
+  immediately to all open windows via Settings > Downloads > Appearance.
+- **Keyboard shortcuts** (full list under Help > Keyboard shortcuts or `F1`):
+  `Ctrl+L` focus link box, `Enter` fetch, `Ctrl+V` paste a link,
+  `Ctrl+F` focus the current tab's filter, `Ctrl+1`..`Ctrl+5` switch tabs,
+  `F5` refresh, `Delete` remove selected queue items, `Ctrl+,` settings,
+  `Ctrl+O` downloads folder, `Ctrl+Q` quit, `Esc` clear/close.
+- **Context menus** on Queue, Library and Services rows (open file/folder,
+  copy source link, retry, cancel, remove; open service site, copy site link,
+  copy service ID).
+- **Services tab** with region filter, debounced search, and a live health
+  check sweep that reports progress and can be stopped.
+- **Settings** grouped into Downloads, Quality and tracks, Library, Behavior
+  and Post-download command, with Restore defaults.
+- **Tools menu**: in Simple mode, everyday items (Settings, Find a show or
+  movie, download folder, desktop shortcut) with an **Advanced tools** submenu
+  for cookies, relays, watchlists, subscriptions, DVR, library tools, archive
+  search, backup/restore and redacted log export. Advanced mode shows them all
+  directly.
+- **Help menu**: App checkup, Check for updates, Keyboard shortcuts, About FTA
+  and Open log file.
+- Completion sound (once when the queue drains), keep-awake during downloads,
+  2 MB log rotation with a tailing Log tab, and high-DPI awareness on Windows.
+- **Safety defaults**: all first-run tool downloads are HTTPS + SHA-256
+  verified, log export is redacted, and free relays are opt-in.
+  See [`SECURITY.md`](SECURITY.md).
+
+## Screenshots
+
+Simple Home tab with one-click download, popular service tiles and recent
+downloads:
+
+![FTA Home tab](docs/screenshots/main-window.png)
+
+![FTA Queue tab](docs/screenshots/queue-tab.png)
+
+![FTA Library tab](docs/screenshots/library-tab.png)
+
+![FTA simple Settings](docs/screenshots/settings.png)
+
+Guided sign-in helper:
+
+![Guided sign-in](docs/screenshots/guided-signin.png)
+
+Advanced mode restores the full services table and expert tools:
+
+![Advanced services](docs/screenshots/services-advanced.png)
+
+## Quick start
+
+Unzip, double-click `FTA.bat`.
+
+To build a standalone `FTA.exe`, double-click `build-fta-exe.bat`.
+
+Downloads go to `downloads\` by default; change it with **Choose folder...**
+or Settings > Save downloads to. Click **Advanced mode** in the top bar to
+reach the full services list, cookies, relays and other expert tools.
+
+## Settings
+
+All preferences live in `config/settings.json` and are editable from
+**Tools > Settings...**:
+
+| Section | Options |
+|---|---|
+| Downloads | download folder, parallel downloads, appearance (dark/light/system), bandwidth limit (KB/s), auto-retry failed items |
+| Quality and tracks | quality cap, container, audio format, audio track, audio language, subtitle mode, threads, subtitle languages |
+| Library | folder layout, episode naming, NFO, sidecar, metadata, archive mode |
+| Behavior | audio only, watch clipboard, free relays, notification sound, taskbar flash, keep awake, update check, off-peak taping hour, idle auto-check interval, episode picker, simple mode, start minimized, text size |
+| Post-download command | optional command run per file with `{file}`, `{title}`, `{service}` placeholders |
+
+The default Settings dialog is a compact simple view (save folder, quality,
+theme, audio only, subtitles, text size, start minimized, desktop shortcut);
+click **Advanced settings...** for the full table above.
+
+## Command line
+
+Run `python -m fta.cli <command>`; `python -m fta.cli --help` lists every
+option.
+
+```
+probe <url>                         show service, streams and notes for a link
+get <url> [--out DIR] [--audio] [--duration N] [--archive] [--hook CMD]
+    [--quality best|2160p|1080p|720p|480p] [--container auto|mp4|mkv]
+    [--audio-format mp3|m4a|flac|opus|vorbis|wav]
+    [--audio-codec auto|ec-3|ac-3|aac|opus] [--audio-lang LANG]
+    [--subs embed|srt|none] [--sub-langs LANGS] [--threads N] [--rate-limit KBPS]
+batch <file> [same download flags as get]
+services [--region R] [--status S] [--check]
+find <title> [--region R] [--json]
+verify [--library DIR]
+repair [--root DIR] [--dry-run]
+organize [--layout plex|jellyfin|kodi|flat] [--root DIR] [--dry-run]
+dupes [--root DIR] [--delete]
+sub add <url> [--limit N] [--keep-latest N] [--audio] [--backlog]
+sub list | remove <id> | check [id] | import <file.opml>
+watch add <url> [--backlog] | list | remove <id> | check
+dvr add <url> --at WHEN [--duration D] [--recur daily|weekly|weekdays]
+dvr list | remove <id> | cancel <id> | channels [service] | tick | run
+archive search <query> [--rows N] [--mediatype T]
+archive wayback <url> [--timestamp YYYYMMDD] [--download]
+cookies list | import | remove | check | from-browser
+relay add|list|check|remove|route|free|speed|best ...
+backup [--out FILE] | restore <file> [--dry-run]
+log export [FILE]
+update [--force] [--check]
+doctor
+completion bash
+```
+
+`get` and `batch` accept the same quality, container, audio track/language,
+subtitle, thread and rate-limit flags as Settings; flags you omit keep the
+saved settings. `fta completion bash` prints a bash completion script to
+source in your profile.
+
+## Files and configuration
+
+Everything is stored under the FTA folder (or the directory named by
+`FTA_HOME`):
+
+```
+config/settings.json            preferences
+config/cookies/<service>.txt    per-service browser cookies (sensitive)
+config/relays.json              relay profiles
+config/relay_routes.json        per-service relay routes
+config/watchlists.json          watchlists
+config/subscriptions.json       feed/playlist subscriptions
+config/recordings.json          DVR schedule
+data/history.jsonl              download history
+data/service_status.json        health sweep results
+downloads/                      default download folder
+logs/fta.log                    application log (rotates at 2 MB)
+```
+
+## Troubleshooting
+
+- **First launch fails or says tools are missing**: FTA downloads its helper
+  tools on first run and needs an internet connection for that. Run the
+  **Setup wizard...** from Tools; if the download is blocked, check
+  `logs/fta.log`. `Help > App checkup` or `fta doctor` shows which tools are
+  installed (`MISSING` means not fetched yet).
+- **A service will not resolve**: click the service tile on Home and use the
+  guided sign-in helper (or `Tools > Advanced tools > Import cookies...`) if
+  it needs a sign-in, and set a region relay (Advanced
+  `Tools > Region relays / free relays...` or `fta relay add ...`) if it is
+  geo-locked. `fta probe <url>` prints service, streams and notes for a link.
+- **A protected stream is refused**: protected streams are not supported in
+  this build; FTA shows a clear not-supported message. Try another link.
+- **Logs and privacy**: `logs/fta.log` rotates at 2 MB; use the Log tab or
+  `Help > Open log file`. Share diagnostics with `Tools > Export redacted
+  log...` (or `fta log export`), which strips tokens, cookies and paths.
+- **Where is my data?**: everything lives under the FTA folder (or `FTA_HOME`);
+  see "Files and configuration" above. Copying the folder to a USB drive keeps
+  the app portable.
+- **Reset settings**: `Settings... > Restore defaults` resets preferences only;
+  cookies, watchlists and downloads are untouched. Back up first with
+  `Tools > Back up settings...`.
+- **"Couldn't read the service list"**: the release folder is incomplete or
+  `fta/data/services.json` is damaged; extract the release zip again.
+- **Reporting a problem**: open an issue at
+  <https://github.com/cookedagain/FTA-Media-Downloader/issues> with
+  reproduction steps and a redacted log (no cookies or personal paths).
+
+## Services
+
+The registry (`fta/data/services.json`) maps URLs to services and picks a
+resolution path:
+
+1. **Native yt-dlp extractors** for sites yt-dlp supports directly.
+2. **Region resolvers** in `fta/resolvers/` for Australian, New Zealand and
+   Canadian services, Pluto TV, and public preview layers (Netflix, Apple TV+,
+   Paramount+, Plex, Stan).
+3. **Your own sign-in**: for services that require an account, import your
+   browser cookies for that service (Tools > Import cookies for a service,
+   **From browser**, `fta cookies ...`, or the error bar's **Import cookies &
+   retry**). FTA only reads browsers on that click, only uses cookies for that
+   service's hosts, and reports v20 app-bound cookies as unsupported (use
+   Firefox or paste manually).
+4. **Generic page reader**: extracts media from pages outside the registry.
+5. **Protected streams**: not supported in this build; FTA shows a clear
+   not-supported message.
+
+Adding a service is a data change: add a row to `fta/data/services.json` (id,
+name, regions, hosts, home, category, resolver, engine, auth, access). Custom
+resolvers are registered in `fta/resolvers/__init__.py`.
+
+## Releases
+
+`python tools/make_release.py` builds `logs/rel<version digits>/FTA-v<version>.zip`
+and `SHA256SUMS.txt` from an explicit file list (`CORE_FILES` plus
+`fta/MANIFEST.txt`). The release zip contains only the scripts needed to run:
+`FTA.bat`, `fta_app.py`, `requirements.txt`, `LICENSE` and the `fta/` runtime
+package. Tests, docs, tools, internal notes and runtime state are not part of
+the zip. The release build extracts the zip and imports FTA from it as a
+verification step. `python tools/smoke_release.py` additionally checks the
+`SHA256SUMS.txt` hash and runs the CLI and headless GUI smoke against the
+extracted release. A ready-to-use CI workflow lives in
+`docs/ci-workflow.yml`; copy it to `.github/workflows/ci.yml` to run pyflakes,
+the unit suite, the GUI smoke and the release build on Python 3.12 and 3.14
+for every push and pull request.
+
+Versioning increments the patch number per release (`1.1.0` -> `1.1.1`),
+rolling over at `.9` (`1.1.9` -> `1.2.0`).
+
+## Development
+
+```
+python -m unittest tests.test_fta       unit test suite
+python -m pyflakes fta fta_app.py tests tools
+python tools/gui_smoke.py              headless GUI smoke test (optional FTA_HOME)
+python tools/make_release.py           build and verify a release zip
+python tools/smoke_release.py [zip]    check SHA256SUMS, CLI and GUI smoke on a release zip
+build-fta-exe.bat                      optional standalone dist\FTA.exe (PyInstaller, Tk)
+```
+
+`build-fta-exe.bat` sets up Python if needed, creates an isolated
+`build\exe-venv`, installs PyInstaller plus the runtime libraries, and bundles
+Tkinter and `fta/data` into a windowed one-file `dist\FTA.exe`. The exe keeps
+its config, data, downloads, logs and downloaded helper tools in the folder it
+sits in, so it stays portable; the release zip remains scripts-only.
+
+Environment variables: `FTA_HOME` (data/config root), `FTA_BIN` (tools
+folder), `FTA_PROXY` (global proxy), `FTA_DEBUG` (debug logging). TLS
+certificate verification is always on and cannot be disabled by environment.
+
+Project layout:
+
+```
+FTA.bat                  portable launcher
+fta_app.py               desktop app entry point
+fta/                     runtime package (see fta/MANIFEST.txt)
+  gui/app.py             main window
+  gui/dialogs.py         tools dialogs, onboarding and guided sign-in
+  gui/simple.py          simple-mode tiles, friendly errors, shortcut helper
+  gui/dnd.py             native Windows drag-and-drop
+  gui/theme.py           dark/light/system palettes and text scaling
+  pipeline.py, engines.py, queue.py, registry.py, ...
+  resolvers/             per-site resolvers
+  data/services.json     service registry
+tests/test_fta.py        unit tests
+tools/                   build, smoke test and relay server scripts
+docs/SERVICES.md         full service catalog
+SECURITY.md              security and privacy notes
+```
+
+## License
+
+GPL-3.0-or-later; see `LICENSE`. Vendored libraries under `libs/` keep their
+own licenses.
+
+## Security and privacy
+
+No telemetry, no accounts of its own, all state is local. See
+[`SECURITY.md`](SECURITY.md). HTTPS certificates are always verified using
+the certifi CA bundle installed with the runtime libraries in `libs/`.

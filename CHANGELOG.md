@@ -1,0 +1,82 @@
+# Changelog
+
+## 1.1.2 - 2026-12-24
+
+Security hardening and simpler launchers.
+
+- **Two simple bat files**: `FTA.bat` double-click starts the app (first run
+  downloads a SHA-256-verified portable Python with curl/certutil);
+  `build-fta-exe.bat` builds `dist\FTA.exe` with Tkinter through
+  `tools/build_exe.py`. Desktop shortcuts use native ShellLink COM, and shell
+  completion is bash-only.
+- **Launcher reliability**: Python candidates must pass a Python 3.12+ and
+  Tkinter check; a broken `bin\python` is replaced before extraction, download
+  progress is shown, and `fta_app.py` logs startup failures and shows a
+  plain-English error window instead of failing silently.
+- **First-run setup on other drives**: pip's temporary folder is kept beside
+  `libs/` so installing Python libraries no longer fails with WinError 17 when
+  FTA is unzipped on a different drive (for example a USB stick).
+- **Cookie import hardening**: browser cookies are read only on a per-service
+  click (never at startup or in the background). Removed app-bound v20
+  encryption/elevation and browser-debugging workarounds and unused v11
+  handling; v20 cookies are reported as unsupported with guidance to use
+  Firefox or paste cookies manually.
+- **One-click login recovery**: a login-required error offers **Import cookies
+  & retry** for that service only; after a successful import it retries the
+  download once automatically.
+- **Relay trust travels with the proxy**: `relay.ProxyRoute` carries whether a
+  proxy is user-configured, free or unknown. Only explicit user relays and
+  `FTA_PROXY` are trusted; free, unknown and resolver-supplied proxies never
+  receive cookies or auth headers. Trust is never re-derived from the mutable
+  free-relay cache.
+- **Redirect hardening**: proxy and direct redirects drop cookie/auth headers
+  when the target host changes; TLS verification stays on.
+- **TLS always on**: removed the insecure TLS environment opt-out completely
+  from code, docs and tests.
+- Protected streams report a clear not-supported message.
+
+## 1.1.1 - 2026-12-24
+
+Simple-mode interface and consumer-friendly first run.
+
+### Simple by default
+
+- **Home tab**: big **Paste link and Download** button, popular service tiles,
+  recent downloads with **Play** / **Show in folder**, and a detected-link
+  strip with **Follow this show**, **Subscribe** and **Schedule live** actions.
+- **Simple / Advanced mode**: Simple mode is on by default and hides the
+  1,028-row services table and Log tab; one click (top bar or Tools) brings
+  all advanced tools back. Setting is remembered.
+- **Guided sign-in**: clicking a service tile opens a helper that opens the
+  service's own sign-in page, imports cookies from your browser, checks the
+  saved session, or falls back to manual cookie import. Tiles show Ready /
+  Signed in / Sign in / Region status.
+- **Compact settings**: default Settings shows save folder, quality, theme,
+  audio-only, subtitles, text size, start minimized and desktop shortcut;
+  **Advanced settings...** opens the full dialog.
+
+### First-run wizard and launcher
+
+- **GUI onboarding**: welcome, automatic verified tool installation
+  (yt-dlp, ffmpeg, N_m3u8DL-RE, Python libraries) with progress and status,
+  download folder, simple-mode choice and optional desktop shortcut.
+- **Faster launch**: normal `FTA.bat` launches no longer run the tool
+  bootstrap on every start; the GUI wizard handles missing tools. **Create
+  desktop shortcut** makes a direct `pythonw` shortcut.
+- **Optional FTA.exe build**: `build-fta-exe.bat` builds a standalone windowed
+  `dist\FTA.exe` with PyInstaller (Tkinter and runtime libraries bundled);
+  config, data, downloads, logs and the downloaded tools stay portable beside
+  the exe.
+- **Plain-language errors**: failed downloads show a friendly message with
+  one-click **Sign in**, **Retry**, **Details** and **Dismiss** actions in the
+  Queue tab instead of raw engine text.
+
+### Quality-of-life
+
+- Drag a link, `.url` shortcut or text file onto the window to start a
+  download (Windows WM_DROPFILES).
+- Completion notification now includes a taskbar flash alongside the optional
+  sound.
+- **Text size** scaling (85%-150%), **Start minimized** option, and a
+  **Create desktop shortcut** action in Tools/Settings.
+- README quick start and screenshots refreshed for the simple flow.

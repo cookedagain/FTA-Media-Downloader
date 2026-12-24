@@ -1,0 +1,2 @@
+# Windows batch launchers: keep exact CRLF bytes in Git, checkouts and archives.
+*.bat -text

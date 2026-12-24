@@ -1,0 +1,266 @@
+"""Paths and persistent state for FTA.
+
+Everything lives under the install folder (portable, USB-stick friendly):
+  config/settings.json   user preferences
+  config/cookies/        optional per-service cookie files (Netscape format)
+  data/history.jsonl     one JSON record per completed download
+  downloads/             default output folder
+  logs/                  app log
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import VERSION
+
+
+def _is_frozen() -> bool:
+    """True inside a PyInstaller-built FTA.exe."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def install_dir() -> Path:
+    env = os.environ.get("FTA_HOME")
+    if env:
+        return Path(env)
+    if _is_frozen():
+        # Portable data/config/bin/downloads live next to FTA.exe (not in the
+        # temporary one-file extraction dir).
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def config_dir() -> Path:
+    return install_dir() / "config"
+
+
+def data_dir() -> Path:
+    return install_dir() / "data"
+
+
+def logs_dir() -> Path:
+    return install_dir() / "logs"
+
+
+def bin_dir() -> Path:
+    env = os.environ.get("FTA_BIN")
+    if env:
+        return Path(env)
+    return install_dir() / "bin"
+
+
+def code_dir() -> Path:
+    if _is_frozen():
+        # Bundled data files are unpacked under PyInstaller's _MEIPASS.
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    return Path(__file__).resolve().parent.parent
+
+
+def libs_dir() -> Path:
+    """Vendored runtime libraries: beside the app (or FTA_HOME), falling back
+    to the code tree when FTA_HOME is pointed elsewhere (tests, portable data)."""
+    p = install_dir() / "libs"
+    if p.is_dir():
+        return p
+    return code_dir() / "libs"
+
+
+def downloads_dir() -> Path:
+    return Path(settings().get("download_dir") or (install_dir() / "downloads"))
+
+
+DEFAULTS = {
+    "download_dir": "",
+    "max_concurrent": 2,
+    "window_geometry": "",
+    "first_run": True,
+    "onboarded": False,             # first-run wizard has been completed
+    "simple_mode": True,            # default simple UI; False = advanced mode
+    "start_minimized": False,
+    "ui_scale": 1.0,                # 0.75 .. 2.0 font scale
+    "theme": "dark",                # dark | light | system
+    "use_free_relays": False,       # third-party public proxies: opt-in only
+    "audio_only": False,
+    "watch_clipboard": True,
+    "archive_metadata": True,
+    "archive_mode": False,
+    "write_sidecar": True,
+    "write_nfo": True,
+    "episode_naming": True,
+    "library_layout": "flat",
+    "subtitle_langs": "en.*,en",
+    "notify_sound": True,
+    "notify_flash": True,
+    "keep_awake": True,
+    "check_updates": False,
+    "schedule_enabled": False,
+    "schedule_hour": 3,
+    "watch_interval_minutes": 240,
+    "post_hook": "",
+    "quality_preference": "best",   # best | 2160p | 1080p | 720p | 480p
+    "container_preference": "",     # "" auto | mp4 | mkv
+    "audio_format": "mp3",          # mp3 | m4a | flac | opus | vorbis | wav
+    "ask_episodes": True,           # ask which episodes to queue on show links
+    "subtitle_mode": "embed",       # embed | srt | none
+    "audio_language": "",           # preferred audio track language, e.g. "en"
+    "audio_codec": "",              # "" auto | ec-3 (EAC3 5.1) | ac-3 | aac
+    "download_threads": 4,          # concurrent fragment downloads (0/1 = off)
+    "bandwidth_limit_kbps": 0,      # 0 = unlimited; applied to yt-dlp downloads
+    "auto_retry": 0,                # automatic retries for failed queue items
+}
+
+_lock = threading.Lock()
+_cache: dict = {}
+# Re-entrant lock for read-modify-write cycles over user-state JSON files
+# (watchlists, subscriptions, recordings, relays ...). Modules
+# wrap each load->change->save in `with config.STATE_LOCK:` and save through
+# atomic_write_text so concurrent threads/processes never see half a file.
+STATE_LOCK = threading.RLock()
+LOG_MAX_BYTES = 2 * 1024 * 1024
+_log_lock = threading.Lock()
+
+
+def atomic_write_text(path, text: str):
+    """Write a text file atomically (temp sibling + os.replace)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name("%s.%d.%d.tmp" % (p.name, os.getpid(), threading.get_ident()))
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(str(tmp), str(p))
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def atomic_write_json(path, obj, **kw):
+    kw.setdefault("indent", 1)
+    kw.setdefault("ensure_ascii", False)
+    atomic_write_text(path, json.dumps(obj, **kw))
+
+
+def tail_text(path, max_bytes: int = 200_000) -> str:
+    """Read the last |max_bytes| of a text file (for large logs)."""
+    p = Path(path)
+    try:
+        with open(p, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max(1, int(max_bytes)))
+            fh.seek(start)
+            raw = fh.read()
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", errors="replace")
+    if start > 0 and "\n" in text:
+        text = text.split("\n", 1)[1]  # drop the partial first line
+    return text
+
+
+def tail_lines(path, limit: int = 500, max_bytes: int = 512_000) -> list:
+    """Last |limit| lines of a file without reading the whole thing."""
+    text = tail_text(path, max_bytes=max_bytes)
+    if not text:
+        return []
+    lines = text.splitlines()
+    limit = int(limit or 0)
+    return lines[-limit:] if limit > 0 else lines
+
+
+def settings_path() -> Path:
+    return config_dir() / "settings.json"
+
+
+def _load_settings_unlocked() -> dict:
+    if "settings" in _cache:
+        return _cache["settings"]
+    out = dict(DEFAULTS)
+    try:
+        raw = json.loads(settings_path().read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            out.update(raw)
+    except (OSError, ValueError):
+        pass
+    _cache["settings"] = out
+    return out
+
+
+def settings() -> dict:
+    with _lock:
+        return _load_settings_unlocked()
+
+
+def save_settings(new: dict | None = None) -> dict:
+    with _lock:
+        cur = _load_settings_unlocked()
+        if new:
+            cur.update(new)
+        atomic_write_text(settings_path(),
+                          json.dumps(cur, indent=2, ensure_ascii=False))
+        _cache["settings"] = cur
+        return cur
+
+
+def reset_cache():
+    with _lock:
+        _cache.clear()
+
+
+class Log:
+    """Tiny thread-safe logger writing to logs/fta.log."""
+
+    def __init__(self, name="fta"):
+        self.name = name
+        self._lock = threading.Lock()
+        self.listeners = []
+
+    def _write(self, level, msg):
+        line = "%s %-5s [%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), level, self.name, msg)
+        with self._lock:
+            with _log_lock:
+                try:
+                    logs_dir().mkdir(parents=True, exist_ok=True)
+                    path = logs_dir() / "fta.log"
+                    try:
+                        if path.is_file() and path.stat().st_size > LOG_MAX_BYTES:
+                            os.replace(str(path), str(path.with_name("fta.log.1")))
+                    except OSError:
+                        pass
+                    with open(path, "a", encoding="utf-8") as fh:
+                        fh.write(line + "\n")
+                except OSError:
+                    pass
+            for cb in list(self.listeners):
+                try:
+                    cb(line)
+                except Exception:
+                    pass
+
+    def info(self, msg):
+        self._write("INFO", msg)
+
+    def warn(self, msg):
+        self._write("WARN", msg)
+
+    def error(self, msg):
+        self._write("ERROR", msg)
+
+    def debug(self, msg):
+        if os.environ.get("FTA_DEBUG"):
+            self._write("DEBUG", msg)
+
+
+def log(name="fta") -> Log:
+    return Log(name)
+
+
+def version_line() -> str:
+    return "FTA %s" % VERSION
