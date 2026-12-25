@@ -72,6 +72,7 @@ class FtaApp:
         self._tray = None
         self._tray_hint_shown = False
         self._quitting = False
+        self._update_available = ""
         self._apply_palette(theme.set_theme(config.settings().get("theme") or "dark"))
         self.root.title("FTA - Media Downloader %s" % VERSION)
         root.geometry(config.settings().get("window_geometry") or self._default_geometry())
@@ -1065,9 +1066,9 @@ class FtaApp:
                         from .. import updater
                         res = updater.check()
                         if res.get("ok") and res.get("update_available"):
-                            txt = ("update available: v%s (Help > Check for updates)"
-                                   % res["latest"])
-                            self._ui_call(lambda t=txt: self.status_lbl.configure(text=t))
+                            self._ui_call(
+                                lambda ver=res["latest"]:
+                                self._note_update_available(ver))
                     except Exception:
                         pass
                 threading.Thread(target=check_upd, daemon=True).start()
@@ -2114,7 +2115,39 @@ class FtaApp:
         tip = "FTA - Media Downloader %s" % VERSION
         if n:
             tip += " - %d active" % n
+        ver = getattr(self, "_update_available", "")
+        if ver:
+            tip += " - update v%s" % ver
         return tip
+
+    def _note_update_available(self, latest):
+        """Mark a newer release as available and tell the user (status bar,
+        tray tooltip, plus a tray balloon when the window is hidden)."""
+        self._update_available = str(latest or "")
+        try:
+            self.status_lbl.configure(
+                text="update available: v%s (Help > Check for updates)"
+                % self._update_available)
+        except Exception:
+            pass
+        try:
+            self._refresh_title()
+        except Exception:
+            pass
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            try:
+                if self.root.state() == "withdrawn":
+                    tray.notify(
+                        "FTA update available",
+                        "Version %s is available. Right-click the tray icon and "
+                        "choose Check for updates." % self._update_available)
+            except Exception:
+                pass
+
+    def _tray_check_updates(self):
+        self._show_from_tray()
+        self.on_check_updates()
 
     def _start_tray(self):
         if os.name != "nt" or getattr(self, "_tray", None) is not None:
@@ -2124,7 +2157,7 @@ class FtaApp:
             t = tray_mod.TrayIcon(
                 callbacks={
                     "show": lambda: self._ui_call(self._show_from_tray),
-                    "check_updates": lambda: self._ui_call(self.on_check_updates),
+                    "check_updates": lambda: self._ui_call(self._tray_check_updates),
                     "quit": lambda: self._ui_call(self._quit),
                 },
                 tooltip=self._tray_tip(),

@@ -9461,6 +9461,41 @@ class TrayTests(TempHome):
             app_mod.FtaApp._notify_done(fake)
         self.assertEqual(notes, [])
 
+    def test_tray_update_notice_and_check_updates_restore(self):
+        from fta.gui import app as app_mod
+        fake = type("FakeApp", (), {})()
+        fake._update_available = ""
+        fake.root = mock.MagicMock()
+        fake.root.state.return_value = "withdrawn"
+        fake.root.title = mock.MagicMock()
+        fake.status_lbl = mock.MagicMock()
+        fake._tray_hint_shown = False
+        fake._refresh_title = lambda: app_mod.FtaApp._refresh_title(fake)
+        fake._tray_tip = lambda: app_mod.FtaApp._tray_tip(fake)
+        fake.q = mock.MagicMock()
+        fake.q.active_count.return_value = 1
+        notes = []
+        tips = []
+        fake._tray = type("Tray", (), {
+            "notify": lambda self, title, msg: notes.append((title, msg)),
+            "set_tooltip": lambda self, tip: tips.append(tip)})()
+        app_mod.FtaApp._note_update_available(fake, "9.9.9")
+        self.assertIn("update available: v9.9.9",
+                      fake.status_lbl.configure.call_args.kwargs["text"])
+        self.assertTrue(tips and "update v9.9.9" in tips[-1])
+        self.assertIn("1 active", tips[-1])
+        self.assertEqual(notes[0][0], "FTA update available")
+        self.assertIn("9.9.9", notes[0][1])
+        notes.clear()
+        fake.root.state.return_value = "normal"
+        app_mod.FtaApp._note_update_available(fake, "9.9.9")
+        self.assertEqual(notes, [])
+        fake._show_from_tray = mock.Mock()
+        fake.on_check_updates = mock.Mock()
+        app_mod.FtaApp._tray_check_updates(fake)
+        fake._show_from_tray.assert_called_once()
+        fake.on_check_updates.assert_called_once()
+
     def test_apply_tray_mode_toggles_icon(self):
         from fta.gui import app as app_mod
 
