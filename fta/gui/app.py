@@ -2157,6 +2157,7 @@ class FtaApp:
             t = tray_mod.TrayIcon(
                 callbacks={
                     "show": lambda: self._ui_call(self._show_from_tray),
+                    "downloads": lambda: self._ui_call(self.on_open_dl),
                     "check_updates": lambda: self._ui_call(self._tray_check_updates),
                     "quit": lambda: self._ui_call(self._quit),
                 },

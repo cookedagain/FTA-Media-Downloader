@@ -12,10 +12,13 @@
 - **System-tray mode (Windows)**: new Settings option keeps FTA in the
   notification area. Closing the window hides FTA (downloads, schedules and
   watchlist checks keep running); double-click the tray icon to reopen, or
-  right-click for Open FTA, Check for updates and Quit FTA. The tooltip shows
+  right-click for Open FTA, Open downloads folder, Check for updates and
+  Quit FTA. The tooltip shows
   active downloads, start-minimized hides straight to the tray, and
   Tools > Exit FTA / Ctrl+Q still quit fully (asking first if downloads are
-  active). A tray notification announces when the queue finishes while the
+  active). First-run library setup now uses the same dependency pins as
+  `requirements.txt` when that file is missing. A tray notification announces
+  when the queue finishes while the
   window is hidden, and the tray menu's Check for updates restores the window
   first; the daily check adds any newer version to the tooltip and notifies
   via the tray when hidden. Uses only the Windows API already in the Python

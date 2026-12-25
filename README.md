@@ -116,7 +116,7 @@ window unless noted.
 | `Ctrl+O` | Open the downloads folder |
 | `Ctrl+Q` | Quit (asks when downloads are active) |
 | Close (`X`) | With system-tray mode on, hides FTA to the notification area; downloads continue |
-| Tray icon | Double-click to reopen; right-click for Open FTA, Check for updates and Quit FTA |
+| Tray icon | Double-click to reopen; right-click for Open FTA, Open downloads folder, Check for updates and Quit FTA |
 | `F1` | Show the shortcut list |
 | Right-click | Context menu on Queue, Library and Services rows (open, copy link, retry, cancel, remove) |
 

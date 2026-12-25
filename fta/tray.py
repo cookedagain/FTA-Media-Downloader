@@ -16,6 +16,7 @@ import threading
 NIN_BALLOONUSERCLICK = 0x0405
 DEFAULT_MENU = (
     ("Open FTA", "show"),
+    ("Open downloads folder", "downloads"),
     ("Check for updates", "check_updates"),
     None,
     ("Quit FTA", "quit"),

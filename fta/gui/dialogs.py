@@ -2024,7 +2024,7 @@ def shortcuts_dialog(root):
         ("Ctrl+O", "Open the downloads folder"),
         ("Ctrl+Q", "Quit (asks when downloads are active)"),
         ("Close (X)", "In system-tray mode, hides FTA to the tray; downloads continue"),
-        ("Tray icon", "Double-click to reopen; right-click to open, check updates or quit"),
+        ("Tray icon", "Double-click to reopen; right-click to open, open downloads, check updates or quit"),
         ("F1", "Show this shortcut list"),
         ("Right-click", "Context menu: open, copy link, retry, cancel, remove"),
     ]

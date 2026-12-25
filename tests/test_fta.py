@@ -59,6 +59,30 @@ class BootstrapTests(unittest.TestCase):
                 mock.patch.object(bootstrap, "install_libs"):
             self.assertTrue(bootstrap.ensure_libs(quiet=True))
 
+    def test_install_libs_fallback_pins_match_requirements_txt(self):
+        from fta import bootstrap
+        req_lines = [
+            ln.strip() for ln in (ROOT / "requirements.txt").read_text(
+                encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
+        self.assertEqual(set(req_lines), set(bootstrap.FALLBACK_REQUIREMENTS))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            libs = root / "libs"
+            cap = {}
+
+            def fake_call(args, **kw):
+                cap["args"] = args
+                return 0
+
+            with mock.patch.object(bootstrap.config, "libs_dir", return_value=libs), \
+                    mock.patch.object(bootstrap.config, "code_dir", return_value=root), \
+                    mock.patch.object(bootstrap.subprocess, "call", side_effect=fake_call):
+                self.assertTrue(bootstrap.install_libs())
+            for pin in bootstrap.FALLBACK_REQUIREMENTS:
+                self.assertIn(pin, cap["args"])
+            self.assertNotIn("2.32.5", " ".join(cap["args"]))
+
     def test_install_libs_keeps_pip_temp_on_target_drive(self):
         from fta import bootstrap
         with tempfile.TemporaryDirectory() as td:
@@ -9526,6 +9550,7 @@ class TrayTests(TempHome):
             self.assertIsNotNone(fake._tray)
             self.assertIs(FakeTrayIcon.instances[0], fake._tray)
             self.assertIn("show", fake._tray.callbacks)
+            self.assertIn("downloads", fake._tray.callbacks)
             self.assertIn("quit", fake._tray.callbacks)
             app_mod.FtaApp._apply_tray_mode(fake, {"tray_mode": False})
             self.assertIsNone(fake._tray)

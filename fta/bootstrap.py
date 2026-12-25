@@ -30,6 +30,10 @@ from pathlib import Path
 from . import VERSION, config
 
 LIBS_MODULES = ("requests", "socks", "Crypto", "pywidevine")
+# Fallback pins used only when requirements.txt is missing from the tree; keep
+# in step with requirements.txt (a test enforces this).
+FALLBACK_REQUIREMENTS = ("requests>=2.34.2", "pycryptodome>=3.24.1",
+                         "pywidevine>=1.9.0,<2", "PySocks>=1.7.1")
 
 UA = {"User-Agent": "FTA/%s" % VERSION}
 GH_API = "https://api.github.com/repos/%s/releases/latest"
@@ -347,8 +351,7 @@ def install_libs():
     base = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
             "--no-warn-script-location", "--upgrade", "--target", str(libs)]
     args = base + (["-r", str(req)] if req.is_file()
-                   else ["requests>=2.32.5", "pycryptodome>=3.23.0",
-                         "pywidevine>=1.9.0,<2", "PySocks>=1.7.1"])
+                   else list(FALLBACK_REQUIREMENTS))
     # pip unpacks wheels under TEMP and then moves them into --target. On
     # Windows an app on another drive (e.g. a USB stick) makes that move fail
     # with WinError 17, so keep pip's temp folder beside libs on the same drive.
