@@ -73,16 +73,39 @@ def routes_path() -> Path:
     return config.config_dir() / ROUTES_FILE
 
 
-def load_relays() -> list:
+_RELAYS_CACHE = {"sig": None, "rows": []}
+_ROUTES_CACHE = {"sig": None, "routes": {}}
+
+
+def _file_sig(path: Path):
     try:
-        raw = json.loads(relays_path().read_text(encoding="utf-8"))
-        return [r for r in raw if isinstance(r, dict) and r.get("url")]
+        st = path.stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def load_relays() -> list:
+    path = relays_path()
+    sig = _file_sig(path)
+    if sig is None:
+        return []
+    if _RELAYS_CACHE["sig"] == sig:
+        return [dict(r) for r in _RELAYS_CACHE["rows"]]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        rows = [r for r in raw if isinstance(r, dict) and r.get("url")]
     except (OSError, ValueError):
         return []
+    _RELAYS_CACHE["sig"] = sig
+    _RELAYS_CACHE["rows"] = [dict(r) for r in rows]
+    return rows
 
 
 def save_relays(rows: list):
     config.atomic_write_text(relays_path(), json.dumps(rows, indent=1))
+    _RELAYS_CACHE["sig"] = _file_sig(relays_path())
+    _RELAYS_CACHE["rows"] = [dict(r) for r in rows if isinstance(r, dict) and r.get("url")]
 
 
 def add_relay(relay_id: str, region: str, url: str, note: str = "") -> dict:
@@ -113,16 +136,27 @@ def get_relay(relay_id: str):
 
 
 def load_routes() -> dict:
+    path = routes_path()
+    sig = _file_sig(path)
+    if sig is None:
+        return {}
+    if _ROUTES_CACHE["sig"] == sig:
+        return dict(_ROUTES_CACHE["routes"])
     try:
-        raw = json.loads(routes_path().read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        routes = raw if isinstance(raw, dict) else {}
     except (OSError, ValueError):
         return {}
+    _ROUTES_CACHE["sig"] = sig
+    _ROUTES_CACHE["routes"] = dict(routes)
+    return dict(routes)
 
 
 def save_routes(routes: dict):
     config.config_dir().mkdir(parents=True, exist_ok=True)
     config.atomic_write_text(routes_path(), json.dumps(routes, indent=1))
+    _ROUTES_CACHE["sig"] = _file_sig(routes_path())
+    _ROUTES_CACHE["routes"] = dict(routes)
 
 
 def set_route(service_id: str, relay_id: str):
@@ -138,8 +172,8 @@ def set_route(service_id: str, relay_id: str):
 
 def healthy_relays():
     """User relays that aren't flagged dead by a recent health pass."""
-    rows = [r for r in load_relays() if r.get("healthy") is not False]
     all_rows = load_relays()
+    rows = [r for r in all_rows if r.get("healthy") is not False]
     return rows if rows else all_rows
 
 

@@ -289,6 +289,7 @@ def _prune_files(item: dict, keep_latest: int, log=None) -> int:
         return 0
     old, recent = records[:-keep], records[-keep:]
     removed = 0
+    removed_paths = []
     for rec in old:
         for f in (rec.get("files") or []):
             p = Path(str(f))
@@ -300,10 +301,17 @@ def _prune_files(item: dict, keep_latest: int, log=None) -> int:
                         target.unlink()
                         if target == p:
                             removed += 1
+                            removed_paths.append(str(f))
                 except OSError:
                     pass
         if log:
             log.info("subscription retention: removed old item %s" % str(rec.get("title") or rec.get("url"))[:80])
+    if removed_paths:
+        try:
+            from . import library
+            library.remove_history_paths(removed_paths)
+        except Exception:
+            pass
     item["downloads"] = recent
     return removed
 
@@ -354,7 +362,6 @@ def check(sub_id: str, queue=None, download=None, fetch=None, log=None) -> dict:
                 "error": str(ex)[:160]}
     entries = [e for e in (info.get("items") or [])
                if isinstance(e, dict) and _key(e)]
-    keys = [_key(e) for e in entries]
     seen = set(item.get("seen") or [])
     fresh, fresh_seen = [], set()
     for e in entries:
@@ -367,6 +374,7 @@ def check(sub_id: str, queue=None, download=None, fetch=None, log=None) -> dict:
     urls = [_key(e) for e in selected]
     files, pruned, last_err = [], 0, ""
     failed_keys = set()
+    delivered_keys = set()
     if selected and download is not None:
         for e in selected:
             try:
@@ -385,6 +393,7 @@ def check(sub_id: str, queue=None, download=None, fetch=None, log=None) -> dict:
             if got:
                 files.extend(got)
                 pruned += record_download(sub_id, e, got)
+                delivered_keys.add(_key(e))
             else:
                 failed_keys.add(_key(e))
     elif selected and queue is not None:
@@ -393,17 +402,21 @@ def check(sub_id: str, queue=None, download=None, fetch=None, log=None) -> dict:
                 queue.add_many_for_sub(sub_id, selected)
             else:
                 queue.add_many(urls)
+            delivered_keys.update(urls)
         except Exception:
             failed_keys.update(urls)
+            last_err = "couldn't queue new subscription entries"
             if log:
-                log.warn("couldn't queue new subscription entries")
+                log.warn(last_err)
     with config.STATE_LOCK:
         items = load()
         cur = next((i for i in items if i.get("id") == sub_id), None)
         if cur is None:
             cur = item
             items.append(cur)
-        cur["seen"] = sorted((seen | set(keys)) - failed_keys)
+        # only entries that were actually queued/downloaded are marked seen:
+        # entries skipped by `limit` stay fresh for the next check
+        cur["seen"] = sorted(seen | (delivered_keys - failed_keys))
         cur["last_checked"] = int(time.time())
         cur["last_error"] = last_err
         if not cur.get("title") and info.get("title"):

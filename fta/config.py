@@ -198,19 +198,20 @@ def _load_settings_unlocked() -> dict:
 
 
 def settings() -> dict:
+    # callers get a copy so no one can mutate the shared cache behind the lock
     with _lock:
-        return _load_settings_unlocked()
+        return dict(_load_settings_unlocked())
 
 
 def save_settings(new: dict | None = None) -> dict:
     with _lock:
-        cur = _load_settings_unlocked()
+        cur = dict(_load_settings_unlocked())
         if new:
             cur.update(new)
         atomic_write_text(settings_path(),
                           json.dumps(cur, indent=2, ensure_ascii=False))
         _cache["settings"] = cur
-        return cur
+        return dict(cur)
 
 
 def reset_cache():

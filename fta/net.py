@@ -41,9 +41,16 @@ class HttpError(Exception):
         self.body = body
 
 
+_SSL_CONTEXT = None
+
+
 def _ssl_context():
-    """TLS verification is always on (verified CA bundle, hostname checked)."""
-    return ssl.create_default_context(cafile=_certifi_cafile())
+    """TLS verification is always on (verified CA bundle, hostname checked).
+    The context is reused so repeated requests don't re-parse the CA bundle."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = ssl.create_default_context(cafile=_certifi_cafile())
+    return _SSL_CONTEXT
 
 
 def make_headers(headers=None, referer=None):
@@ -73,17 +80,41 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new
 
 
+def _load_cookie_jar(cookie_file):
+    """Load a Netscape cookie file; expiry 0 means a session cookie (Python
+    3.14 treats it as epoch-expired inside CookieJar.add_cookie_header)."""
+    jar = http.cookiejar.MozillaCookieJar(str(cookie_file))
+    jar.load(ignore_discard=True, ignore_expires=True)
+    for cookie in jar:
+        if cookie.expires in (0, "0", ""):
+            cookie.expires = None
+    return jar
+
+
 def build_opener(cookie_file=None):
     handlers = [urllib.request.HTTPSHandler(context=_ssl_context()),
                 _SafeRedirectHandler()]
     if cookie_file:
         try:
-            jar = http.cookiejar.MozillaCookieJar(str(cookie_file))
-            jar.load(ignore_discard=True, ignore_expires=True)
+            jar = _load_cookie_jar(cookie_file)
             handlers.append(urllib.request.HTTPCookieProcessor(jar))
         except (OSError, http.cookiejar.LoadError):
             pass
     return urllib.request.build_opener(*handlers)
+
+
+def netscape_cookie_header(cookie_file, url: str) -> str:
+    """Cookie header for |url| from a Netscape cookie file (or '')."""
+    if not cookie_file:
+        return ""
+    try:
+        jar = _load_cookie_jar(cookie_file)
+        req = urllib.request.Request(url)
+        jar.add_cookie_header(req)
+        return (req.get_header("Cookie")
+                or req.unredirected_hdrs.get("Cookie") or "")
+    except Exception:
+        return ""
 
 
 def _decode_body(raw, headers):
@@ -177,7 +208,8 @@ def _report_dead_proxy(proxy):
         pass
 
 
-def _proxy_request(url, req_headers, data, method, timeout, proxy):
+def _proxy_request(url, req_headers, data, method, timeout, proxy,
+                   max_bytes=None):
     """One request through an HTTP/SOCKS proxy via requests (libs/), tolerant of
     partial bodies. Redirects are followed manually so credentials are stripped
     when a redirect changes host and TLS verification is always on.
@@ -217,17 +249,21 @@ def _proxy_request(url, req_headers, data, method, timeout, proxy):
                 raise HttpError(status, current, body)
             chunks = []
             got = 0
+            limit = int(max_bytes) if max_bytes else None
             try:
                 for chunk in r.iter_content(chunk_size=65536):
                     if not chunk:
                         continue
                     chunks.append(chunk)
                     got += len(chunk)
-                    if got >= 2_500_000:
+                    if limit and got >= limit:
                         break
             except Exception:
                 pass  # keep whatever arrived (dropped transfers are common on big pages)
-            return r.url or current, status, b"".join(chunks)
+            body = b"".join(chunks)
+            if limit:
+                body = body[:limit]
+            return r.url or current, status, body
         finally:
             try:
                 r.close()
@@ -236,9 +272,39 @@ def _proxy_request(url, req_headers, data, method, timeout, proxy):
     raise HttpError(310, url, b"too many redirects")
 
 
+def _read_body(resp, max_bytes=None):
+    """Read and decode a response body, limiting decoded output to max_bytes."""
+    headers = getattr(resp, "headers", None)
+    enc = (headers.get("Content-Encoding") or "").lower() if headers else ""
+    if not max_bytes:
+        return _decode_body(resp.read(), headers)
+    limit = int(max_bytes)
+    if enc in ("gzip", "x-gzip", "deflate"):
+        import zlib
+        if enc == "deflate":
+            head = resp.read(2)
+            if len(head) == 2 and ((head[0] << 8) + head[1]) % 31 == 0:
+                wbits = zlib.MAX_WBITS
+            else:
+                wbits = -zlib.MAX_WBITS
+            dec = zlib.decompressobj(wbits)
+            out = bytearray(dec.decompress(head))
+        else:
+            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            out = bytearray()
+        while len(out) < limit:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            out.extend(dec.decompress(chunk))
+        return bytes(out[:limit])
+    raw = resp.read(limit)
+    return _decode_body(raw, headers)[:limit]
+
+
 def request_bytes(url, headers=None, data=None, method=None, timeout=25,
                   referer=None, cookie_file=None, max_bytes=None,
-                  direct=False, allow_free=True):
+                  direct=False, allow_free=True, route=None):
     """Fetch a URL, returning (final_url, status, bytes).
 
     Raises HttpError on HTTP 4xx/5xx; other network errors propagate.
@@ -256,7 +322,13 @@ def request_bytes(url, headers=None, data=None, method=None, timeout=25,
         req_headers["Content-Type"] = "application/json"
     elif isinstance(data, str):
         data = data.encode("utf-8")
-    route = None if direct else _proxy_route(url)
+    if direct:
+        route = None
+    elif route is None:
+        route = _proxy_route(url)
+    elif not hasattr(route, "url"):
+        from . import relay
+        route = relay.ProxyRoute(route, "user", trusted=True) if route else relay.ProxyRoute()
     proxy = route.url if route else ""
     if proxy and not route.trusted:
         if not allow_free:
@@ -264,17 +336,26 @@ def request_bytes(url, headers=None, data=None, method=None, timeout=25,
         else:
             req_headers = strip_credentials(req_headers)
             cookie_file = None
+    if proxy and cookie_file and not any(
+            str(k).lower() == "cookie" for k in req_headers):
+        # requests has no cookie jar here: carry cookies across trusted relays
+        cookie_header = netscape_cookie_header(cookie_file, url)
+        if cookie_header:
+            req_headers["Cookie"] = cookie_header
     if proxy:
-        final, status, raw = _proxy_request(url, req_headers, data, method, timeout, proxy)
-        if max_bytes:
-            raw = raw[:max_bytes]
+        final, status, raw = _proxy_request(
+            url, req_headers, data, method, timeout, proxy, max_bytes=max_bytes)
         return final, status, raw
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     opener = build_opener(cookie_file)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read(max_bytes) if max_bytes else resp.read()
-            raw = _decode_body(raw, resp.headers)
+            try:
+                raw = _read_body(resp, max_bytes)
+            except http.client.IncompleteRead as e:
+                raw = _decode_body(e.partial or b"", resp.headers)
+                if max_bytes:
+                    raw = raw[:int(max_bytes)]
             return resp.geturl(), getattr(resp, "status", 200), raw
     except urllib.error.HTTPError as e:
         try:

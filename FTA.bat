@@ -47,12 +47,10 @@ echo First run: setting up Python in bin\python ...
 if not exist "bin" mkdir "bin"
 where curl >nul 2>nul || exit /b 1
 curl.exe -fL --progress-bar -o "bin\python.tar.gz" "%PY_URL%" || exit /b 1
-certutil -hashfile "bin\python.tar.gz" SHA256 > "%TEMP%\fta-py-hash.txt" || exit /b 1
-findstr /i /c:"%PY_SHA256%" "%TEMP%\fta-py-hash.txt" >nul || exit /b 1
+certutil -hashfile "bin\python.tar.gz" SHA256 | findstr /i /c:"%PY_SHA256%" >nul || exit /b 1
 if exist "bin\python" rd /s /q "bin\python"
 tar -xzf "bin\python.tar.gz" -C "bin" || exit /b 1
 del "bin\python.tar.gz" >nul 2>nul
-del "%TEMP%\fta-py-hash.txt" >nul 2>nul
 "bin\python\python.exe" -c "import sys, tkinter; sys.exit(sys.version_info < (3, 12))" >nul 2>nul || exit /b 1
 call :usebundled
 exit /b 0

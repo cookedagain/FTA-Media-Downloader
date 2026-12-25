@@ -193,6 +193,22 @@ def _relay_proxy(url: str):
         return None
 
 
+def _json_from_output(text: str):
+    """First JSON object in yt-dlp stdout (tolerates diagnostic noise)."""
+    dec = json.JSONDecoder()
+    text = text or ""
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj, text[i:end]
+    raise ValueError("no JSON object in output")
+
+
 def _safe_engine_creds(proxy, cookie_file, headers, log=None):
     """Keep login cookies and auth headers off untrusted relays.
 
@@ -247,12 +263,11 @@ def ytdlp_extract(url: str, cookie_file=None, timeout=90, log=None, proxy=None) 
                 err = line.strip()
         if "known to use DRM" in err or "known to use DRM" in (out or ""):
             raise ResolveError(
-                "this service's streams are DRM-protected; FTA needs a resolver for it "
-                "(try `fta probe <url>` to see what is available)")
+                "this service's streams are protected; try `fta probe <url>` "
+                "to see the streams FTA can decrypt")
         raise ResolveError(err[:300] or "yt-dlp could not read this link")
     try:
-        start = out.find("{")
-        info = json.loads(out[start:])
+        info, raw_info = _json_from_output(out)
     except ValueError as ex:
         raise ResolveError("yt-dlp returned unexpected output: %s" % ex)
     if info.get("_type") == "playlist" and info.get("entries"):
@@ -261,7 +276,7 @@ def ytdlp_extract(url: str, cookie_file=None, timeout=90, log=None, proxy=None) 
     # keep the raw extractor JSON so the download step can reuse it
     # (--load-info-json) instead of extracting the page a second time
     try:
-        plan.extra["ytdlp_info"] = out[start:].strip()
+        plan.extra["ytdlp_info"] = raw_info.strip()
     except Exception:
         pass
     return plan
@@ -298,6 +313,13 @@ def _media_snapshot(outdir: Path) -> dict:
     return snap
 
 
+_FRAGMENT_RX = re.compile(r"(?:\.[fF]\d+\.|\.temp\.|\.part(?:[-.]|$))")
+
+
+def _is_partial_media(path) -> bool:
+    return bool(_FRAGMENT_RX.search(Path(path).name))
+
+
 def ytdlp_playlist_entries(url: str, cookie_file=None, proxy=None, timeout=90,
                            limit=500, log=None) -> dict:
     """Expand a playlist / channel link into its items:
@@ -331,7 +353,7 @@ def ytdlp_playlist_entries(url: str, cookie_file=None, proxy=None, timeout=90,
                 err = line.strip()
         raise ResolveError(err[:300] or "yt-dlp could not list that playlist")
     try:
-        info = json.loads(out[out.find("{"):])
+        info, _raw = _json_from_output(out)
     except ValueError as ex:
         raise ResolveError("yt-dlp returned unexpected playlist output: %s" % ex)
     entries = []
@@ -422,6 +444,8 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
             cmd += ["--embed-metadata"]
     if extra_args:
         cmd += list(extra_args)
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCanceled("download canceled")
     info_file = None
     if info_json:
         # reuse the resolve step's extractor output instead of extracting again
@@ -436,16 +460,15 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
             cmd += [url]
     else:
         cmd += [url]
-    if cancel_event is not None and cancel_event.is_set():
-        raise DownloadCanceled("download canceled")
     before = _media_snapshot(outdir)
     if log:
         log.info("yt-dlp downloading %s" % url[:120])
-    p = _run(cmd)
     files = []
     last_emit = 0.0
     buf = []
+    p = None
     try:
+        p = _run(cmd)
         _start_cancel_watch(p, cancel_event)
         try:
             for line in p.stdout:
@@ -475,7 +498,8 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCanceled("download canceled")
     finally:
-        _unregister(p)
+        if p is not None:
+            _unregister(p)
         if info_file:
             try:
                 os.unlink(info_file)
@@ -491,10 +515,12 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
         if f not in seen:
             seen.append(f)
     seen = [f for f in seen if Path(f).is_file()
-            and Path(f).suffix.lower() in MEDIA_EXTS]
+            and Path(f).suffix.lower() in MEDIA_EXTS
+            and not _is_partial_media(f)]
     if not seen:
         after = _media_snapshot(outdir)
-        fresh = [name_ for name_, sig in after.items() if before.get(name_) != sig]
+        fresh = [name_ for name_, sig in after.items()
+                 if before.get(name_) != sig and not _is_partial_media(name_)]
         cands = sorted((outdir / n for n in fresh), key=lambda x: x.stat().st_mtime,
                        reverse=True)
         if cands:
@@ -524,7 +550,8 @@ def outdir_str(outdir: Path) -> str:
 
 def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None, keys=None,
                      progress=None, log=None, timeout=None, extra_args=None,
-                     proxy=None, live_limit=None, cancel_event=None) -> str:
+                     proxy=None, live_limit=None, cancel_event=None,
+                     cookie_file=None) -> str:
     exe = find_tool("N_m3u8DL-RE")
     if not exe:
         raise DownloadError("N_m3u8DL-RE is not installed")
@@ -540,8 +567,14 @@ def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None, keys=None,
                    int(live_limit) % 60)]
     if proxy:
         cmd += ["--custom-proxy", proxy]
-    _cookie, headers = _safe_engine_creds(proxy, None, headers, log)
-    for k, v in (headers or {}).items():
+    cookie, headers = _safe_engine_creds(proxy, cookie_file, headers, log)
+    headers = dict(headers or {})
+    if cookie and not any(str(k).lower() == "cookie" for k in headers):
+        from . import net
+        cookie_header = net.netscape_cookie_header(cookie, url)
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+    for k, v in headers.items():
         cmd += ["-H", "%s: %s" % (k, v)]
     for k in (keys or []):
         cmd += ["--key", k]
@@ -560,6 +593,7 @@ def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None, keys=None,
         raise DownloadCanceled("download canceled")
     if log:
         log.info("stream engine fetching %s" % name)
+    before = _media_snapshot(outdir)
     p = _run(cmd)
     buf = []
     try:
@@ -586,12 +620,15 @@ def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None, keys=None,
     if p.returncode != 0:
         raise DownloadError("stream engine failed: %s" % (" | ".join(buf[-3:])[:300] or ("exit %s" % p.returncode)))
     _emit(progress, "progress", percent=100.0)
-    # prefix match (never a glob pattern: titles legitimately contain [brackets])
+    # prefix match (never a glob pattern: titles legitimately contain [brackets]);
+    # only files created/changed by THIS run count, never a stale old download
+    after = _media_snapshot(outdir)
     cands = []
     try:
         for c in outdir.iterdir():
             if (c.is_file() and c.name.startswith(name)
-                    and c.suffix.lower() in (".mp4", ".mkv", ".ts", ".m4a")):
+                    and c.suffix.lower() in (".mp4", ".mkv", ".ts", ".m4a")
+                    and before.get(c.name) != after.get(c.name)):
                 cands.append(c)
     except OSError:
         cands = []

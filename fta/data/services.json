@@ -949,7 +949,7 @@
     "auth": "cookies",
     "access": "open",
     "priority": 50,
-    "note": "episode lists are public; playback needs a free SBS session cookie (config/cookies/sbs.txt)",
+    "note": "episode lists are public; playback needs a free SBS session cookie (config/cookies/sbs-ondemand.txt)",
     "drm": "widevine"
   },
   {

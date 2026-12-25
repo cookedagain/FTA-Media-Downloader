@@ -261,22 +261,23 @@ _AUTH_KEY_CACHE = {"at": 0.0, "key": ""}
 
 
 def _sbs_cookie(name):
-    """Value of a cookie from config/cookies/sbs.txt (Netscape format)."""
-    path = config.config_dir() / "cookies" / "sbs.txt"
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return ""
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith("#"):
-            if line.startswith("#HttpOnly_"):
-                line = line[len("#HttpOnly_"):].strip()
-            else:
-                continue
-        parts = line.split("\t")
-        if len(parts) >= 7 and parts[5] == name:
-            return parts[6]
+    """Value of a cookie from config/cookies/sbs-ondemand.txt (or legacy sbs.txt)."""
+    cookies = config.config_dir() / "cookies"
+    for path in (cookies / "sbs-ondemand.txt", cookies / "sbs.txt"):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):].strip()
+                else:
+                    continue
+            parts = line.split("\t")
+            if len(parts) >= 7 and parts[5] == name:
+                return parts[6]
     return ""
 
 
@@ -364,7 +365,7 @@ def sbs_playback(video_id, log=None, page_text=""):
                 "SBS On Demand needs a signed-in SBS session for this stream - "
                 "import cookies with Tools > Import cookies (or `fta cookies "
                 "from-browser sbs-ondemand`), saving the session at "
-                "config/cookies/sbs.txt")
+                "config/cookies/sbs-ondemand.txt (legacy sbs.txt also works)")
         raise ResolveError("SBS playback didn't answer: %s" % e)
     try:
         data = json.loads(raw.decode("utf-8", "replace"))

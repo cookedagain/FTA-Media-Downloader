@@ -117,39 +117,96 @@ def make_release(outdir=None, log=lambda t: None):
     return zip_path, sums_path
 
 
+def _expected_members(files):
+    expected = {"%s/" % PREFIX}
+    for d in _zip_dirs_for(files):
+        expected.add("%s/%s/" % (PREFIX, d))
+    for f in files:
+        expected.add("%s/%s" % (PREFIX, f))
+    return expected
+
+
 def verify_release(zip_path):
-    """Extract the zip, check scripts-only contents, and import FTA from it."""
+    """Extract the zip, check the exact ship list, CRC/SHA-256 checksums,
+    compile every script and import every manifest module from the zip."""
     import subprocess
     tmp = tempfile.mkdtemp(prefix="fta-release-verify-")
     try:
+        expected = _expected_members(release_files())
         with zipfile.ZipFile(zip_path) as z:
-            names = z.namelist()
-            bad = [n for n in names
+            znames = z.namelist()
+            if len(znames) != len(set(znames)):
+                dups = sorted({n for n in znames if znames.count(n) > 1})
+                print("verify: duplicate zip members:", dups[:10])
+                return False
+            bad_crc = z.testzip()
+            if bad_crc:
+                print("verify: corrupt zip member:", bad_crc)
+                return False
+            names = set(znames)
+            extra = sorted(names - expected)
+            miss = sorted(expected - names)
+            if extra or miss:
+                print("verify: member list mismatch; missing:", miss[:20],
+                      "extra:", extra[:20])
+                return False
+            bad = [n for n in znames
                    if n.lower().endswith((".exe", ".dll", ".pyd", ".so"))]
             if bad:
                 print("verify: binary files in zip:", bad)
                 return False
-            required = ("FTA/FTA.bat", "FTA/fta_app.py",
-                        "FTA/fta/__init__.py", "FTA/fta/cli.py",
-                        "FTA/fta/data/services.json", "FTA/requirements.txt",
-                        "FTA/fta/gui/simple.py", "FTA/fta/gui/dnd.py")
-            miss = [r for r in required if r not in names]
-            if miss:
-                print("verify: missing ship files:", miss)
-                return False
             z.extractall(tmp)
+        # the companion SHA256SUMS.txt must carry this zip's real hash
+        sums = os.path.join(os.path.dirname(os.path.abspath(zip_path)),
+                            "SHA256SUMS.txt")
+        if not os.path.isfile(sums):
+            print("verify: missing SHA256SUMS.txt next to",
+                  os.path.basename(zip_path))
+            return False
+        want = None
+        with open(sums, encoding="ascii") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == os.path.basename(zip_path):
+                    want = parts[0].lower()
+        if not want:
+            print("verify: SHA256SUMS.txt has no entry for",
+                  os.path.basename(zip_path))
+            return False
+        with open(zip_path, "rb") as fh:
+            got = hashlib.sha256(fh.read()).hexdigest()
+        if got != want:
+            print("verify: SHA256SUMS.txt mismatch (got %s, want %s)"
+                  % (got, want))
+            return False
         app = os.path.join(tmp, "FTA")
-        code = ("import sys; sys.path.insert(0, r'%s'); import fta; "
-                "from fta import registry, cli, pipeline, resolvers, library, dvr, "
-                "subscriptions, discovery, archiver; "
-                "print('VERSION', fta.VERSION, 'services', len(registry.all_services()))"
-                % app)
+        code = (
+            "import compileall, importlib, pkgutil, sys\n"
+            "app = sys.argv[1]\n"
+            "sys.path.insert(0, app)\n"
+            "if not compileall.compile_dir(app, quiet=1, force=True):\n"
+            "    raise SystemExit('compileall failed')\n"
+            "import fta\n"
+            "mods = [m.name for m in pkgutil.walk_packages([app + '/fta'], prefix='fta.')]\n"
+            "for name in mods:\n"
+            "    importlib.import_module(name)\n"
+            "from fta import registry\n"
+            "print('VERSION', fta.VERSION, 'services', len(registry.all_services()),"
+            " 'modules', len(mods))\n"
+        )
         env = {**os.environ, "FTA_HOME": os.path.join(tmp, "home"),
                "PYTHONPATH": app}
-        p = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                           text=True, env=env, timeout=90)
-        print("verify:", (p.stdout or p.stderr).strip()[:240])
-        return p.returncode == 0
+        p = subprocess.run([sys.executable, "-X", "utf8", "-c", code, app],
+                           capture_output=True, text=True, env=env,
+                           cwd=app, timeout=120)
+        out = (p.stdout or "").strip()
+        err = (p.stderr or "").strip()
+        print("verify:", out.replace("\n", " | ")[:300])
+        if err:
+            print("verify stderr:", err[:800])
+        if p.returncode != 0 or "VERSION " not in out:
+            return False
+        return True
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)

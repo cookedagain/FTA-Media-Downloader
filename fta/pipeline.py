@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import time
+import urllib.parse
 from pathlib import Path
 
 from . import VERSION
@@ -198,11 +199,36 @@ def ytdlp_format_for(cap: int) -> str:
     return "bv*[height<=%d]+ba/b[height<=%d]/bv*+ba/b" % (cap, cap)
 
 
+def _plan_proxy_route(plan: MediaPlan, log=None):
+    """Relay route for license/manifest requests (carries trust with it)."""
+    try:
+        from . import relay
+        if "proxy_route" in plan.extra:
+            stored = plan.extra.get("proxy_route")
+            if not stored:
+                return None
+            if isinstance(stored, relay.ProxyRoute):
+                return stored
+            return relay.untrusted_route(str(stored), "unknown")
+        elif "proxy" in plan.extra:
+            purl = plan.extra.get("proxy") or ""
+            return relay.untrusted_route(purl, "resolver") if purl else None
+        route = relay.ProxyRoute()
+        if plan.service:
+            route = relay.route_proxy(plan.service, log=log)
+        if not route.url and plan.page_url:
+            route = relay.route_proxy_for_url(plan.page_url, log=log)
+        return route if route.url else None
+    except Exception:
+        return None
+
+
 def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
     if not variant.drm:
         return None
     license = (plan.extra.get("license_url") or "")
     headers = plan.extra.get("license_headers") or None
+    route = _plan_proxy_route(plan, log=log)
     learned = False
     if not license:
         try:
@@ -220,7 +246,7 @@ def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
     if (not license or not variant.pssh) and variant.url:
         try:
             probe = keys.probe_protection(variant.url, headers=variant.headers or None,
-                                          log=log)
+                                          log=log, route=route)
         except Exception:
             probe = {}
         if probe:
@@ -237,7 +263,8 @@ def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
         try:
             from . import licenses
             licenses.learn(plan.service, license)
-            log.info("license endpoint learned for %s (saved for next time)" % plan.service)
+            if log:
+                log.info("license endpoint learned for %s (saved for next time)" % plan.service)
         except Exception:
             pass
     if not variant.pssh and variant.kid:
@@ -248,7 +275,8 @@ def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
     got_known = keys.known_keys(variant.pssh or "", variant.kid or "",
                                 plan.extra.get("content_id") or "")
     if got_known:
-        log.info("known key(s) for this stream - license exchange skipped")
+        if log:
+            log.info("known key(s) for this stream - license exchange skipped")
         return keys.key_strings(got_known)
     if not license:
         raise DownloadError(
@@ -267,18 +295,20 @@ def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
             got = keys.fetch_keys(
                 variant.pssh, license, service=plan.service, headers=headers,
                 cookie_file=cookie or None, content_id=content_id,
-                kid=variant.kid, log=log)
+                kid=variant.kid, log=log, route=route)
             return keys.key_strings(got)
-        except keys.KeyError_:
+        except Exception as ex:
             if not remote_ok:
                 raise
-            log.info("local device exchange failed - trying the hosted CDM service")
+            if log:
+                log.info("local device exchange failed (%s) - trying the hosted CDM service"
+                         % str(ex)[:120])
     # No device file (or the local one failed): the hosted CDM does the same
     # license exchange - FTA still talks to the service's own license endpoint.
     got = keyserver.fetch_keys_remote(
         variant.pssh, license, service=plan.service, headers=headers,
         cookie_file=cookie or None, content_id=content_id,
-        kid=variant.kid, log=log)
+        kid=variant.kid, log=log, route=route)
     return keys.key_strings(got)
 
 
@@ -508,6 +538,7 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
         if v.kind == "embed":
             files = engines.ytdlp_download(v.url, outdir,
                                            name=_default_file_name(),
+                                           cookie_file=plan_cookie or None,
                                            write_subs=write_subs, progress=progress, log=log,
                                            proxy=proxy,
                                            archive_metadata=archive_metadata,
@@ -520,6 +551,7 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
         elif v.kind == "page":
             files = engines.ytdlp_download(v.url, outdir,
                                            name=_default_file_name(),
+                                           cookie_file=plan_cookie or None,
                                            write_subs=write_subs, progress=progress, log=log,
                                            proxy=proxy,
                                            archive_metadata=archive_metadata,
@@ -533,6 +565,7 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
             stem = engines.safe_stem(name or layout_base or plan.extra.get("download_name") or plan.title or "video")
             out = engines.nm3u8dl_download(v.url, outdir, stem, headers=v.headers or None,
                                            keys=keys, progress=progress, log=log, proxy=proxy,
+                                           cookie_file=plan_cookie or None,
                                            cancel_event=cancel_event)
             files = [out]
         elif v.kind in ("hls", "dash"):
@@ -541,6 +574,7 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
                 stem = engines.safe_stem(name or layout_base or plan.extra.get("download_name") or plan.title or "video")
                 out = engines.nm3u8dl_download(v.url, outdir, stem, headers=v.headers or None,
                                                progress=progress, log=log, proxy=proxy,
+                                               cookie_file=plan_cookie or None,
                                                live_limit=duration or None,
                                                cancel_event=cancel_event)
                 files = [out]
@@ -646,6 +680,31 @@ def _sha256_of(path: Path) -> str:
         return ""
 
 
+def _sidecar_url(url, strip_query=True) -> str:
+    """Provenance-safe URL: no userinfo, and signed query/fragment tokens
+    dropped for media stream URLs (expiring CDN signatures shouldn't end up
+    archived in a sidecar)."""
+    raw = str(url or "")
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw
+    if not parts.scheme or not parts.netloc:
+        return raw
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    port_bit = (":%d" % port) if port else ""
+    return urllib.parse.urlunsplit((
+        parts.scheme, host + port_bit, parts.path,
+        "" if strip_query else parts.query,
+        "" if strip_query else parts.fragment))
+
+
 def write_sidecar(plan: MediaPlan, result: dict, outdir=None) -> list:
     """Archive sidecar: <file>.fta.json next to the first downloaded file - the
     provenance record for lost-media archiving (title, source page, service,
@@ -658,14 +717,30 @@ def write_sidecar(plan: MediaPlan, result: dict, outdir=None) -> list:
             p = Path(outdir) / p
         return p
     first = _abs(result["files"][0])
-    entries = []
-    for f in result.get("files", []):
+    files = list(result.get("files", []))
+
+    def _entry(f):
         p = _abs(f)
         try:
             size = p.stat().st_size
         except OSError:
             size = 0
-        entries.append({"file": p.name, "size": size, "sha256": _sha256_of(p)})
+        return {"file": p.name, "size": size, "sha256": _sha256_of(p)}
+
+    if len(files) > 1:
+        # hash multi-file downloads concurrently (large files are I/O bound)
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(4, len(files))) as pool:
+                entries = list(pool.map(_entry, files))
+        except Exception:
+            entries = [_entry(f) for f in files]
+    else:
+        entries = [_entry(f) for f in files]
+    extra = {k: v for k, v in plan.extra.items()
+             if k in ("archive_id", "archive_files", "feed", "license_url", "content_id")}
+    if extra.get("license_url"):
+        extra["license_url"] = _sidecar_url(extra["license_url"])
     doc = {
         "tool": "FTA",
         "version": VERSION,
@@ -677,11 +752,11 @@ def write_sidecar(plan: MediaPlan, result: dict, outdir=None) -> list:
         "notes": plan.notes,
         "tvmaze": plan.extra.get("tvmaze") or None,
         "files": entries,
-        "streams": [{"url": s.url, "kind": s.kind, "quality": s.quality, "drm": s.drm,
+        "streams": [{"url": _sidecar_url(s.url), "kind": s.kind,
+                     "quality": s.quality, "drm": s.drm,
                      "source": s.source, "note": s.note}
                     for s in plan.streams[:12]],
-        "extra": {k: v for k, v in plan.extra.items()
-                  if k in ("archive_id", "archive_files", "feed", "license_url", "content_id")},
+        "extra": extra,
     }
     if result.get("capture"):
         doc["capture"] = result["capture"]
@@ -692,7 +767,7 @@ def write_sidecar(plan: MediaPlan, result: dict, outdir=None) -> list:
         pass
     side = first.with_name(first.name + ".fta.json")
     side.parent.mkdir(parents=True, exist_ok=True)
-    side.write_text(json.dumps(doc, indent=1, ensure_ascii=False), encoding="utf-8")
+    config.atomic_write_text(side, json.dumps(doc, indent=1, ensure_ascii=False))
     return [str(side)]
 
 

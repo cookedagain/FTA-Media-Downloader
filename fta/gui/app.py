@@ -1312,7 +1312,7 @@ class FtaApp:
 
     def on_discover(self):
         from . import dialogs
-        dialogs.discover_dialog(self.root, query=self._omni())
+        dialogs.discover_dialog(self.root, query=self._omni(), queue=self.q)
 
     def on_library_tools(self):
         from . import dialogs
@@ -1517,7 +1517,7 @@ class FtaApp:
             self._set_omni("")
             self._update_detected("")
             from . import dialogs
-            dialogs.discover_dialog(self.root, query=" ".join(urls))
+            dialogs.discover_dialog(self.root, query=" ".join(urls), queue=self.q)
             self.status_lbl.configure(text="searching titles...")
             return
         self._clear_omni()
@@ -1838,8 +1838,23 @@ class FtaApp:
         q = ""
         if hasattr(self, "lib_filter_var"):
             q = (self.lib_filter_var.get() or "").strip().lower()
-        recs = [r for r in reversed(pipeline.read_history(300))
-                if r.get("ok", True) and r.get("files")]
+        hp = config.data_dir() / "history.jsonl"
+        try:
+            st = hp.stat()
+            sig = (str(hp), st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = (str(hp), 0, 0)
+        cache = getattr(self, "_lib_hist_cache", None)
+        if cache and cache[0] == sig:
+            recs = list(cache[1])
+        else:
+            try:
+                recs = [r for r in reversed(pipeline.read_history(300))
+                        if r.get("ok", True) and r.get("files")]
+            except Exception:
+                recs = []
+            self._lib_hist_cache = (sig, recs)
+            recs = list(recs)
         sort_col, sort_desc = getattr(self, "_lib_sort", ("at", True))
 
         def _key(rec):

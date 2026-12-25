@@ -44,12 +44,16 @@ def _ssl_context():
         return ssl.create_default_context()
 
 
-def _get(url, timeout=60):
+def _open_url(url, timeout=60):
     low = str(url or "").lower()
     if low.startswith("http://") or not low.startswith("https://"):
         raise RuntimeError("refusing non-HTTPS download URL: %s" % (url or ""))
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as r:
+    return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
+
+
+def _get(url, timeout=60):
+    with _open_url(url, timeout) as r:
         return r.read()
 
 
@@ -57,31 +61,46 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def verify_sha256(data: bytes, expected: str, label: str):
-    """Raise unless the SHA-256 of |data| matches |expected| (hex, optional
-    'sha256:' prefix). Returns the lowercase digest."""
+def _verify_digest(got: str, expected: str, label: str) -> str:
     want = str(expected or "").strip().lower()
     if want.startswith("sha256:"):
         want = want.split(":", 1)[1]
     if len(want) != 64 or any(c not in "0123456789abcdef" for c in want):
         raise RuntimeError("%s: upstream gave no usable SHA-256 checksum" % label)
-    got = sha256_hex(data)
+    got = str(got or "").lower()
     if got != want:
         raise RuntimeError("%s failed SHA-256 verification (got %s, expected %s)"
                            % (label, got, want))
     return got
 
 
-def _download(url, dest: Path, label: str, expected_sha256: str = ""):
+def verify_sha256(data: bytes, expected: str, label: str):
+    """Raise unless the SHA-256 of |data| matches |expected| (hex, optional
+    'sha256:' prefix). Returns the lowercase digest."""
+    return _verify_digest(sha256_hex(data), expected, label)
+
+
+def _download_file(url, dest: Path, label: str, expected_sha256: str = "",
+                   timeout: int = 300):
+    """Stream a download to a temp file while hashing it (no read-all), verify
+    the SHA-256 when given, then move it into place atomically."""
     print("  downloading %s ..." % label, flush=True)
-    data = _get(url, timeout=300)
-    if expected_sha256:
-        verify_sha256(data, expected_sha256, label)
-        print("  %s SHA-256 verified." % label, flush=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
+    h = hashlib.sha256()
+    size = 0
     try:
-        tmp.write_bytes(data)
+        with _open_url(url, timeout) as r, open(tmp, "wb") as fh:
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                h.update(chunk)
+                size += len(chunk)
+        if expected_sha256:
+            _verify_digest(h.hexdigest(), expected_sha256, label)
+            print("  %s SHA-256 verified." % label, flush=True)
         os.replace(str(tmp), str(dest))
     finally:
         try:
@@ -89,7 +108,12 @@ def _download(url, dest: Path, label: str, expected_sha256: str = ""):
                 tmp.unlink()
         except OSError:
             pass
-    return len(data)
+    return size
+
+
+def _download(url, dest: Path, label: str, expected_sha256: str = ""):
+    return _download_file(url, dest, label, expected_sha256=expected_sha256,
+                          timeout=300)
 
 
 def _gh_latest(repo):
@@ -146,21 +170,21 @@ def install_ffmpeg():
         return
     b = config.bin_dir()
     b.mkdir(parents=True, exist_ok=True)
-    data = None
+    tmp_zip = None
     errors = []
     # 1) gyan.dev publishes a .sha256 companion file next to the zip
     gyan = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
     try:
-        print("  downloading ffmpeg ...", flush=True)
         want = _get(gyan + ".sha256", timeout=30).decode("ascii", "replace").strip().split()[0]
-        blob = _get(gyan, timeout=600)
-        verify_sha256(blob, want, "ffmpeg")
-        print("  ffmpeg SHA-256 verified.", flush=True)
-        data = blob
+        fd, name = tempfile.mkstemp(prefix="ffmpeg-", suffix=".zip", dir=str(b))
+        os.close(fd)
+        tmp_zip = Path(name)
+        _download_file(gyan, tmp_zip, "ffmpeg", expected_sha256=want, timeout=600)
     except Exception as ex:
         errors.append("gyan.dev: %s" % ex)
+        tmp_zip = None
     # 2) BtbN GitHub release asset (digest from the GitHub API)
-    if data is None:
+    if tmp_zip is None:
         try:
             asset = _gh_asset("BtbN/FFmpeg-Builds",
                               name_eq="ffmpeg-master-latest-win64-gpl.zip")
@@ -169,31 +193,43 @@ def install_ffmpeg():
             digest = asset.get("digest") or ""
             if not digest:
                 raise RuntimeError("release asset carries no SHA-256 digest")
-            print("  downloading %s ..." % asset.get("name"), flush=True)
-            blob = _get(asset.get("browser_download_url") or "", timeout=600)
-            verify_sha256(blob, digest, "ffmpeg")
-            print("  ffmpeg SHA-256 verified.", flush=True)
-            data = blob
+            fd, name = tempfile.mkstemp(prefix="ffmpeg-", suffix=".zip", dir=str(b))
+            os.close(fd)
+            tmp_zip = Path(name)
+            _download_file(asset.get("browser_download_url") or "", tmp_zip,
+                           asset.get("name") or "ffmpeg", expected_sha256=digest,
+                           timeout=600)
         except Exception as ex:
             errors.append("BtbN: %s" % ex)
-    if data is None:
+            tmp_zip = None
+    if tmp_zip is None:
         raise RuntimeError("could not download ffmpeg (%s)" % "; ".join(errors))
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        found = {}
-        for name in ("ffmpeg.exe", "ffprobe.exe"):
-            hit = None
-            for n in z.namelist():
-                if n.lower().endswith("/" + name) or n.lower() == name:
-                    hit = n
-                    break
-            if hit:
-                found[name] = z.read(hit)
-        for name, blob in found.items():
-            tmp = b / (name + ".part")
-            tmp.write_bytes(blob)
-            os.replace(str(tmp), str(b / name))
-    if not _find("ffmpeg"):
-        raise RuntimeError("ffmpeg download did not contain ffmpeg.exe")
+    try:
+        with zipfile.ZipFile(tmp_zip) as z:
+            found = {}
+            for name in ("ffmpeg.exe", "ffprobe.exe"):
+                hit = None
+                for n in z.namelist():
+                    if n.lower().endswith("/" + name) or n.lower() == name:
+                        hit = n
+                        break
+                if hit:
+                    tmp = b / (name + ".part")
+                    with z.open(hit) as src, open(tmp, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    found[name] = tmp
+            if len(found) != 2:
+                raise RuntimeError("ffmpeg archive is missing ffmpeg.exe/ffprobe.exe")
+            for name, tmp in found.items():
+                os.replace(str(tmp), str(b / name))
+    finally:
+        try:
+            if tmp_zip.exists():
+                tmp_zip.unlink()
+        except OSError:
+            pass
+    if not (_find("ffmpeg") and _find("ffprobe")):
+        raise RuntimeError("ffmpeg download did not contain ffmpeg.exe and ffprobe.exe")
 
 
 def install_nm3u8dl():
@@ -213,24 +249,33 @@ def install_nm3u8dl():
             pick = a
     if not pick:
         raise RuntimeError("no Windows release found for N_m3u8DL-RE")
-    print("  downloading %s ..." % pick["name"], flush=True)
-    data = _get(pick["browser_download_url"], timeout=300)
     digest = pick.get("digest") or ""
     if not digest:
         raise RuntimeError("N_m3u8DL-RE release asset carries no SHA-256 digest")
-    verify_sha256(data, digest, pick["name"])
-    print("  %s SHA-256 verified." % pick["name"], flush=True)
-    exe = None
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        for n in z.namelist():
-            if n.lower().endswith("n_m3u8dl-re.exe"):
-                exe = z.read(n)
-                break
-    if exe is None:
-        raise RuntimeError("N_m3u8DL-RE download did not contain the engine")
-    tmp = b / "N_m3u8DL-RE.exe.part"
-    tmp.write_bytes(exe)
-    os.replace(str(tmp), str(b / "N_m3u8DL-RE.exe"))
+    fd, name = tempfile.mkstemp(prefix="nm3u8-", suffix=".zip", dir=str(b))
+    os.close(fd)
+    tmp_zip = Path(name)
+    try:
+        _download_file(pick["browser_download_url"], tmp_zip, pick["name"],
+                       expected_sha256=digest, timeout=300)
+        hit = None
+        with zipfile.ZipFile(tmp_zip) as z:
+            for n in z.namelist():
+                if n.lower().endswith("n_m3u8dl-re.exe"):
+                    hit = n
+                    break
+            if hit is None:
+                raise RuntimeError("N_m3u8DL-RE download did not contain the engine")
+            tmp = b / "N_m3u8DL-RE.exe.part"
+            with z.open(hit) as src, open(tmp, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        os.replace(str(tmp), str(b / "N_m3u8DL-RE.exe"))
+    finally:
+        try:
+            if tmp_zip.exists():
+                tmp_zip.unlink()
+        except OSError:
+            pass
     if not _find("N_m3u8DL-RE"):
         raise RuntimeError("N_m3u8DL-RE download did not contain the engine")
 
@@ -257,7 +302,7 @@ def install_libs():
     libs.mkdir(parents=True, exist_ok=True)
     req = config.code_dir() / "requirements.txt"
     base = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-            "--no-warn-script-location", "--target", str(libs)]
+            "--no-warn-script-location", "--upgrade", "--target", str(libs)]
     args = base + (["-r", str(req)] if req.is_file()
                    else ["requests>=2.32.5", "pycryptodome>=3.23.0",
                          "pywidevine>=1.9.0,<2", "PySocks>=1.7.1"])
@@ -312,8 +357,8 @@ def _try_install(label: str, fn) -> bool:
 
 
 def core_tools_present() -> bool:
-    """yt-dlp + ffmpeg are the required engines; N_m3u8DL-RE is optional."""
-    return bool(_find("yt-dlp") and _find("ffmpeg"))
+    """yt-dlp + ffmpeg + ffprobe are the required engines; N_m3u8DL-RE is optional."""
+    return bool(_find("yt-dlp") and _find("ffmpeg") and _find("ffprobe"))
 
 
 def ensure_all(quiet=False):

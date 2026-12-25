@@ -308,12 +308,37 @@ def _load_cdm(device=None):
     return Cdm.from_device(Device.load(str(dev)))
 
 
+def _pssh_system_id(pssh_b64: str) -> str:
+    """Hex Widevine/PlayReady system id inside a base64 PSSH box (or '')."""
+    import base64
+    try:
+        raw = base64.b64decode("".join((pssh_b64 or "").split()))
+    except Exception:
+        return ""
+    if len(raw) >= 28 and raw[4:8] == b"pssh":
+        return raw[12:28].hex()
+    return ""
+
+
 def parse_mpd_protection(mpd_text: str) -> dict:
     """Extract PSSH (base64), KID (hex) and a license URL from an MPD document."""
     out = {"pssh": "", "kid": "", "system": "", "license_url": ""}
-    m = _PSSH_RE.search(mpd_text)
-    if m:
-        out["pssh"] = "".join(m.group(1).split())
+    candidates = ["".join(m.group(1).split()) for m in _PSSH_RE.finditer(mpd_text)]
+    wv_id = _WV_SYSTEM_ID.replace("-", "")
+    # Prefer a Widevine box when the MPD lists multiple DRM systems (common:
+    # PlayReady first, Widevine second). Fall back to a non-PlayReady box, then
+    # to the first box (PlayReady-only manifests).
+    for cand in candidates:
+        if _pssh_system_id(cand) == wv_id:
+            out["pssh"] = cand
+            break
+    if not out["pssh"]:
+        for cand in candidates:
+            if not parse_playready_pssh(cand):
+                out["pssh"] = cand
+                break
+    if not out["pssh"] and candidates:
+        out["pssh"] = candidates[0]
     km = _MPD_KID_RE.search(mpd_text)
     if km:
         out["kid"] = km.group(1).replace("-", "").lower()
@@ -346,11 +371,24 @@ def parse_hls_protection(m3u8_text: str) -> dict:
             km = re.search(r"URI=\"skd://([^\"]+)\"", line)
             if km:
                 out["kid"] = km.group(1)
+            dm = re.search(r'URI="data:[^",]*;base64,([^"]+)"', line, re.I)
+            if dm:
+                import base64
+                try:
+                    raw = base64.b64decode(dm.group(1))
+                except Exception:
+                    raw = b""
+                if len(raw) >= 32 and raw[4:8] == b"pssh":
+                    size = int.from_bytes(raw[:4], "big")
+                    if 0 < size <= len(raw):
+                        raw = raw[:size]
+                    out["pssh"] = base64.b64encode(raw).decode("ascii")
+                    out["system"] = "widevine"
     return out
 
 
 def probe_protection(manifest_url: str, headers=None, timeout: int = 20,
-                     log=None) -> dict:
+                     log=None, route=None) -> dict:
     """Fetch a manifest and extract protection data from it (auto layer).
 
     Returns {"pssh", "kid", "system", "license_url"} (any field may be "")
@@ -359,7 +397,10 @@ def probe_protection(manifest_url: str, headers=None, timeout: int = 20,
     """
     from . import net
     try:
-        _url, _st, body = net.request_bytes(manifest_url, headers=headers, timeout=timeout)
+        kw = {"headers": headers, "timeout": timeout}
+        if route:
+            kw["route"] = route
+        _url, _st, body = net.request_bytes(manifest_url, **kw)
         text = body.decode("utf-8", errors="replace")
     except Exception as ex:
         if log:
@@ -380,7 +421,8 @@ def _cache_path() -> Path:
 
 def load_key_cache() -> dict:
     try:
-        return json.loads(_cache_path().read_text(encoding="utf-8"))
+        raw = json.loads(_cache_path().read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -457,15 +499,17 @@ def build_license_headers(service: str = "", headers: dict | None = None) -> dic
 def fetch_keys(pssh_b64: str, license_url: str, service: str = "",
                headers: dict | None = None, cookie_file=None, device=None,
                content_id: str = "", kid: str = "", timeout: int = 25,
-               log=None) -> list:
+               log=None, route=None) -> list:
     """Obtain content keys for a PSSH from a license endpoint. Returns list of
     {"kid","key","type"} dicts. Keys are cached per PSSH/content id."""
     if pssh_b64 or content_id or kid:
         hit = cached_keys(pssh_b64, kid, content_id)
         if hit:
-            if log:
-                log.info("keys present in cache")
-            return hit["keys"]
+            cached = hit.get("keys") if isinstance(hit, dict) else hit
+            if cached:
+                if log:
+                    log.info("keys present in cache")
+                return cached
     if not license_url:
         raise KeyError_("no license endpoint is known for this service")
     if log:
@@ -474,10 +518,12 @@ def fetch_keys(pssh_b64: str, license_url: str, service: str = "",
     try:
         challenge = sess.open(pssh_b64)
         from . import net
-        _url, _st, body = net.request_bytes(
-            license_url, data=challenge, method="POST",
-            headers=build_license_headers(service, headers),
-            timeout=timeout, cookie_file=cookie_file)
+        kw = {"data": challenge, "method": "POST",
+              "headers": build_license_headers(service, headers),
+              "timeout": timeout, "cookie_file": cookie_file}
+        if route:
+            kw["route"] = route
+        _url, _st, body = net.request_bytes(license_url, **kw)
         keys = sess.parse_license(body)
     finally:
         sess.close()

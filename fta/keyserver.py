@@ -10,7 +10,7 @@ delegated to a hosted key service (wv.api.md.sune.app by default):
   3. POST /v1/extract {"id", "response"} -> {"keys": [{"type","kid","key"}]}
 
 No .wvd device file is needed and no account/API key. It is third-party and
-therefore OFF by default (Settings > Tools > Device file, or `fta keys host
+therefore OFF by default (Settings > Tools > Device file, or `fta cdm remote
 on`, opts in). The local device-file path (config/cdm/*.wvd) works with no
 network third party.
 """
@@ -34,8 +34,11 @@ def enabled() -> bool:
 
 def _call(path: str, payload: dict, timeout: int = 30) -> dict:
     from . import net
+    base = service_url()
+    if not base.lower().startswith("https://"):
+        raise keys.KeyError_("key service URL must use HTTPS: %s" % base)
     _u, st, body = net.request_bytes(
-        service_url() + path, method="POST", timeout=timeout,
+        base + path, method="POST", timeout=timeout,
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json",
                  "User-Agent": net.DEFAULT_UA,
@@ -81,7 +84,7 @@ def extract(session_id: str, license_bytes: bytes, timeout: int = 30) -> list:
 def fetch_keys_remote(pssh_b64: str, license_url: str, service: str = "",
                       headers: dict | None = None, cookie_file=None,
                       content_id: str = "", kid: str = "", timeout: int = 30,
-                      log=None) -> list:
+                      log=None, route=None) -> list:
     """Full license exchange with the hosted CDM instead of a local device.
 
     Returns {"kid","key","type"} dicts and caches them like any other key
@@ -99,10 +102,12 @@ def fetch_keys_remote(pssh_b64: str, license_url: str, service: str = "",
         log.info("requesting keys via the hosted CDM service")
     session_id, challenge = generate(pssh_b64, timeout=timeout)
     from . import net
-    _u, _st, body = net.request_bytes(
-        license_url, data=challenge, method="POST", timeout=timeout,
-        headers=keys.build_license_headers(service, headers),
-        cookie_file=cookie_file)
+    kw = {"data": challenge, "method": "POST", "timeout": timeout,
+          "headers": keys.build_license_headers(service, headers),
+          "cookie_file": cookie_file}
+    if route:
+        kw["route"] = route
+    _u, _st, body = net.request_bytes(license_url, **kw)
     got = extract(session_id, body, timeout=timeout)
     keys.put_cached_keys(got, pssh_b64, kid, content_id,
                          service=service or "remote-cdm")

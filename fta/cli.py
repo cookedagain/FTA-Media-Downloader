@@ -695,10 +695,19 @@ def cmd_update(args):
         print("yt-dlp is not installed (run the Setup wizard or FTA.bat again)")
         return 1
     print("updating yt-dlp ...")
-    p = subprocess.run([ydl, "-U"], capture_output=True, text=True, timeout=300)
+    try:
+        p = subprocess.run([ydl, "-U"], capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        print("  yt-dlp update timed out")
+        return 1
+    except OSError as ex:
+        print("  yt-dlp update failed: %s" % ex)
+        return 1
     out = ((p.stdout or "") + (p.stderr or "")).strip()
     for line in out.splitlines()[-3:]:
         print("  " + line)
+    if p.returncode != 0:
+        print("  yt-dlp update exited with status %d" % p.returncode)
     if args.force:
         from . import bootstrap
         b = config.bin_dir()

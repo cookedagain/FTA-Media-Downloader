@@ -61,8 +61,7 @@ def _default_zip() -> Path:
 def _check_sums(zip_path: Path):
     sums = zip_path.parent / "SHA256SUMS.txt"
     if not sums.is_file():
-        print("smoke: no SHA256SUMS.txt next to %s (skipping hash check)" % zip_path.name)
-        return
+        raise SystemExit("smoke: SHA256SUMS.txt missing next to %s" % zip_path.name)
     want = None
     for line in sums.read_text(encoding="ascii").splitlines():
         parts = line.split()
@@ -100,15 +99,31 @@ def main(argv=None):
             return 1
         env = {**os.environ, "FTA_HOME": str(tmp / "home"),
                "PYTHONPATH": str(app_dir)}
+        # make sure the import resolves to the extracted copy, not a checkout
+        import_code = ("import pathlib, sys, fta; "
+                       "got = pathlib.Path(fta.__file__).resolve(); "
+                       "want = pathlib.Path(sys.argv[1]).resolve(); "
+                       "assert got.is_relative_to(want), (got, want); "
+                       "print(got)")
+        p = subprocess.run([sys.executable, "-X", "utf8", "-c", import_code,
+                            str(app_dir)], capture_output=True, text=True,
+                           env=env, cwd=str(app_dir), timeout=60)
+        if p.returncode != 0:
+            print("smoke: fta import does not resolve inside extracted app:")
+            print(((p.stdout or "") + (p.stderr or ""))[:600])
+            return 1
         p = subprocess.run([sys.executable, "-X", "utf8", "-m", "fta.cli", "--version"],
-                           capture_output=True, text=True, env=env, timeout=60)
+                           capture_output=True, text=True, env=env, cwd=str(app_dir),
+                           timeout=60)
         out = (p.stdout or p.stderr).strip()
         if p.returncode != 0 or not out.startswith("FTA "):
-            print("smoke: CLI --version failed:", out[:240])
+            print("smoke: CLI --version failed (rc=%s):" % p.returncode)
+            print(((p.stdout or "") + (p.stderr or ""))[:600])
             return 1
         print("smoke: cli", out)
         p = subprocess.run([sys.executable, "-X", "utf8", "-c", GUI_SMOKE_CODE],
-                           capture_output=True, text=True, env=env, timeout=120)
+                           capture_output=True, text=True, env=env, cwd=str(app_dir),
+                           timeout=120)
         if p.returncode != 0:
             print("smoke: GUI smoke failed:")
             print((p.stdout or "") + (p.stderr or ""))

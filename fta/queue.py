@@ -88,6 +88,10 @@ class DownloadQueue:
                 if it.url == url and it.status in ("queued", "resolving", "downloading"):
                     if sub_id and not it.sub_id:
                         it.sub_id, it.sub_entry = sub_id, sub_entry
+                    if job_id and not it.job_id:
+                        it.job_id = job_id
+                    if duration and not it.duration:
+                        it.duration = int(duration)
                     return it  # already active - never queue the same link twice
             svc = registry.match(url)
             item = QueueItem(url, svc.id if svc else "", svc.name if svc else "",
@@ -263,7 +267,8 @@ class DownloadQueue:
                         u = ep.get("url") if isinstance(ep, dict) else ep
                         if u and u not in existing:
                             existing.add(u)
-                            self.add(u)
+                            entry = ep if isinstance(ep, dict) else item.sub_entry
+                            self.add(u, sub_id=item.sub_id, sub_entry=entry)
                             added += 1
                     item.title = "%s (%d episodes queued)" % (plan.title or item.title, added)
                     item.progress = 100.0

@@ -1177,18 +1177,24 @@ def watchlist_dialog(root, url_provider=None, queue=None):
             messagebox.showinfo("Watchlists", "Paste a show page link in the omnibox first.",
                                 parent=win)
             return
-        try:
-            item = watch.add(url, backlog=bool(backlog_var.get()),
-                             log=config.log("watch"))
-        except Exception as ex:
-            messagebox.showerror("Watchlists", "Couldn't read that show page:\n%s" % ex,
-                                 parent=win)
-            return
-        refresh()
-        messagebox.showinfo("Watchlists",
-                            "Watching %s\n%d episode(s) on record\nnew ones will be "
-                            "queued when you check" % (
-                                item["title"], len(item["episodes"])), parent=win)
+        backlog = bool(backlog_var.get())
+        btn_add.state(["disabled"])
+
+        def work():
+            return watch.add(url, backlog=backlog, log=config.log("watch"))
+
+        def done(ok, item):
+            btn_add.state(["!disabled"])
+            if not ok:
+                messagebox.showerror("Watchlists",
+                                     "Couldn't read that show page:\n%s" % item, parent=win)
+                return
+            refresh()
+            messagebox.showinfo("Watchlists",
+                                "Watching %s\n%d episode(s) on record\nnew ones will be "
+                                "queued when you check" % (
+                                    item["title"], len(item["episodes"])), parent=win)
+        _run_bg(win, work, done)
 
     def remove_sel():
         sel = tree.selection()
@@ -1218,7 +1224,8 @@ def watchlist_dialog(root, url_provider=None, queue=None):
     backlog_var = tk.BooleanVar(value=False)
     ttk.Checkbutton(btns, text="include back catalog", variable=backlog_var).pack(
         side="left", padx=(8, 0))
-    ttk.Button(btns, text="Add the omnibox link", command=add_url).pack(side="left")
+    btn_add = ttk.Button(btns, text="Add the omnibox link", command=add_url)
+    btn_add.pack(side="left")
     ttk.Button(btns, text="Remove selected", command=remove_sel).pack(side="left", padx=(8, 0))
     btn_check = ttk.Button(btns, text="Check now", command=check_now)
     btn_check.pack(side="left", padx=(8, 0))
@@ -1304,18 +1311,25 @@ def subscription_dialog(root, url_provider=None, queue=None):
                 "Newest per check and Keep latest must be whole numbers (0 = all / unlimited).",
                 parent=win)
             return
-        try:
-            item = subscriptions.add(
+        audio_only = bool(sub_audio_var.get())
+        btn_add.state(["disabled"])
+
+        def work():
+            return subscriptions.add(
                 url, limit=limit, keep_latest=keep,
-                audio_only=bool(sub_audio_var.get()), log=config.log("sub"))
-        except Exception as ex:
-            messagebox.showerror("Subscriptions", "Couldn't read that feed:\n%s" % ex,
-                                 parent=win)
-            return
-        refresh()
-        messagebox.showinfo("Subscriptions",
-                            "Subscribed to %s\nnew entries will be queued when checked."
-                            % item.get("title"), parent=win)
+                audio_only=audio_only, log=config.log("sub"))
+
+        def done(ok, item):
+            btn_add.state(["!disabled"])
+            if not ok:
+                messagebox.showerror("Subscriptions", "Couldn't read that feed:\n%s" % item,
+                                     parent=win)
+                return
+            refresh()
+            messagebox.showinfo("Subscriptions",
+                                "Subscribed to %s\nnew entries will be queued when checked."
+                                % item.get("title"), parent=win)
+        _run_bg(win, work, done)
 
     def import_opml():
         p = filedialog.askopenfilename(
@@ -1361,7 +1375,8 @@ def subscription_dialog(root, url_provider=None, queue=None):
                                 parent=win)
         _run_bg(win, lambda: subscriptions.check_all(queue=queue, log=config.log("sub")), done)
 
-    ttk.Button(btns, text="Add the omnibox link", command=add_url).pack(side="left")
+    btn_add = ttk.Button(btns, text="Add the omnibox link", command=add_url)
+    btn_add.pack(side="left")
     ttk.Button(btns, text="Import OPML...", command=import_opml).pack(side="left", padx=(8, 0))
     ttk.Button(btns, text="Remove selected", command=remove_sel).pack(side="left", padx=(8, 0))
     btn_check = ttk.Button(btns, text="Check now", command=check_now)
@@ -1576,6 +1591,29 @@ def discover_dialog(root, query="", region="", queue=None):
                      padx=6, pady=4)
     detail.pack(fill="both", expand=True, pady=(8, 0))
 
+    local_bar = ttk.Frame(frm)
+    local_bar.pack(fill="x", pady=(6, 0))
+    ttk.Label(local_bar, text="Local match").pack(side="left")
+    local_var = tk.StringVar()
+    local_box = ttk.Combobox(local_bar, textvariable=local_var, state="readonly",
+                             width=54, values=[])
+    local_box.pack(side="left", padx=(6, 0))
+    local_map = {}
+
+    def queue_local():
+        url = local_map.get(local_var.get()) or ""
+        if not url:
+            status.configure(text="no local match selected")
+            return
+        if queue is None:
+            status.configure(text="download queue unavailable")
+            return
+        try:
+            queue.add(url)
+            status.configure(text="queued: %s" % url[:60])
+        except Exception as ex:
+            status.configure(text="queue failed: %s" % str(ex)[:60])
+
     def show_detail(_e=None):
         sel = tree.selection()
         if not sel:
@@ -1605,6 +1643,19 @@ def discover_dialog(root, query="", region="", queue=None):
         current["res"] = res
         for iid in tree.get_children():
             tree.delete(iid)
+        local_map.clear()
+        local_labels = []
+        for row in res.get("local") or []:
+            u = str(row.get("url") or "")
+            if not u:
+                continue
+            label = "[%s] %s" % (row.get("kind") or "local",
+                                 row.get("title") or u)
+            if label not in local_map:
+                local_map[label] = u
+                local_labels.append(label)
+        local_box["values"] = local_labels
+        local_var.set(local_labels[0] if local_labels else "")
         if res.get("error"):
             detail.configure(state="normal")
             detail.delete("1.0", "end")
@@ -1673,6 +1724,10 @@ def discover_dialog(root, query="", region="", queue=None):
     btns = ttk.Frame(frm)
     btns.pack(fill="x", pady=(8, 0))
     ttk.Button(btns, text="Search", style="Accent.TButton", command=do_search).pack(side="left")
+    btn_queue_local = ttk.Button(btns, text="Queue local match", command=queue_local)
+    btn_queue_local.pack(side="left", padx=(8, 0))
+    if queue is None:
+        btn_queue_local.state(["disabled"])
     ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
     ent.focus_set()
     if (query or "").strip():

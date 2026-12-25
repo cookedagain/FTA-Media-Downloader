@@ -208,6 +208,26 @@ def update_history_paths(mapping: dict) -> bool:
     return changed
 
 
+def remove_history_paths(paths) -> bool:
+    """Drop |paths| from history records (used when duplicates/pruned files
+    are removed) so the library view never keeps pointing at deleted files."""
+    targets = {_norm(p) for p in (paths or []) if str(p)}
+    if not targets:
+        return False
+    with config.STATE_LOCK:
+        rows = load_history_raw()
+        changed = False
+        for rec in rows:
+            files = rec.get("files") or []
+            new = [f for f in files if _norm(f) not in targets]
+            if len(new) != len(files):
+                changed = True
+                rec["files"] = new
+        if changed:
+            save_history_raw(rows)
+    return changed
+
+
 def _default_download(url: str, outdir: Path, duration: int = 0, log=None):
     from . import pipeline
     plan = pipeline.resolve(url, log=log)
@@ -338,8 +358,11 @@ def organize(layout: str = "plex", root=None, dry_run: bool = False, log=None) -
                     srcs.append((extra, dst_extra))
             for src, dst in srcs:
                 src.rename(dst)
-            mapping[str(p)] = str(target)
-            out["moved"] += 1
+                if src == p:
+                    # record each file as soon as its media rename lands so a
+                    # later sidecar failure can't leave history stale
+                    mapping[str(p)] = str(target)
+                    out["moved"] += 1
         except OSError as ex:
             out["errors"].append({"file": str(p), "target": str(target),
                                   "error": str(ex)[:160]})
@@ -376,6 +399,7 @@ def remove_duplicates(root=None, dry_run: bool = False, log=None) -> dict:
             removed = _remove_related(Path(dup))
             if removed:
                 out["removed"].append(dup)
+                remove_history_paths([dup])
                 if log:
                     log.info("removed duplicate: %s (kept %s)" % (dup, keep))
     return out

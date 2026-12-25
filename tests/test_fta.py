@@ -1,3 +1,4 @@
+import io
 import json
 import hashlib
 import os
@@ -2248,6 +2249,7 @@ class EngineDurationTests(TempHome):
 
         def fake_run(cmd, timeout=None, env=None):
             calls.append(list(cmd))
+            (outdir / "test.mp4").write_bytes(b"new-media")
             return P()
 
         with mock.patch.object(engines, "find_tool", return_value="N.exe"), \
@@ -2273,6 +2275,7 @@ class EngineDurationTests(TempHome):
 
         def fake_run(cmd, timeout=None, env=None):
             calls.append(list(cmd))
+            (outdir / "test.mp4").write_bytes(b"new-media")
             return P()
 
         def tools(name):
@@ -2304,6 +2307,9 @@ class EngineDurationTests(TempHome):
 
         def fake_run(cmd, timeout=None, env=None):
             calls.append(list(cmd))
+            # vary the size too: NTFS mtime granularity may hide a fast rewrite
+            (outdir / "test.mp4").write_bytes(
+                b"new-media-%d" % len(calls) + b"x" * len(calls))
             return P()
 
         def tools(name):
@@ -4918,7 +4924,7 @@ class HardeningTests(TempHome):
         data = b"tool-bytes"
         good = hashlib.sha256(data).hexdigest()
         dest = Path(self.tmp.name) / "tool.exe"
-        with mock.patch.object(bootstrap, "_get", return_value=data):
+        with mock.patch.object(bootstrap, "_open_url", side_effect=lambda url, timeout=60: io.BytesIO(data)):
             self.assertEqual(bootstrap._download("https://x/tool.exe", dest, "tool",
                                                  expected_sha256=good), len(data))
             self.assertEqual(dest.read_bytes(), data)
@@ -5277,6 +5283,676 @@ class PreReleaseAuditTests(TempHome):
             self.assertIn("not valid JSON", str(cm.exception))
         finally:
             registry.reload()
+
+
+class AuditRegressionTests(TempHome):
+    """Regression coverage for the final clean-release audit fixes."""
+
+    def test_ssl_context_is_reused(self):
+        from fta import net
+        self.assertIs(net._ssl_context(), net._ssl_context())
+
+    def test_netscape_cookie_header_filters_domain_and_path(self):
+        from fta import net
+        cookie = Path(self.tmp.name) / "cookies.txt"
+        cookie.write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".example.com\tTRUE\t/\tFALSE\t0\tsid\tsecret\n"
+            "other.test\tFALSE\t/\tFALSE\t0\tother\tno\n"
+            "#HttpOnly_.example.com\tTRUE\t/admin\tFALSE\t0\thttp\tonly\n",
+            encoding="utf-8")
+        self.assertEqual(net.netscape_cookie_header(str(cookie), "https://www.example.com/page"),
+                         "sid=secret")
+        self.assertEqual(net.netscape_cookie_header(str(cookie), "https://other.test/x"),
+                         "other=no")
+        self.assertEqual(net.netscape_cookie_header(str(cookie), "https://nomatch.test/x"), "")
+        self.assertEqual(net.netscape_cookie_header(str(Path(self.tmp.name) / "missing.txt"),
+                                                    "https://example.com/"), "")
+
+    def _fake_requests(self, captured, chunks, content_encoding=""):
+        class Resp:
+            status_code = 200
+            url = "https://www.example.com/x"
+            headers = {"Content-Encoding": content_encoding} if content_encoding else {}
+
+            def iter_content(self, chunk_size=65536):
+                for c in chunks:
+                    yield c
+
+            def close(self):
+                pass
+
+        class FakeRequests:
+            @staticmethod
+            def request(method, url, **kw):
+                captured.update(kw)
+                captured["headers"] = dict(kw.get("headers") or {})
+                captured["url"] = url
+                return Resp()
+        return FakeRequests
+
+    def test_trusted_relay_carries_cookie_and_respects_max_bytes(self):
+        from fta import net, relay
+        cookie = Path(self.tmp.name) / "cookies.txt"
+        cookie.write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".example.com\tTRUE\t/\tFALSE\t0\tsid\tsecret\n", encoding="utf-8")
+        cap = {}
+        route = relay.ProxyRoute("http://u:p@192.0.2.10:8899", "user", trusted=True)
+        with mock.patch.object(net, "_proxy_libs",
+                               return_value=self._fake_requests(cap, [b"a" * 40, b"b" * 40])):
+            raw = net.fetch_bytes("https://www.example.com/x", route=route,
+                                  cookie_file=str(cookie), max_bytes=50)
+        self.assertEqual(len(raw), 50)
+        self.assertEqual(raw, b"a" * 40 + b"b" * 10)
+        hs = {k.lower(): v for k, v in cap["headers"].items()}
+        self.assertEqual(hs.get("cookie"), "sid=secret")
+        self.assertIs(cap.get("verify"), True)
+
+    def test_free_relay_never_carries_cookie_file(self):
+        from fta import net, relay
+        cookie = Path(self.tmp.name) / "cookies.txt"
+        cookie.write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".example.com\tTRUE\t/\tFALSE\t0\tsid\tsecret\n", encoding="utf-8")
+        cap = {}
+        route = relay.ProxyRoute("http://203.0.113.10:80", "free", trusted=False)
+        with mock.patch.object(net, "_proxy_libs",
+                               return_value=self._fake_requests(cap, [b"ok"])):
+            raw = net.fetch_bytes("https://www.example.com/x", route=route,
+                                  cookie_file=str(cookie))
+        self.assertEqual(raw, b"ok")
+        hs = {k.lower(): v for k, v in cap["headers"].items()}
+        self.assertNotIn("cookie", hs)
+
+    def test_read_body_decompresses_then_limits(self):
+        import gzip
+        from fta import net
+        data = b"abcdefghij" * 20
+
+        class Resp:
+            headers = {"Content-Encoding": "gzip"}
+
+            def __init__(self, raw):
+                self.raw = raw
+                self.pos = 0
+
+            def read(self, n=-1):
+                if n is None or n < 0:
+                    n = len(self.raw)
+                out = self.raw[self.pos:self.pos + n]
+                self.pos += len(out)
+                return out
+        packed = gzip.compress(data)
+        self.assertEqual(net._read_body(Resp(packed), 9), data[:9])
+        self.assertEqual(net._read_body(Resp(packed)), data)
+
+    def test_key_fetch_and_probe_pass_route(self):
+        from fta import keys as keymod, relay
+        route = relay.untrusted_route("http://192.0.2.50:8080", "resolver")
+        class Sess:
+            def open(self, pssh):
+                return b"chal"
+
+            def parse_license(self, body):
+                return [{"kid": "aabb", "key": "cc", "type": "CONTENT"}]
+
+            def close(self):
+                pass
+        with mock.patch.object(keymod, "LicenseSession", return_value=Sess()), \
+                mock.patch("fta.net.request_bytes",
+                           return_value=("https://lic/x", 200, b"license")) as rb:
+            got = keymod.fetch_keys("PSSH-ROUTE", "https://lic/x", route=route)
+        self.assertEqual(got[0]["key"], "cc")
+        self.assertIs(rb.call_args.kwargs.get("route"), route)
+        mpd = '<MPD><cenc:pssh>AAAA</cenc:pssh></MPD>'
+        with mock.patch("fta.net.request_bytes",
+                        return_value=("https://cdn/m.mpd", 200, mpd.encode())) as rb:
+            keymod.probe_protection("https://cdn/m.mpd", route=route)
+        self.assertIs(rb.call_args.kwargs.get("route"), route)
+
+    def test_keyserver_requires_https_and_passes_route(self):
+        from fta import keys as keymod, keyserver, relay
+        route = relay.untrusted_route("http://192.0.2.60:8080", "resolver")
+        config.save_settings({"key_service_url": "http://insecure.example"})
+        with mock.patch("fta.net.request_bytes") as rb:
+            with self.assertRaises(keymod.KeyError_) as cm:
+                keyserver._call("/v1/generate", {})
+        self.assertIn("HTTPS", str(cm.exception))
+        rb.assert_not_called()
+        config.save_settings({"key_service_url": "https://keys.example"})
+        with mock.patch.object(keyserver, "generate", return_value=("sid", b"chal")), \
+                mock.patch.object(keyserver, "extract",
+                                  return_value=[{"kid": "aa", "key": "bb", "type": "CONTENT"}]), \
+                mock.patch("fta.net.request_bytes",
+                           return_value=("https://lic/x", 200, b"lic")) as rb:
+            got = keyserver.fetch_keys_remote("PSSH-REMOTE-ROUTE", "https://lic/x",
+                                              route=route)
+        self.assertEqual(got[0]["key"], "bb")
+        self.assertIs(rb.call_args.kwargs.get("route"), route)
+
+    def test_key_cache_rejects_non_dict_json(self):
+        from fta import keys as keymod
+        p = keymod._cache_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("[1, 2, 3]", encoding="utf-8")
+        self.assertEqual(keymod.load_key_cache(), {})
+        self.assertEqual(keymod.cached_keys("P1"), [])
+
+    def test_mpd_prefers_widevine_pssh_box(self):
+        import base64
+        import struct
+        from fta import keys as keymod
+        def box(sys_id):
+            sid = bytes.fromhex(sys_id)
+            size = 4 + 4 + 4 + 16 + 4
+            raw = struct.pack(">I", size) + b"pssh" + b"\x00" * 4 + sid + struct.pack(">I", 0)
+            return base64.b64encode(raw).decode("ascii")
+        pr = box(keymod._PR_SYSTEM_ID.replace("-", ""))
+        wv = box(keymod._WV_SYSTEM_ID.replace("-", ""))
+        mpd = ('<MPD><ContentProtection><cenc:pssh>%s</cenc:pssh></ContentProtection>'
+               '<ContentProtection><cenc:pssh>%s</cenc:pssh></ContentProtection></MPD>'
+               % (pr, wv))
+        out = keymod.parse_mpd_protection(mpd)
+        self.assertEqual(out["pssh"], wv)
+        self.assertEqual(out["system"], "widevine")
+        self.assertEqual(keymod._pssh_system_id("not-base64"), "")
+
+    def test_hls_data_uri_pssh(self):
+        import base64
+        import struct
+        from fta import keys as keymod
+        sid = bytes.fromhex(keymod._WV_SYSTEM_ID.replace("-", ""))
+        raw = struct.pack(">I", 32) + b"pssh" + b"\x00" * 4 + sid + struct.pack(">I", 0)
+        b64 = base64.b64encode(raw).decode("ascii")
+        m3u8 = '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,%s"\n' % b64
+        out = keymod.parse_hls_protection(m3u8)
+        self.assertEqual(out["pssh"], b64)
+        self.assertEqual(out["system"], "widevine")
+
+    def test_plan_proxy_route_trust_and_ensure_keys_fallback(self):
+        from fta import keys as keymod, keyserver, relay
+        trusted = relay.ProxyRoute("http://192.0.2.1:8080", "user", trusted=True)
+        p = MediaPlan(streams=[], extra={"proxy_route": trusted})
+        self.assertIs(pipeline._plan_proxy_route(p), trusted)
+        p = MediaPlan(streams=[], extra={"proxy_route": "http://192.0.2.2:8080"})
+        r = pipeline._plan_proxy_route(p)
+        self.assertEqual(r.url, "http://192.0.2.2:8080")
+        self.assertFalse(r.trusted)
+        p = MediaPlan(streams=[], extra={"proxy": "http://192.0.2.3:8080"})
+        r = pipeline._plan_proxy_route(p)
+        self.assertFalse(r.trusted)
+        self.assertEqual(r.kind, "resolver")
+
+        plan = MediaPlan(service="svc-audit-route", title="T", streams=[],
+                         extra={"license_url": "https://lic.example/x",
+                                "proxy_route": "http://192.0.2.9:8080",
+                                "content_id": "C1"})
+        v = StreamVariant("https://cdn/m.mpd", kind="dash", drm="widevine")
+        with mock.patch.object(keyserver, "enabled", return_value=True), \
+                mock.patch.object(keymod, "key_layer_ready", return_value=True), \
+                mock.patch.object(keymod, "probe_protection", return_value={}) as probe, \
+                mock.patch.object(keymod, "fetch_keys",
+                                  side_effect=RuntimeError("device crashed")) as fk, \
+                mock.patch.object(keyserver, "fetch_keys_remote",
+                                  return_value=[{"kid": "aa", "key": "bb",
+                                                 "type": "CONTENT"}]) as fr:
+            out = pipeline._ensure_keys(plan, v, mock.Mock())
+        self.assertEqual(out, ["aa:bb"])
+        self.assertFalse(fk.call_args.kwargs["route"].trusted)
+        self.assertEqual(fr.call_args.kwargs["route"].url, "http://192.0.2.9:8080")
+        self.assertIs(probe.call_args.kwargs["route"], fk.call_args.kwargs["route"])
+
+    def test_pipeline_download_passes_cookie_file(self):
+        cookie = str(Path(self.tmp.name) / "site.txt")
+        outdir = Path(self.tmp.name) / "out"
+        outdir.mkdir()
+        def fake_ytdlp(url, od, **kw):
+            f = Path(od) / "v.mp4"
+            f.write_bytes(b"v")
+            return [str(f)]
+        plan = MediaPlan(title="Embed", streams=[StreamVariant("https://cdn/e", kind="embed")],
+                         extra={"cookie_file": cookie})
+        with mock.patch.object(engines, "ytdlp_download", side_effect=fake_ytdlp) as y:
+            pipeline.download(plan, outdir=str(outdir), log=mock.Mock())
+        self.assertEqual(y.call_args.kwargs.get("cookie_file"), cookie)
+        def fake_nm(url, od, stem, **kw):
+            f = Path(od) / (stem + ".mp4")
+            f.write_bytes(b"v")
+            return str(f)
+        drm_plan = MediaPlan(title="DRM", extra={
+            "cookie_file": cookie, "license_url": "https://lic.example/x",
+            "content_id": "C1"},
+            streams=[StreamVariant("https://cdn/m.mpd", kind="dash", drm="widevine")])
+        with mock.patch.object(pipeline, "_ensure_keys", return_value=["aa:bb"]), \
+                mock.patch.object(engines, "nm3u8dl_download", side_effect=fake_nm) as nm:
+            pipeline.download(drm_plan, outdir=str(outdir), log=mock.Mock())
+        self.assertEqual(nm.call_args.kwargs.get("cookie_file"), cookie)
+
+    def test_sidecar_sanitizes_and_hashes_all_files(self):
+        f1 = Path(self.tmp.name) / "one.mp4"
+        f2 = Path(self.tmp.name) / "two.mp4"
+        f1.write_bytes(b"one-bytes")
+        f2.write_bytes(b"two-bytes")
+        # userinfo built at runtime: keeps the source free of email-shaped text
+        userinfo = "user:" + "pass@"
+        plan = MediaPlan(title="Side", page_url="https://page.example/x",
+                         streams=[StreamVariant(
+                             "https://" + userinfo + "cdn.example/a.mp4?token=secret#frag",
+                             kind="mp4")],
+                         extra={"license_url": "https://" + userinfo + "lic.example/wv?k=secret#f",
+                                "content_id": "C1"})
+        with mock.patch.object(pipeline, "VERSION", "1.1.2"):
+            sides = pipeline.write_sidecar(plan, {"files": [str(f1), str(f2)]},
+                                           outdir=self.tmp.name)
+        self.assertEqual(len(sides), 1)
+        doc = json.loads(Path(sides[0]).read_text(encoding="utf-8"))
+        self.assertEqual(doc["streams"][0]["url"], "https://cdn.example/a.mp4")
+        self.assertEqual(doc["extra"]["license_url"], "https://lic.example/wv")
+        by_name = {e["file"]: e for e in doc["files"]}
+        self.assertEqual(by_name["one.mp4"]["sha256"], hashlib.sha256(b"one-bytes").hexdigest())
+        self.assertEqual(by_name["two.mp4"]["sha256"], hashlib.sha256(b"two-bytes").hexdigest())
+        self.assertEqual([p for p in Path(self.tmp.name).glob("*.tmp")], [])
+
+    def test_engine_json_noise_and_partial_files(self):
+        from fta import engines as eng
+        from fta.model import DownloadError
+        obj, raw = eng._json_from_output('WARNING: noise\n{"title": "T"}\n')
+        self.assertEqual(obj["title"], "T")
+        self.assertEqual(raw, '{"title": "T"}')
+        self.assertTrue(eng._is_partial_media("video.mp4.part"))
+        self.assertTrue(eng._is_partial_media("video.f137.mp4"))
+        self.assertFalse(eng._is_partial_media("video.mp4"))
+
+        outdir = Path(self.tmp.name) / "out"
+        outdir.mkdir()
+        class P:
+            stdout = iter([])
+            returncode = 0
+            def wait(self, timeout=None):
+                return 0
+        def fake_run(cmd, timeout=None, env=None):
+            (outdir / "video.mp4.part").write_bytes(b"partial")
+            return P()
+        with mock.patch.object(eng, "ytdlp_path", return_value="y.exe"), \
+                mock.patch.object(eng, "find_tool", return_value=None), \
+                mock.patch.object(eng, "_run", side_effect=fake_run):
+            got = eng.ytdlp_download("https://x/v", outdir, name="video.%(ext)s")
+        self.assertEqual(got, [])
+
+        # N_m3u8DL-RE must not report a stale pre-existing file
+        stale = outdir / "stale.mp4"
+        stale.write_bytes(b"old")
+        class Q(P):
+            pass
+        with mock.patch.object(eng, "find_tool", return_value="N.exe"), \
+                mock.patch.object(eng, "_run", side_effect=lambda cmd, timeout=None, env=None: Q()):
+            with self.assertRaises(DownloadError):
+                eng.nm3u8dl_download("https://x/v.m3u8", outdir, "stale")
+
+    def test_ytdlp_cancel_before_info_file_and_failed_run_cleanup(self):
+        from fta import engines as eng
+        from fta.model import DownloadCanceled
+        outdir = Path(self.tmp.name) / "out"
+        outdir.mkdir()
+        ev = threading.Event()
+        ev.set()
+        with mock.patch.object(eng, "ytdlp_path", return_value="y.exe"), \
+                mock.patch.object(eng, "find_tool", return_value=None), \
+                mock.patch.object(eng, "_run") as run:
+            with self.assertRaises(DownloadCanceled):
+                eng.ytdlp_download("https://x/page", outdir, info_json='{"title": "T"}',
+                                   cancel_event=ev)
+        run.assert_not_called()
+        self.assertEqual(list(outdir.glob("fta-*.info.json")), [])
+        with mock.patch.object(eng, "ytdlp_path", return_value="y.exe"), \
+                mock.patch.object(eng, "find_tool", return_value=None), \
+                mock.patch.object(eng, "_run", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                eng.ytdlp_download("https://x/page", outdir, info_json='{"title": "T"}')
+        self.assertEqual(list(outdir.glob("fta-*.info.json")), [])
+
+    def test_nm3u8dl_sends_cookie_header(self):
+        from fta import engines as eng
+        outdir = Path(self.tmp.name) / "out2"
+        outdir.mkdir()
+        cookie = Path(self.tmp.name) / "cookies.txt"
+        cookie.write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".cdn.example\tTRUE\t/\tFALSE\t0\tsid\tsecret\n", encoding="utf-8")
+        calls = []
+        class P:
+            stdout = iter([])
+            returncode = 0
+            def wait(self, timeout=None):
+                return 0
+        def fake_run(cmd, timeout=None, env=None):
+            calls.append(list(cmd))
+            (outdir / "test.mp4").write_bytes(b"new")
+            return P()
+        with mock.patch.object(eng, "find_tool", return_value="N.exe"), \
+                mock.patch.object(eng, "_run", side_effect=fake_run):
+            eng.nm3u8dl_download("https://cdn.example/x.m3u8", outdir, "test",
+                                 cookie_file=str(cookie))
+        self.assertIn("Cookie: sid=secret", calls[0])
+
+    def test_sbs_cookie_canonical_and_legacy_fallback(self):
+        from fta.resolvers import au
+        cdir = config.config_dir() / "cookies"
+        cdir.mkdir(parents=True, exist_ok=True)
+        canonical = cdir / "sbs-ondemand.txt"
+        legacy = cdir / "sbs.txt"
+        line = ".sbs.com.au\tTRUE\t/\tTRUE\t0\tsession\t%s\n"
+        canonical.write_text(line % "new", encoding="utf-8")
+        legacy.write_text(line % "old", encoding="utf-8")
+        self.assertEqual(au._sbs_cookie("session"), "new")
+        canonical.unlink()
+        self.assertEqual(au._sbs_cookie("session"), "old")
+
+    def test_tvnz_delegates_when_cookie_present(self):
+        from fta.resolvers import nz
+        cdir = config.config_dir() / "cookies"
+        cdir.mkdir(parents=True, exist_ok=True)
+        cookie = cdir / "tvnz.txt"
+        cookie.write_text("", encoding="utf-8")
+        with self.assertRaises(ResolveError):
+            nz.tvnz("https://www.tvnz.co.nz/tvseries/foo")
+        cookie.write_text("session=abc\n", encoding="utf-8")
+        self.assertIsNone(nz.tvnz("https://www.tvnz.co.nz/tvseries/foo"))
+
+    def test_watch_failed_queue_is_retried(self):
+        from fta import watch
+        urls = ["https://x/ep1", "https://x/ep2"]
+        def plan(us):
+            return MediaPlan(title="My Show", service="svc-x", streams=[],
+                             extra={"episodes": [{"title": u[-3:], "url": u} for u in us],
+                                    "expand": True})
+        state = {"n": 0}
+        def resolve(url, log=None):
+            state["n"] += 1
+            return plan(urls[:1] if state["n"] == 1 else urls)
+        item = watch.add("https://x/show", resolve=resolve)
+        class BadQueue:
+            def add_many(self, us):
+                raise RuntimeError("queue down")
+        watch.check(item["id"], queue=BadQueue(), resolve=resolve, log=mock.Mock())
+        self.assertEqual(watch.load()[0]["episodes"], ["https://x/ep1"])
+        class GoodQueue:
+            def __init__(self):
+                self.urls = []
+            def add_many(self, us):
+                self.urls.extend(us)
+        q = GoodQueue()
+        watch.check(item["id"], queue=q, resolve=resolve)
+        self.assertEqual(q.urls, ["https://x/ep2"])
+        self.assertEqual(watch.load()[0]["episodes"], urls)
+
+    def test_subscription_limit_leaves_skipped_entries_fresh(self):
+        from fta import subscriptions
+        item = subscriptions.add("https://feed.test/rss", fetch=False, limit=1)
+        feed = {"title": "F", "items": [
+            {"title": "A", "url": "https://cdn/a.mp3"},
+            {"title": "B", "url": "https://cdn/b.mp3"}]}
+        def dl(url, audio_only=False):
+            p = Path(self.tmp.name) / url.rsplit("/", 1)[-1]
+            p.write_bytes(b"audio")
+            return {"ok": True, "files": [str(p)]}
+        res = subscriptions.check(item["id"], download=dl,
+                                  fetch=lambda url, log=None: feed)
+        self.assertEqual(res["urls"], ["https://cdn/a.mp3"])
+        self.assertEqual(subscriptions.load()[0]["seen"], ["https://cdn/a.mp3"])
+        res = subscriptions.check(item["id"], download=dl,
+                                  fetch=lambda url, log=None: feed)
+        self.assertEqual(res["urls"], ["https://cdn/b.mp3"])
+        self.assertEqual(sorted(subscriptions.load()[0]["seen"]),
+                         ["https://cdn/a.mp3", "https://cdn/b.mp3"])
+
+    def test_subscription_prune_removes_history_paths(self):
+        from fta import library, subscriptions
+        dl = config.downloads_dir()
+        dl.mkdir(parents=True, exist_ok=True)
+        old = dl / "old.mp3"
+        new = dl / "new.mp3"
+        old.write_bytes(b"old")
+        new.write_bytes(b"new")
+        library.save_history_raw([
+            {"title": "Old", "files": [str(old)]},
+            {"title": "New", "files": [str(new)]},
+        ])
+        item = subscriptions.add("https://feed.test/rss", fetch=False, limit=0,
+                                 keep_latest=1)
+        subscriptions.record_download(item["id"], {"title": "Old",
+                                                   "url": "https://cdn/old"}, [str(old)])
+        subscriptions.record_download(item["id"], {"title": "New",
+                                                   "url": "https://cdn/new"}, [str(new)])
+        self.assertFalse(old.exists())
+        files = [f for r in library.load_history_raw() for f in (r.get("files") or [])]
+        self.assertNotIn(str(old), files)
+        self.assertIn(str(new), files)
+
+    def test_queue_dedupe_merges_provenance_and_expansion_keeps_it(self):
+        q = DownloadQueue(max_workers=1, outdir=self.tmp.name, log=mock.Mock())
+        q.stop()
+        it = q.add("https://x/v")
+        it2 = q.add("https://x/v", duration=12, job_id="j1", sub_id="s1",
+                    sub_entry={"title": "E"})
+        self.assertIs(it2, it)
+        self.assertEqual(it.duration, 12)
+        self.assertEqual(it.job_id, "j1")
+        self.assertEqual(it.sub_id, "s1")
+        self.assertEqual(it.sub_entry, {"title": "E"})
+
+        config.save_settings({"ask_episodes": False})
+        show = MediaPlan(title="Show", service="svc-x", streams=[], extra={"episodes": [
+            {"title": "E1", "url": "https://x/ep1", "id": "1"},
+            {"title": "E2", "url": "https://x/ep2", "id": "2"}]})
+        q2 = DownloadQueue(max_workers=1, outdir=self.tmp.name, log=mock.Mock())
+        with mock.patch.object(pipeline, "resolve", return_value=show), \
+                mock.patch.object(pipeline, "download",
+                                  return_value={"ok": True, "files": []}):
+            item = q2.add("https://x/show", sub_id="sub1",
+                          sub_entry={"title": "Show", "url": "https://x/show"})
+            deadline = time.time() + 5
+            while time.time() < deadline and item.status not in ("done", "error", "canceled"):
+                time.sleep(0.01)
+            children = [x for x in q2.items
+                        if x.url in ("https://x/ep1", "https://x/ep2")]
+            q2.stop()
+        self.assertEqual(sorted(c.url for c in children),
+                         ["https://x/ep1", "https://x/ep2"])
+        for c in children:
+            self.assertEqual(c.sub_id, "sub1")
+            self.assertEqual(c.sub_entry["url"], c.url)
+
+    def test_library_history_sync_on_duplicates_organize_and_prune(self):
+        from fta import library
+        dl = config.downloads_dir()
+        dl.mkdir(parents=True, exist_ok=True)
+        a = dl / "a.mp4"
+        b = dl / "b.mp4"
+        a.write_bytes(b"same")
+        b.write_bytes(b"same")
+        library.save_history_raw([{"title": "A", "files": [str(a), str(b)]}])
+        res = library.remove_duplicates(root=str(dl))
+        self.assertEqual(res["removed"], [str(b)])
+        files = [f for r in library.load_history_raw() for f in (r.get("files") or [])]
+        self.assertEqual(files, [str(a)])
+        self.assertTrue(library.remove_history_paths([str(a)]))
+        self.assertFalse(library.remove_history_paths([]))
+
+        old = dl / "Show S01E02 - Ep.mp4"
+        old.write_bytes(b"video")
+        side = Path(str(old) + ".fta.json")
+        side.write_text("{}", encoding="utf-8")
+        library.save_history_raw([{"title": "Show S01E02 - Ep", "files": [str(old)]}])
+        real_rename = Path.rename
+        calls = {"n": 0}
+        def flaky_rename(self, target):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise OSError("sidecar locked")
+            return real_rename(self, target)
+        with mock.patch.object(Path, "rename", flaky_rename):
+            out = library.organize(layout="plex")
+        self.assertEqual(out["moved"], 1)
+        self.assertTrue(out["errors"])
+        new = dl / "Show" / "Season 01" / "Show S01E02 - Ep.mp4"
+        rows = library.load_history_raw()
+        self.assertEqual(rows[0]["files"], [str(new)])
+
+    def test_relay_cache_copies_and_invalidates_on_file_change(self):
+        from fta import relay
+        relay.save_relays([{"id": "r1", "region": "UK", "url": "http://a:1"}])
+        rows = relay.load_relays()
+        rows[0]["region"] = "XX"
+        self.assertEqual(relay.load_relays()[0]["region"], "UK")
+        relay.save_routes({"svc": "r1"})
+        routes = relay.load_routes()
+        routes["svc"] = "zz"
+        self.assertEqual(relay.load_routes()["svc"], "r1")
+        relay.relays_path().write_text(
+            json.dumps([{"id": "r2", "region": "US", "url": "http://b:2"}], indent=2),
+            encoding="utf-8")
+        self.assertEqual(relay.load_relays()[0]["id"], "r2")
+        relay.routes_path().write_text(json.dumps({"other": "r2"}, indent=2),
+                                       encoding="utf-8")
+        self.assertEqual(relay.load_routes(), {"other": "r2"})
+
+    def test_config_settings_copies(self):
+        config.save_settings({"alpha": 1})
+        s = config.settings()
+        s["alpha"] = 9
+        s["new_key"] = "x"
+        self.assertEqual(config.settings()["alpha"], 1)
+        self.assertNotIn("new_key", config.settings())
+        saved = config.save_settings({"beta": 2})
+        saved["beta"] = 9
+        self.assertEqual(config.settings()["beta"], 2)
+
+    def test_cli_update_handles_timeout_and_os_error(self):
+        import contextlib
+        from fta import cli as fcli
+        import subprocess as sp
+        for side, word in ((sp.TimeoutExpired(["y", "-U"], 300), "timed out"),
+                           (OSError("denied"), "failed")):
+            buf = io.StringIO()
+            with mock.patch.object(engines, "ytdlp_path", return_value="y.exe"), \
+                    mock.patch.object(sp, "run", side_effect=side):
+                with contextlib.redirect_stdout(buf):
+                    rc = fcli.main(["update"])
+            self.assertEqual(rc, 1)
+            self.assertIn(word, buf.getvalue())
+        class P:
+            returncode = 2
+            stdout = ""
+            stderr = "bad update"
+        buf = io.StringIO()
+        with mock.patch.object(engines, "ytdlp_path", return_value="y.exe"), \
+                mock.patch.object(engines, "find_tool", return_value="x"), \
+                mock.patch.object(sp, "run", return_value=P()):
+            with contextlib.redirect_stdout(buf):
+                fcli.main(["update"])
+        self.assertIn("exited with status 2", buf.getvalue())
+
+    def test_bootstrap_streaming_upgrade_and_ffprobe_requirement(self):
+        import hashlib
+        from fta import bootstrap
+        data = b"abcdef"
+        good = hashlib.sha256(data).hexdigest()
+        class Reader:
+            def __init__(self):
+                self.chunks = [b"abc", b"def", b""]
+            def read(self, n):
+                return self.chunks.pop(0) if self.chunks else b""
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+        dest = Path(self.tmp.name) / "sub" / "tool.bin"
+        with mock.patch.object(bootstrap, "_open_url", return_value=Reader()):
+            size = bootstrap._download_file("https://x/tool.bin", dest,
+                                            "tool", expected_sha256=good)
+        self.assertEqual(size, 6)
+        self.assertEqual(dest.read_bytes(), data)
+        self.assertEqual(list(dest.parent.glob("*.part")), [])
+        with mock.patch.object(bootstrap, "_find",
+                               side_effect=lambda n: "x" if n == "yt-dlp" or n == "ffmpeg" else None):
+            self.assertFalse(bootstrap.core_tools_present())
+        with mock.patch.object(bootstrap, "_find",
+                               side_effect=lambda n: "x" if n in ("yt-dlp", "ffmpeg", "ffprobe") else None):
+            self.assertTrue(bootstrap.core_tools_present())
+        libs = Path(self.tmp.name) / "libs"
+        root = Path(self.tmp.name)
+        (root / "requirements.txt").write_text("requests>=2.32.5\n", encoding="utf-8")
+        cap = {}
+        def fake_call(args, **kw):
+            cap["args"] = args
+            return 0
+        with mock.patch.object(bootstrap.config, "libs_dir", return_value=libs), \
+                mock.patch.object(bootstrap.config, "code_dir", return_value=root), \
+                mock.patch.object(bootstrap.subprocess, "call", side_effect=fake_call):
+            self.assertTrue(bootstrap.install_libs())
+        self.assertIn("--upgrade", cap["args"])
+
+    def test_bootstrap_ffmpeg_archive_needs_ffprobe(self):
+        import io as _io
+        import zipfile
+        import hashlib
+        from fta import bootstrap
+        buf = _io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("ffmpeg.exe", b"f")
+        blob = buf.getvalue()
+        digest = hashlib.sha256(blob).hexdigest()
+        b = Path(self.tmp.name) / "bin"
+        b.mkdir()
+        def fake_get(url, timeout=60):
+            return digest.encode("ascii")
+        def fake_download(url, dest, label, expected_sha256="", timeout=0):
+            Path(dest).write_bytes(blob)
+            return len(blob)
+        with mock.patch.object(bootstrap.config, "bin_dir", return_value=b), \
+                mock.patch.object(bootstrap, "_get", side_effect=fake_get), \
+                mock.patch.object(bootstrap, "_download_file", side_effect=fake_download), \
+                mock.patch.object(bootstrap, "_gh_asset", side_effect=RuntimeError("no fallback")):
+            with self.assertRaises(RuntimeError) as cm:
+                bootstrap.install_ffmpeg()
+        self.assertIn("ffprobe", str(cm.exception))
+        self.assertFalse((b / "ffmpeg.exe").exists())
+        self.assertEqual(list(b.glob("ffmpeg-*.zip")), [])
+
+    def test_release_verify_and_smoke_sums_gates(self):
+        import importlib.util
+        import zipfile
+        root = Path(__file__).resolve().parent.parent
+        def load(name, rel):
+            spec = importlib.util.spec_from_file_location(name, root / rel)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        mr = load("fta_mr_audit", "tools/make_release.py")
+        out = Path(self.tmp.name) / "rel"
+        zip_path, sums = mr.make_release(outdir=str(out))
+        self.assertTrue(mr.verify_release(zip_path))
+        with zipfile.ZipFile(zip_path, "a") as z:
+            z.writestr("FTA/extra.txt", b"x")
+        digest = hashlib.sha256(Path(zip_path).read_bytes()).hexdigest()
+        Path(sums).write_text("%s  %s\n" % (digest, Path(zip_path).name),
+                              encoding="ascii")
+        self.assertFalse(mr.verify_release(zip_path))
+        sr = load("fta_sr_audit", "tools/smoke_release.py")
+        z2 = Path(self.tmp.name) / "FTA-vX.zip"
+        z2.write_bytes(b"zip-bytes")
+        with self.assertRaises(SystemExit):
+            sr._check_sums(z2)
+        good = hashlib.sha256(b"zip-bytes").hexdigest()
+        (Path(self.tmp.name) / "SHA256SUMS.txt").write_text(
+            "%s  %s\n" % (good, z2.name), encoding="ascii")
+        sr._check_sums(z2)
+        (Path(self.tmp.name) / "SHA256SUMS.txt").write_text(
+            "%s  %s\n" % ("0" * 64, z2.name), encoding="ascii")
+        with self.assertRaises(SystemExit):
+            sr._check_sums(z2)
 
 
 class RelayPrivacyTests(TempHome):

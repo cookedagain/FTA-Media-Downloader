@@ -8,7 +8,7 @@ import html
 import json
 import re
 
-from .. import net
+from .. import config, net
 from ..model import MediaPlan, StreamVariant, ResolveError
 
 THREENOW_API = "https://now-api.fullscreen.nz/v5"
@@ -212,6 +212,14 @@ def rnz(url, log=None):
 
 def tvnz(url, log=None):
     if TVNZ_SHOW_RX.search(url):
+        cookie = config.config_dir() / "cookies" / "tvnz.txt"
+        try:
+            has_cookie = cookie.is_file() and cookie.stat().st_size > 0
+        except OSError:
+            has_cookie = False
+        if has_cookie:
+            # the user's signed-in session is on disk: let yt-dlp handle it
+            return None
         raise ResolveError(
             "TVNZ+ full episodes need a signed-in TVNZ+ account (paste your browser cookie "
             "file at config/cookies/tvnz.txt); the public pages carry no unencrypted stream")
