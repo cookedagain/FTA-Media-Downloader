@@ -889,6 +889,10 @@ def cmd_history(args):
     rows = library.search_history(
         query, limit=int(getattr(args, "limit", 0) or 0), ok=ok_filter,
         service=getattr(args, "service", "") or "")
+    if getattr(args, "json", False) and getattr(args, "stats", False):
+        print(json.dumps(library.history_stats(rows), ensure_ascii=False,
+                         indent=1))
+        return 0
     if getattr(args, "json", False):
         print(json.dumps(rows, ensure_ascii=False, indent=1))
         return 0

@@ -6460,6 +6460,13 @@ class FeatureBatchTests(TempHome):
         self.assertIn("Netflix", out)
         buf = _io.StringIO()
         with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--stats", "--json", "--ok"])
+        self.assertEqual(rc, 0)
+        stj = json.loads(buf.getvalue())
+        self.assertEqual((stj["total"], stj["ok"], stj["failed"]), (1, 1, 0))
+        self.assertEqual(list(stj["services"]), ["ABC"])
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
             rc = fcli.main(["history", "--failed"])
         self.assertEqual(rc, 0)
         self.assertIn("Red Film", buf.getvalue())
@@ -8220,6 +8227,20 @@ class HardeningBatchThreeTests(TempHome):
         with mock.patch.object(net, "request_bytes", return_value=(None, 200, good)):
             self.assertEqual(keyserver.extract("s", b"lic"), [
                 {"kid": "aa", "key": "BB", "type": "CONTENT"}])
+
+    def test_bootstrap_gh_latest_tolerates_malformed_assets(self):
+        from fta import bootstrap
+        raw = json.dumps({"assets": [1, None, {"name": "FTA.zip"}]}).encode()
+        with mock.patch.object(bootstrap, "_get", return_value=raw):
+            self.assertEqual(bootstrap._gh_latest("x/y"),
+                             [{"name": "FTA.zip"}])
+            self.assertEqual(bootstrap._gh_asset("x/y", name_eq="fta.zip"),
+                             {"name": "FTA.zip"})
+        with mock.patch.object(bootstrap, "_get",
+                               return_value=b'{"assets": "bad"}'):
+            self.assertEqual(bootstrap._gh_latest("x/y"), [])
+        with mock.patch.object(bootstrap, "_get", return_value=b"[]"):
+            self.assertEqual(bootstrap._gh_latest("x/y"), [])
 
     def test_subscriptions_malformed_state_skips_bad_entries(self):
         from fta import subscriptions

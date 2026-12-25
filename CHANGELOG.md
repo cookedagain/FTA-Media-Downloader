@@ -6,7 +6,8 @@
   extended `.m3u8` playlist (`Export playlist...` honoring the Library filter,
   or `fta playlist` with `--search`/`--service` filters), and
   list/search download history from the CLI with JSON, CSV, `--ok`/`--failed`
-  and `--service` filters and per-service stats output (`fta history`).
+  and `--service` filters and per-service stats output (`fta history`,
+  including `--stats --json`).
   `fta probe --json`
   prints machine-readable resolve results, `fta get --json`,
   `fta services --json`, `fta doctor --json` and `--json` reports on

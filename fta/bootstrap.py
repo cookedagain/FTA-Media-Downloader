@@ -121,14 +121,17 @@ def _download(url, dest: Path, label: str, expected_sha256: str = ""):
 
 def _gh_latest(repo):
     d = json.loads(_get(GH_API % repo, timeout=30).decode("utf-8"))
-    return d.get("assets", [])
+    assets = d.get("assets") if isinstance(d, dict) else None
+    if not isinstance(assets, list):
+        return []
+    return [a for a in assets if isinstance(a, dict)]
 
 
 def _gh_asset(repo, name_eq=None, name_has=()):
     """Find an asset on a repo's latest GitHub release; returns its dict."""
     assets = _gh_latest(repo)
     for a in assets:
-        name = (a.get("name") or "")
+        name = str(a.get("name") or "")
         low = name.lower()
         if name_eq and low == name_eq.lower():
             return a
@@ -267,7 +270,7 @@ def install_nm3u8dl(force: bool = False):
     b.mkdir(parents=True, exist_ok=True)
     pick = None
     for a in _gh_latest("nilaoda/N_m3u8DL-RE"):
-        name = (a.get("name") or "").lower()
+        name = str(a.get("name") or "").lower()
         if "win-x64" not in name or not name.endswith(".zip"):
             continue
         if a.get("digest"):

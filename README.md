@@ -174,7 +174,8 @@ window unless noted.
 - **History** records every finished download (`data/history.jsonl`) and is
   shown in the Library tab with a filter box, sortable columns, play in the
   default player, and CSV export (`Export list...`). The `fta history` command
-  lists/searches history with `--json`, `--csv` and `--stats` output.
+  lists/searches history with `--json`, `--csv` and `--stats` output, plus
+`--ok`/`--failed` and `--service` filters (`--stats --json` for scripts).
 - **M3U8 playlists**: export the existing library files as an extended M3U8
   playlist for VLC, Kodi or other players (`Export playlist...` in the Library
   tab, or `fta playlist` with optional `--search`/`--service` filters; the
@@ -321,8 +322,8 @@ completion bash
 
 `get` and `batch` accept the same quality, container, audio track/language,
 subtitle, thread and rate-limit flags as Settings; flags you omit keep the
-saved settings. `get --json`, `probe --json`, `find --json`, `history --json`,
-`services --json`, `doctor --json` and `--json` on the library maintenance
+saved settings. `get --json`, `probe --json`, `find --json`, `history --json` (or
+`--stats --json`), `services --json`, `doctor --json` and `--json` on the library maintenance
 commands print machine-readable output for scripts. `batch --jobs N` downloads
 up to N URLs in parallel. `fta completion bash` prints a bash completion
 script to source in your profile.
