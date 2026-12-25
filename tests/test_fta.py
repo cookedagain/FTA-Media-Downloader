@@ -8061,12 +8061,15 @@ class SimpleModeTests(TempHome):
         import sys as _sys
         from fta.gui import simple
         exe = Path(self.tmp.name) / "FTA.exe"
+        # install_dir() resolves the executable path, which expands Windows
+        # 8.3 short names (e.g. RUNNER~1) on CI runners.
+        exe_dir = exe.resolve().parent
         mei = Path(self.tmp.name) / "mei"
         with mock.patch.object(_sys, "frozen", True, create=True), \
                 mock.patch.object(_sys, "executable", str(exe)), \
                 mock.patch.object(_sys, "_MEIPASS", str(mei), create=True), \
                 mock.patch.dict(os.environ, {"FTA_HOME": ""}):
-            self.assertEqual(config.install_dir(), exe.parent)
+            self.assertEqual(config.install_dir(), exe_dir)
             self.assertEqual(config.code_dir(), mei)
             self.assertEqual(simple.pythonw_path(), str(exe))
             with mock.patch.object(simple, "_write_shortcut") as wr:
@@ -8075,7 +8078,7 @@ class SimpleModeTests(TempHome):
             target, args, workdir = wr.call_args.args[1:4]
             self.assertEqual(target, str(exe))
             self.assertEqual(args, "")
-            self.assertEqual(workdir, str(exe.parent))
+            self.assertEqual(workdir, str(exe_dir))
 
     def test_launcher_logs_and_shows_startup_error(self):
         import sys as _sys

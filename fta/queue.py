@@ -371,10 +371,7 @@ class DownloadQueue:
                     raise DownloadCanceled("download canceled")
                 item.files = res.get("files", [])
                 item.progress = 100.0
-                item.status = "done" if res.get("ok") else "error"
-                if not res.get("ok"):
-                    item.error = "download produced no file"
-                if item.status == "done" and item.sub_id:
+                if res.get("ok") and item.sub_id:
                     try:
                         from . import subscriptions
                         subscriptions.record_download(item.sub_id, item.sub_entry,
@@ -382,6 +379,9 @@ class DownloadQueue:
                     except Exception as ex:
                         if self.log:
                             self.log.warn("couldn't record subscription download: %s" % ex)
+                item.status = "done" if res.get("ok") else "error"
+                if not res.get("ok"):
+                    item.error = "download produced no file"
             except DownloadCanceled:
                 item.status = "canceled"
                 item.error = "canceled"
