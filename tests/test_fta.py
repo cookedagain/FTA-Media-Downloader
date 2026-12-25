@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -9557,6 +9558,1161 @@ class TrayTests(TempHome):
             self.assertEqual(FakeTrayIcon.instances[0].stopped, 1)
 
 
+class UpdateAndQolTests(TempHome):
+    """Update channels, rollback, self-check, presets, start-later, when-done,
+    single-instance lock, layout memory, tool updates and size estimates."""
+
+    def _zip_bytes(self, version="1.2.0", extra=None, bat_marker=None):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("FTA/", b"")
+            z.writestr("FTA/FTA.bat", "@echo off\r\nrem FTA-bat-version: %s\r\n"
+                       % (bat_marker or version))
+            z.writestr("FTA/fta_app.py", "# app %s\n" % version)
+            z.writestr("FTA/requirements.txt", "# req %s\n" % version)
+            z.writestr("FTA/LICENSE", "GPL %s\n" % version)
+            z.writestr("FTA/fta/__init__.py", 'VERSION = "%s"\n' % version)
+            z.writestr("FTA/fta/updater.py", "# updater %s\n" % version)
+            z.writestr("FTA/fta/data/services.json", "[]\n")
+            for name, data in (extra or {}).items():
+                z.writestr(name, data)
+        return buf.getvalue()
+
+    def _write_shipped(self, base, version="1.1.4", bat_version=None):
+        (base / "fta" / "data").mkdir(parents=True, exist_ok=True)
+        (base / "FTA.bat").write_text(
+            "@echo off\r\nrem FTA-bat-version: %s\r\n" % (bat_version or version),
+            encoding="ascii")
+        for rel in ("fta_app.py", "requirements.txt", "LICENSE",
+                    "fta/updater.py", "fta/data/services.json"):
+            p = base.joinpath(*rel.split("/"))
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n", encoding="utf-8")
+
+    def test_config_new_defaults_validation_and_cli_settings(self):
+        import contextlib
+        from fta import cli as fcli
+        cfg = config.DEFAULTS
+        self.assertIs(cfg["beta_updates"], False)
+        self.assertEqual(cfg["skipped_version"], "")
+        self.assertIs(cfg["running_beta"], False)
+        self.assertEqual(cfg["layout"], "{}")
+        self.assertEqual(cfg["when_done"], "Nothing")
+        self.assertIs(cfg["size_estimates"], True)
+        self.assertIs(cfg["tools_autoupdate"], True)
+        self.assertTrue(config.valid_presets(cfg["presets"]))
+        names = list(config.presets_from_settings())
+        self.assertIn("Best quality (MKV)", names)
+        self.assertIn("Audio only", names)
+        self.assertFalse(config.valid_presets({"": {}}))
+        self.assertFalse(config.valid_presets({"A": {"quality_preference": 3}}))
+        self.assertTrue(config.valid_presets(
+            {"A": {"audio_only": True, "audio_format": "m4a"}}))
+        config.config_dir().mkdir(parents=True, exist_ok=True)
+        (config.config_dir() / "settings.json").write_text(json.dumps({
+            "presets": "bad", "layout": "nope", "when_done": "Explode",
+            "beta_updates": "yes", "skipped_version": 5}), encoding="utf-8")
+        config.reset_cache()
+        s = config.settings()
+        self.assertEqual(s["presets"], cfg["presets"])
+        self.assertEqual(s["layout"], "{}")
+        self.assertEqual(s["when_done"], "Nothing")
+        self.assertIs(s["beta_updates"], False)
+        self.assertEqual(s["skipped_version"], "")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(fcli.main(["settings", "set", "when_done", "Nope"]), 2)
+            self.assertEqual(fcli.main(["settings", "set", "when_done", "Sleep"]), 0)
+            self.assertEqual(fcli.main(["settings", "set", "presets", json.dumps(
+                {"Mine": {"audio_only": True}})]), 0)
+            self.assertEqual(fcli.main(["settings", "set", "presets", "nope"]), 2)
+            self.assertEqual(fcli.main(["settings", "set", "layout", "[]"]), 2)
+            self.assertEqual(fcli.main(["settings", "set", "layout",
+                                       json.dumps({"tab": 1})]), 0)
+        s = config.settings()
+        self.assertEqual(s["when_done"], "Sleep")
+        self.assertIn("Mine", config.presets_from_settings())
+        self.assertEqual(config.layout_from_settings(), {"tab": 1})
+
+    def test_beta_channel_selection_rules(self):
+        from fta import net, updater
+        calls = []
+
+        def fake_fetch(url, **kw):
+            calls.append(url)
+            if "per_page=20" in url:
+                return json.dumps([
+                    {"tag_name": "v9.0.0", "draft": True, "prerelease": False,
+                     "assets": []},
+                    {"tag_name": "nightly", "draft": False, "prerelease": False,
+                     "assets": []},
+                    {"tag_name": "v2.0.0", "draft": False, "prerelease": True,
+                     "html_url": "https://example.test/r",
+                     "body": "beta notes",
+                     "assets": [{"name": "FTA-v2.0.0.zip",
+                                 "browser_download_url": "https://example.test/FTA-v2.0.0.zip",
+                                 "size": "12", "digest": "sha256:" + "a" * 64}]},
+                    {"tag_name": "v2.0.0", "draft": False, "prerelease": False,
+                     "html_url": "https://example.test/r2", "body": "stable notes",
+                     "assets": [{"name": "FTA-v2.0.0.zip",
+                                 "browser_download_url": "https://example.test/FTA-v2.0.0.zip",
+                                 "size": 12, "digest": "sha256:" + "b" * 64}]},
+                    {"tag_name": "v1.5.0", "draft": False, "prerelease": False,
+                     "assets": []},
+                ])
+            return json.dumps({"tag_name": "v1.1.5", "html_url": "https://example.test/latest",
+                               "assets": []})
+
+        with mock.patch.object(net, "fetch_text", side_effect=fake_fetch):
+            stable = updater.check("1.1.0", beta=False)
+            beta = updater.check("1.1.0", beta=True)
+        self.assertEqual(stable["latest"], "1.1.5")
+        self.assertIs(stable["prerelease"], False)
+        self.assertTrue(stable["update_available"])
+        self.assertIn("/releases/latest", calls[0])
+        self.assertIn("per_page=20", calls[1])
+        self.assertEqual(beta["latest"], "2.0.0")
+        self.assertIs(beta["prerelease"], False)  # equal version: stable wins
+        self.assertEqual(beta["url"], "https://example.test/r2")
+        self.assertEqual(len(beta["assets"]), 1)
+        self.assertEqual(beta["assets"][0]["digest"], "sha256:" + "b" * 64)
+
+        def only_beta(url, **kw):
+            return json.dumps([
+                {"tag_name": "v2.1.0", "draft": False, "prerelease": True,
+                 "html_url": "https://example.test/b", "body": "b", "assets": []},
+                {"tag_name": "v2.0.0", "draft": False, "prerelease": False,
+                 "html_url": "https://example.test/s", "assets": []},
+            ])
+        with mock.patch.object(net, "fetch_text", side_effect=only_beta):
+            res = updater.check("1.1.0", beta=True)
+        self.assertEqual(res["latest"], "2.1.0")
+        self.assertIs(res["prerelease"], True)
+        config.save_settings({"beta_updates": True})
+        seen = []
+        with mock.patch.object(net, "fetch_text",
+                               side_effect=lambda url, **kw: (seen.append(url),
+                                                              only_beta(url))[1]):
+            res = updater.check("1.1.0")
+        self.assertTrue(any("per_page=20" in u for u in seen))
+        self.assertEqual(res["latest"], "2.1.0")
+
+    def test_rollback_releases_stage_restore_and_finish(self):
+        from fta import net, updater
+        rels = [
+            {"tag_name": "v1.0.0", "draft": False, "prerelease": False,
+             "html_url": "https://example.test/r100", "body": "old",
+             "assets": [{"name": "FTA-v1.0.0.zip",
+                         "browser_download_url": "https://example.test/FTA-v1.0.0.zip",
+                         "size": 10, "digest": "sha256:" + "1" * 64}]},
+            {"tag_name": "v1.1.4", "draft": False, "prerelease": False,
+             "html_url": "https://example.test/r114",
+             "assets": [{"name": "FTA-v1.1.4.zip",
+                         "browser_download_url": "https://example.test/FTA-v1.1.4.zip"}]},
+            {"tag_name": "v1.2.0", "draft": False, "prerelease": False,
+             "html_url": "https://example.test/r120", "body": "new",
+             "assets": [{"name": "FTA-v1.2.0.zip",
+                         "browser_download_url": "https://example.test/FTA-v1.2.0.zip",
+                         "size": 10, "digest": "sha256:" + "2" * 64}]},
+            {"tag_name": "v1.3.0-beta", "draft": False, "prerelease": True,
+             "assets": []},
+            {"tag_name": "v9.0.0", "draft": True, "prerelease": False,
+             "assets": []},
+            {"tag_name": "v1.2.1", "draft": False, "prerelease": False,
+             "assets": []},
+        ]
+        rows = updater.rollback_releases(rels, current="1.1.4")
+        self.assertEqual([r["version"] for r in rows],
+                         ["1.2.1", "1.2.0", "1.1.4", "1.0.0"])
+        by = {r["version"]: r for r in rows}
+        self.assertTrue(by["1.2.0"]["selectable"])
+        self.assertEqual(by["1.2.0"]["why"], "")
+        self.assertEqual(by["1.2.0"]["zip"], "https://example.test/FTA-v1.2.0.zip")
+        self.assertEqual(by["1.2.0"]["page"], "https://example.test/r120")
+        self.assertTrue(by["1.1.4"]["current"])
+        self.assertEqual(by["1.1.4"]["why"], "this one")
+        self.assertFalse(by["1.1.4"]["selectable"])
+        self.assertFalse(by["1.2.1"]["selectable"])
+        self.assertIn("no download", by["1.2.1"]["why"])
+        self.assertTrue(by["1.0.0"]["too_old"])
+        self.assertEqual(by["1.0.0"]["why"], "too old to roll back to")
+
+        root = Path(self.tmp.name) / "approll"
+        (root / "config").mkdir(parents=True)
+        (root / "config" / "settings.json").write_text(
+            '{"theme": "dark"}', encoding="utf-8")
+        blob = self._zip_bytes("1.2.0")
+        digest = hashlib.sha256(blob).hexdigest()
+        row = {"version": "1.2.0", "latest": "1.2.0",
+               "page": "https://example.test/r120",
+               "assets": [
+                   {"name": "FTA-v1.2.0.zip",
+                    "url": "https://example.test/FTA-v1.2.0.zip",
+                    "size": len(blob), "digest": ""},
+                   {"name": "SHA256SUMS.txt",
+                    "url": "https://example.test/SHA256SUMS.txt",
+                    "size": 1, "digest": ""}]}
+        sums = "%s  FTA-v1.2.0.zip\n" % digest
+        with mock.patch.object(net, "fetch_text", return_value=sums) as ft, \
+                mock.patch.object(net, "fetch_bytes", return_value=blob):
+            staged = updater.stage_update(row, root=root, logs_dir=root / "logs",
+                                          rollback=True)
+        ft.assert_called()
+        self.assertTrue(staged.get("rollback"))
+        self.assertEqual(staged["version"], "1.2.0")
+        backup = root / "config" / "settings.json.pre-rollback"
+        self.assertEqual(backup.read_text(encoding="utf-8"), '{"theme": "dark"}')
+        self.assertEqual((root / "config" / "settings.json.pre-rollback.version")
+                         .read_text(encoding="utf-8"), "1.1.4")
+        pending = root / "bin" / ".update-pending.json"
+        self.assertEqual(json.loads(pending.read_text(encoding="utf-8")),
+                         {"version": "1.2.0", "rollback": True})
+        self.assertTrue((Path(staged["stage_dir"]) / "rollback.json").is_file())
+        # rejects the running version and anything below the floor
+        with self.assertRaises(ValueError):
+            updater.stage_update(
+                {"version": "1.1.4", "latest": "1.1.4",
+                 "assets": [{"name": "FTA-v1.1.4.zip", "url": "https://x/a.zip",
+                             "digest": ""}]},
+                root=root, logs_dir=root / "logs", rollback=True)
+        with self.assertRaises(ValueError):
+            updater.stage_update(
+                {"version": "1.1.3", "latest": "1.1.3",
+                 "assets": [{"name": "FTA-v1.1.3.zip", "url": "https://x/a.zip",
+                             "digest": ""}]},
+                root=root, logs_dir=root / "logs", rollback=True)
+        # rejects a zip whose version doesn't match the picked release
+        badrow = dict(row, version="1.2.1", latest="1.2.1",
+                      assets=[{"name": "FTA-v1.2.1.zip",
+                               "url": "https://example.test/FTA-v1.2.1.zip",
+                               "size": len(blob),
+                               "digest": "sha256:" + digest}])
+        with mock.patch.object(net, "fetch_bytes", return_value=blob), \
+                self.assertRaises(ValueError):
+            updater.stage_update(badrow, root=root, logs_dir=root / "logs",
+                                 rollback=True)
+        # forward rejects a zip that isn't newer than this version
+        same_blob = self._zip_bytes("1.1.4")
+        samerel = {"ok": True, "current": "1.1.4", "latest": "1.1.4",
+                   "update_available": True,
+                   "assets": [{"name": "FTA-v1.1.4.zip",
+                               "url": "https://x/FTA-v1.1.4.zip",
+                               "size": len(same_blob),
+                               "digest": "sha256:" + hashlib.sha256(same_blob).hexdigest()}]}
+        with mock.patch.object(net, "fetch_bytes", return_value=same_blob), \
+                self.assertRaises(ValueError):
+            updater.stage_update(samerel, root=root, logs_dir=root / "logs")
+
+        # restore_rollback_settings: put back reset/dropped keys, keep hand changes
+        settings_file = root / "config" / "settings.json"
+        settings_file.write_text(json.dumps({
+            "theme": "dark", "beta_updates": False, "auto_retry": 2,
+            "extra_unknown": 1}), encoding="utf-8")
+        backup.write_text(json.dumps({
+            "theme": "light", "beta_updates": True, "skipped_version": "9.9",
+            "auto_retry": 5, "custom_only": 1}), encoding="utf-8")
+        (root / "config" / "settings.json.pre-rollback.version").write_text(
+            "1.2.0", encoding="utf-8")
+        logs = []
+        self.assertTrue(updater.restore_rollback_settings(log=logs.append,
+                                                          base=root))
+        saved = json.loads(settings_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["theme"], "light")
+        self.assertIs(saved["beta_updates"], True)
+        self.assertEqual(saved["skipped_version"], "9.9")
+        self.assertEqual(saved["auto_retry"], 2)  # changed by hand: kept
+        self.assertTrue((root / "config" /
+                         "settings.json.pre-rollback.restored").is_file())
+        self.assertTrue((root / "config" /
+                         "settings.json.pre-rollback.restored.version").is_file())
+        self.assertTrue(any("Your settings from v1.2.0 are back" in line
+                            for line in logs))
+        # backup from an older version is left alone
+        backup.write_text(json.dumps({"theme": "light"}), encoding="utf-8")
+        (root / "config" / "settings.json.pre-rollback.version").write_text(
+            "1.1.0", encoding="utf-8")
+        self.assertFalse(updater.restore_rollback_settings(log=logs.append,
+                                                           base=root))
+
+        # finish_pending_update resolves/keeps the marker
+        pending.write_text(json.dumps({"version": "1.1.4", "rollback": True}),
+                           encoding="utf-8")
+        stage_dir = root / "logs" / "fta-update-1.1.4-x"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        (stage_dir / "apply_update.py").write_text("x", encoding="utf-8")
+        logs = []
+        updater.finish_pending_update(log=logs.append, base=root)
+        self.assertFalse(pending.exists())
+        self.assertFalse(stage_dir.exists())
+        self.assertTrue(any("roll-back to v1.1.4 finished" in line
+                            for line in logs))
+        pending.write_text(json.dumps({"version": "1.2.0"}), encoding="utf-8")
+        logs = []
+        updater.finish_pending_update(log=logs.append, base=root)
+        self.assertTrue(pending.exists())
+        self.assertTrue(any("didn't finish installing" in line for line in logs))
+        pending.write_text(json.dumps({"version": "1.0.0"}), encoding="utf-8")
+        logs = []
+        updater.finish_pending_update(log=logs.append, base=root)
+        self.assertFalse(pending.exists())
+        self.assertEqual(logs, [])
+
+    def test_install_selfcheck_cleans_repairs_and_restores(self):
+        from fta import net, updater
+        base = Path(self.tmp.name) / "inst"
+        base.mkdir()
+        self._write_shipped(base, "1.1.4")
+        (base / "config").mkdir()
+        (base / "config" / "settings.json").write_text("{bad", encoding="utf-8")
+        (base / "bin").mkdir()
+        (base / "bin" / "yt-dlp.exe").write_bytes(b"")
+        (base / "bin" / "N_m3u8DL-RE.exe").write_bytes(b"")
+        self.assertTrue(updater._install_check_due(base=base))
+        logs = []
+        found = updater.install_selfcheck(log=logs.append, base=base)
+        self.assertTrue((base / "config" / "settings.json.broken").is_file())
+        self.assertFalse((base / "bin" / "yt-dlp.exe").exists())
+        self.assertFalse((base / "bin" / "N_m3u8DL-RE.exe").exists())
+        self.assertTrue(any("Settings didn't parse" in x for x in found))
+        self.assertTrue(any("0-byte stub" in x for x in found))
+        self.assertEqual(json.loads((base / "bin" / ".install-check.json")
+                                    .read_text(encoding="utf-8")),
+                         {"last": "1.1.4"})
+        self.assertFalse(updater._install_check_due(base=base))
+        # stale launcher is replaced from the raw release tag
+        (base / "FTA.bat").write_text(
+            "@echo off\r\nrem FTA-bat-version: 1.1.2\r\n", encoding="ascii")
+        good_bat = b"@echo off\r\nrem FTA-bat-version: 1.1.4\r\n"
+        logs = []
+        with mock.patch.object(net, "fetch_bytes", return_value=good_bat) as fb:
+            updater.install_selfcheck(log=logs.append, base=base)
+        fb.assert_called_once()
+        self.assertIn("FTA-bat-version: 1.1.4",
+                      (base / "FTA.bat").read_text(encoding="ascii"))
+        self.assertIn("1.1.2", (base / "FTA.bat.bak").read_text(encoding="ascii"))
+        self.assertTrue(any("was from an older version" in x for x in logs))
+        # a missing shipped file is restored from this version's release zip
+        (base / "LICENSE").unlink()
+        blob = self._zip_bytes("1.1.4")
+        tag_data = {"assets": [
+            {"name": "FTA-v1.1.4.zip",
+             "browser_download_url": "https://example.test/FTA-v1.1.4.zip",
+             "digest": "sha256:" + hashlib.sha256(blob).hexdigest()},
+            {"name": "SHA256SUMS.txt",
+             "browser_download_url": "https://example.test/SHA256SUMS.txt"}]}
+        logs = []
+        with mock.patch.object(net, "fetch_text",
+                               return_value=json.dumps(tag_data)) as ft, \
+                mock.patch.object(net, "fetch_bytes", return_value=blob) as fb:
+            updater.install_selfcheck(log=logs.append, base=base)
+        self.assertTrue(ft.called and fb.called)
+        self.assertTrue((base / "LICENSE").is_file())
+        self.assertIn("GPL 1.1.4", (base / "LICENSE").read_text(encoding="utf-8"))
+        self.assertTrue(any("restored LICENSE from the release zip" in x
+                            for x in logs))
+        self.assertFalse((base / "logs" / "fta-selfcheck").exists())
+
+    def test_tool_update_backup_restore_and_force_install(self):
+        from fta import bootstrap
+        b = config.bin_dir()
+        b.mkdir(parents=True, exist_ok=True)
+        (b / "ffmpeg.exe").write_text("old-ffmpeg", encoding="utf-8")
+        (b / "ffprobe.exe").write_text("old-ffprobe", encoding="utf-8")
+        old_mtime = time.time() - 40 * 86400
+        os.utime(b / "ffmpeg.exe", (old_mtime, old_mtime))
+        os.utime(b / "ffprobe.exe", (old_mtime, old_mtime))
+        calls = []
+
+        def fake_install(force=False):
+            calls.append(force)
+            (b / "ffmpeg.exe").write_text("new-ffmpeg", encoding="utf-8")
+            (b / "ffprobe.exe").write_text("new-ffprobe", encoding="utf-8")
+        with mock.patch.object(bootstrap, "latest_tool_ref", return_value="ref1"), \
+                mock.patch.object(bootstrap, "install_ffmpeg", side_effect=fake_install), \
+                mock.patch.object(bootstrap, "tool_version", return_value="ffmpeg version 7"):
+            self.assertEqual(bootstrap.update_tool("ffmpeg", log=lambda t: None), "updated")
+        self.assertEqual(calls, [True])
+        self.assertEqual((b / "ffmpeg.exe").read_text(encoding="utf-8"), "new-ffmpeg")
+        self.assertFalse((b / ".old" / "ffmpeg").exists())
+        versions = json.loads((b / ".tool-versions.json").read_text(encoding="utf-8"))
+        self.assertEqual(versions.get("ffmpeg"), "ref1")
+        with mock.patch.object(bootstrap, "latest_tool_ref", return_value="ref1"):
+            self.assertEqual(bootstrap.update_tool("ffmpeg", log=lambda t: None), "same")
+
+        def broken_install(force=False):
+            raise RuntimeError("download broke")
+        with mock.patch.object(bootstrap, "latest_tool_ref", return_value="ref2"), \
+                mock.patch.object(bootstrap, "install_ffmpeg", side_effect=broken_install):
+            res = bootstrap.update_tool("ffmpeg", log=lambda t: None)
+        self.assertTrue(res.startswith("kept the old version"), res)
+        self.assertEqual((b / "ffmpeg.exe").read_text(encoding="utf-8"), "new-ffmpeg")
+        self.assertEqual((b / "ffprobe.exe").read_text(encoding="utf-8"), "new-ffprobe")
+
+        (b / "N_m3u8DL-RE.exe").write_text("old", encoding="utf-8")
+        os.utime(b / "N_m3u8DL-RE.exe", (old_mtime, old_mtime))
+
+        def fake_nm(force=False):
+            calls.append(("nm", force))
+            (b / "N_m3u8DL-RE.exe").write_text("new-nm", encoding="utf-8")
+        old_tf = bootstrap.TOOL_FILES
+        try:
+            bootstrap.TOOL_FILES = {
+                "N_m3u8DL-RE": (("N_m3u8DL-RE.exe",), "install_nm3u8dl", 7)}
+            with mock.patch.object(bootstrap, "latest_tool_ref", return_value="nmref1"), \
+                    mock.patch.object(bootstrap, "install_nm3u8dl", side_effect=fake_nm), \
+                    mock.patch.object(bootstrap, "tool_version", return_value="N_m3u8DL-RE v1"):
+                res = bootstrap.update_all_tools(log=lambda t: None, force=True)
+                self.assertEqual(res, {"N_m3u8DL-RE": "updated"})
+                self.assertTrue((b / ".last-tool-update").is_file())
+                with mock.patch.object(bootstrap, "update_tool") as ut:
+                    self.assertEqual(bootstrap.update_all_tools(log=lambda t: None), {})
+                    ut.assert_not_called()
+        finally:
+            bootstrap.TOOL_FILES = old_tf
+
+        with mock.patch.object(bootstrap, "_find", return_value="C:/bin/yt-dlp.exe"), \
+                mock.patch.object(bootstrap, "_download") as dl:
+            bootstrap.install_ytdlp()
+        dl.assert_not_called()
+        asset = {"name": "yt-dlp.exe",
+                 "browser_download_url": "https://example.test/yt-dlp.exe",
+                 "digest": "sha256:" + "a" * 64}
+        with mock.patch.object(bootstrap, "_find", return_value="C:/bin/yt-dlp.exe"), \
+                mock.patch.object(bootstrap, "_gh_asset", return_value=asset) as ga, \
+                mock.patch.object(bootstrap, "_download") as dl:
+            bootstrap.install_ytdlp(force=True)
+        ga.assert_called_once()
+        dl.assert_called_once()
+        self.assertEqual(dl.call_args.args[1], config.bin_dir() / "yt-dlp.exe")
+        self.assertEqual(dl.call_args.kwargs["expected_sha256"], "sha256:" + "a" * 64)
+
+    def test_power_sleep_labels_and_commands(self):
+        from fta import power
+
+        def run_out(text, rc=0):
+            return mock.Mock(returncode=rc, stdout=text, stderr="")
+        avail = ("The following sleep states are available on this system:\n"
+                 "    Standby (S3)\n    Hibernate\n\n"
+                 "The following sleep states are not available on this system:\n"
+                 "    Fast Startup\n")
+        with mock.patch("subprocess.run", return_value=run_out(avail)):
+            self.assertIs(power.hibernation_available(), True)
+            self.assertEqual(power.sleep_label(), "Hibernate")
+        notavail = ("The following sleep states are available on this system:\n"
+                    "    Standby (S3)\n\n"
+                    "The following sleep states are not available on this system:\n"
+                    "    Hibernate\n")
+        with mock.patch("subprocess.run", return_value=run_out(notavail)):
+            self.assertIs(power.hibernation_available(), False)
+            self.assertEqual(power.sleep_label(), "Sleep")
+        with mock.patch("subprocess.run", return_value=run_out("garbage")):
+            self.assertIsNone(power.hibernation_available())
+            self.assertEqual(power.sleep_label(), power.UNCERTAIN_SLEEP_LABEL)
+        with mock.patch("subprocess.run", side_effect=OSError("no powercfg")):
+            self.assertIsNone(power.hibernation_available())
+        with mock.patch.object(power.os, "name", "nt"), \
+                mock.patch("subprocess.Popen") as pop:
+            self.assertTrue(power.power_now("Shut down"))
+            self.assertEqual(pop.call_args.args[0], ["shutdown", "/s", "/t", "0"])
+            self.assertTrue(power.power_now("Sleep"))
+            self.assertIn("SetSuspendState", pop.call_args.args[0][1])
+            self.assertFalse(power.power_now("Nothing"))
+            self.assertEqual(pop.call_count, 2)
+
+    def test_single_instance_lock(self):
+        import subprocess as sp
+        from fta import lock
+        base = Path(self.tmp.name) / "lockbase"
+        base.mkdir()
+        lock.release()
+        logs = []
+        self.assertTrue(lock.acquire(base, log=logs.append))
+        try:
+            self.assertTrue((base / ".running").is_file())
+            self.assertEqual(lock._HELD.get("path"), str(base / ".running"))
+        finally:
+            lock.release()
+        self.assertFalse((base / ".running").exists())
+        lock.release()  # idempotent
+        with mock.patch.object(lock.os, "open", side_effect=OSError("read-only")):
+            self.assertTrue(lock.acquire(base, log=logs.append))
+        self.assertTrue(any("single-copy lock" in x for x in logs))
+        self.assertTrue(lock._held_elsewhere(str(base / ".running"),
+                                             OSError("busy")))
+        with mock.patch.object(lock, "_read_lock_byte", return_value=b"1\n"):
+            self.assertFalse(lock._held_elsewhere(str(base / ".running"),
+                                                  OSError("busy")))
+        # another live process holding the range refuses the second copy
+        code = ("import sys, time; sys.path.insert(0, %r); from fta import lock; "
+                "print('READY' if lock.acquire(%r) else 'NO', flush=True); "
+                "time.sleep(30)" % (str(ROOT), str(base)))
+        child = sp.Popen([sys.executable, "-c", code], stdout=sp.PIPE, text=True)
+        try:
+            line = child.stdout.readline().strip()
+            self.assertEqual(line, "READY")
+            self.assertFalse(lock.acquire(base, log=logs.append))
+        finally:
+            try:
+                child.stdout.close()
+            except Exception:
+                pass
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except Exception:
+                child.kill()
+
+    def test_app_presets_apply_save_rename_delete(self):
+        from fta.gui import app as app_mod
+
+        class V:
+            def __init__(self, v=""):
+                self.v = v
+
+            def get(self):
+                return self.v
+
+            def set(self, v):
+                self.v = v
+
+        class CB:
+            def __init__(self):
+                self.values = []
+
+            def configure(self, **kw):
+                self.values = kw.get("values", self.values)
+        app = object.__new__(app_mod.FtaApp)
+        app.smoke = True
+        app.root = None
+        app._preset_sel = V("")
+        app._preset_current = ""
+        app.cb_presets = CB()
+        app.log = mock.Mock()
+        after = []
+        app._after_settings = lambda: after.append("reloaded")
+        config.save_settings({"download_dir": "D:/keep"})
+        app._preset_apply("Audio only")
+        cfg = config.settings()
+        self.assertTrue(cfg["audio_only"])
+        self.assertEqual(cfg["audio_format"], "m4a")
+        self.assertEqual(cfg["subtitle_mode"], "none")
+        self.assertEqual(cfg["download_dir"], "D:/keep")
+        self.assertEqual(app._preset_sel.get(), "Audio only")
+        self.assertEqual(after, ["reloaded"])
+        config.save_settings({"quality_preference": "720p",
+                              "container_preference": "mp4",
+                              "audio_only": False, "max_concurrent": 3})
+        with mock.patch.object(app_mod.simpledialog, "askstring",
+                               return_value="My preset"):
+            app._preset_save_as()
+        presets = config.presets_from_settings()
+        self.assertIn("My preset", presets)
+        self.assertNotIn("download_dir", presets["My preset"])
+        self.assertEqual(presets["My preset"]["quality_preference"], "720p")
+        self.assertEqual(presets["My preset"]["max_concurrent"], "3")
+        self.assertIs(presets["My preset"]["audio_only"], False)
+        with mock.patch.object(app_mod.simpledialog, "askstring",
+                               return_value="Renamed"):
+            app._preset_rename()
+        presets = config.presets_from_settings()
+        self.assertIn("Renamed", presets)
+        self.assertNotIn("My preset", presets)
+        self.assertEqual(app._preset_sel.get(), "Renamed")
+        with mock.patch.object(app_mod.messagebox, "askyesno", return_value=True):
+            app._preset_delete()
+        self.assertNotIn("Renamed", config.presets_from_settings())
+        self.assertEqual(app._preset_sel.get(), "")
+
+    def test_size_estimates_and_start_later_and_when_done(self):
+        from fta import sizes
+        from fta.gui import app as app_mod
+        self.assertEqual(sizes.sizes_from_output("12345\n"), 12345)
+        self.assertEqual(sizes.sizes_from_output(
+            '[{"filesize": 1000}, {"filesize_approx": 24}]'), 1024)
+        self.assertIsNone(sizes.sizes_from_output("NA\n"))
+        self.assertEqual(sizes.size_text(None), "?")
+        self.assertEqual(sizes.size_text(0), "?")
+        self.assertEqual(sizes.size_text(500 * 1024), "< 1 MB")
+        self.assertEqual(sizes.size_text(500 * 1024 ** 2), "500 MB")
+        self.assertEqual(sizes.size_text(int(1.5 * 1024 ** 3)), "1.5 GB")
+        fake_run = mock.Mock(return_value=mock.Mock(returncode=0, stdout="2048\n"))
+        with mock.patch.object(sizes.subprocess, "run", fake_run):
+            n = sizes.probe_size("https://example.test/v",
+                                 {"quality_preference": "720p",
+                                  "audio_only": False}, exe="C:/bin/yt-dlp.exe")
+        self.assertEqual(n, 2048)
+        args = fake_run.call_args.args[0]
+        self.assertIn("--print", args)
+        self.assertIn(sizes.SIZE_PRINT, args)
+        self.assertIn("best[height<=720]/best", args)
+        fake_run2 = mock.Mock(return_value=mock.Mock(returncode=0, stdout="2048\n"))
+        with mock.patch.object(sizes.subprocess, "run", fake_run2):
+            sizes.probe_size("https://example.test/a", {"audio_only": True},
+                             exe="C:/bin/yt-dlp.exe")
+        self.assertIn("bestaudio/best", fake_run2.call_args.args[0])
+
+        class FakeItem:
+            def __init__(self, iid, status="queued",
+                         url="https://example.test/v"):
+                self.id = iid
+                self.status = status
+                self.url = url
+                self.size = ""
+                self.size_bytes = None
+                self.audio_only = False
+
+        class FakeTree:
+            def __init__(self):
+                self.set_calls = []
+
+            def exists(self, iid):
+                return True
+
+            def set(self, iid, col, val):
+                self.set_calls.append((iid, col, val))
+
+        class FakeLabel:
+            def __init__(self):
+                self.text = ""
+
+            def configure(self, text=""):
+                self.text = text
+
+        class FakeQ:
+            def __init__(self, items):
+                self.paused = False
+                self.items = items
+
+            def active_count(self):
+                return sum(1 for i in self.items
+                           if i.status in ("queued", "resolving", "downloading"))
+
+            def is_paused(self):
+                return self.paused
+
+            def pause(self):
+                self.paused = True
+
+            def resume(self):
+                self.paused = False
+
+        class FakeRoot:
+            def __init__(self):
+                self.after_calls = []
+                self.cancelled = []
+
+            def after(self, ms, fn):
+                self.after_calls.append((ms, fn))
+                return "aid1"
+
+            def after_cancel(self, aid):
+                self.cancelled.append(aid)
+
+        class Btn:
+            def __init__(self):
+                self.text = ""
+
+            def configure(self, text=""):
+                self.text = text
+
+        app = object.__new__(app_mod.FtaApp)
+        app.smoke = True
+        app._items = {"a": FakeItem("a")}
+        app.tree = FakeTree()
+        app.count_lbl = FakeLabel()
+        app.q = FakeQ(list(app._items.values()))
+        app._apply_size("a", "500 MB", 500 * 1024 ** 2)
+        self.assertEqual(app.tree.set_calls, [("a", "size", "500 MB")])
+        self.assertEqual(app._items["a"].size_bytes, 500 * 1024 ** 2)
+        self.assertIn("500 MB", app.count_lbl.text)
+        app._items["b"] = FakeItem("b", status="done")
+        app._items["b"].size_bytes = 999
+        self.assertEqual(app._queued_bytes(), 500 * 1024 ** 2)
+        app.root = FakeRoot()
+        app.btn_pause = Btn()
+        app.b_later = Btn()
+        app.log = mock.Mock()
+        app.status_lbl = FakeLabel()
+        app._timed_start_paused = False
+        ok = app._timed_start_set("09", "30", "tomorrow")
+        self.assertTrue(ok)
+        self.assertEqual(app._timed_start_when, "09:30 tomorrow")
+        self.assertTrue(app.q.paused)
+        self.assertEqual(app.b_later.text, "Cancel start")
+        self.assertEqual(app.btn_pause.text, "Resume queue")
+        self.assertEqual(len(app.root.after_calls), 1)
+        self.assertGreaterEqual(app.root.after_calls[0][0], 1000)
+        self.assertEqual(app.root.after_calls[0][1], app._timed_start_go)
+        app._timed_start_cancel()
+        self.assertFalse(app.q.paused)
+        self.assertEqual(app.b_later.text, "Start later")
+        self.assertEqual(app.btn_pause.text, "Pause queue")
+        self.assertEqual(app.root.cancelled, ["aid1"])
+        app.log.info.assert_any_call("Cancelled the timed start.")
+        fixed = time.mktime((2026, 1, 2, 12, 0, 0, 0, 0, -1))
+        with mock.patch.object(app_mod.time, "time", return_value=fixed), \
+                mock.patch.object(app_mod.time, "localtime",
+                                  return_value=time.localtime(fixed)), \
+                mock.patch.object(app_mod.messagebox, "showinfo") as info:
+            self.assertFalse(app._timed_start_set("11", "00", "today"))
+            info.assert_called_once()
+            self.assertIn("already gone", info.call_args.args[1])
+            self.assertTrue(app._timed_start_set("13", "00", "today"))
+        app._timed_start_cancel()
+        app._items["a"].status = "queued"
+        app._items["a"].size_bytes = None
+        app.q.items = [app._items["a"]]
+        app._timed_start_paused = True
+        app._timed_start_when = "09:30 tomorrow"
+        app.q.paused = True
+        app._timed_start_go()
+        self.assertFalse(app.q.paused)
+        self.assertEqual(app.b_later.text, "Start later")
+        app.log.info.assert_any_call(
+            "It's 09:30 tomorrow - starting the queue as planned.")
+        app._items["a"].status = "done"
+        app.q.items = [app._items["a"]]
+        app._timed_start_paused = True
+        app._timed_start_when = "09:30 tomorrow"
+        app.q.paused = True
+        app._timed_start_go()
+        self.assertFalse(app.q.paused)
+        self.assertTrue(any("nothing is queued" in str(c)
+                            for c in app.log.info.call_args_list))
+
+        app = object.__new__(app_mod.FtaApp)
+        app.smoke = True
+        app.log = mock.Mock()
+        app._items = {"a": FakeItem("a", status="done")}
+        app.q = FakeQ(list(app._items.values()))
+        app._when_done_window = lambda: None
+        app.root = FakeRoot()
+        powered = []
+        app._power_now = lambda mode: powered.append(mode)
+        with mock.patch("fta.power.sleep_label", return_value="Hibernate"):
+            app._when_done_begin("Sleep")
+            self.assertEqual(app._when_done_mode, "Sleep")
+            self.assertEqual(app._when_done_word, "Hibernate")
+            self.assertEqual(app._when_done_doing(capital=True), "Hibernating")
+            app.log.info.assert_any_call(
+                "The queue is done: hibernating in 60 seconds - press Cancel to stay up.")
+            app._when_done_left = 1
+            app._when_done_tick()
+        self.assertEqual(powered, ["Sleep"])
+        self.assertFalse(hasattr(app, "_when_done_mode"))
+        app.log.info.assert_any_call("The queue is done - hibernating now.")
+        app.log = mock.Mock()
+        app.root = FakeRoot()
+        app._when_done_window = lambda: None
+        app._when_done_left = 60
+        with mock.patch("fta.power.sleep_label", return_value="Sleep"):
+            app._when_done_begin("Shut down")
+        app._when_done_cancel()
+        app.log.info.assert_any_call("Cancelled - the PC stays on.")
+        self.assertFalse(hasattr(app, "_when_done_mode"))
+        app.log = mock.Mock()
+        app.q.items = [FakeItem("b", status="error")]
+        app._when_done_begin("Sleep")
+        app.log.info.assert_any_call(
+            "The queue is done, but something failed, so the PC stays on.")
+        self.assertFalse(hasattr(app, "_when_done_mode"))
+        app_pw = object.__new__(app_mod.FtaApp)
+        app_pw.log = mock.Mock()
+        with mock.patch("fta.power.power_now", return_value=True) as pp, \
+                mock.patch("fta.power.sleep_label", return_value="Hibernate"):
+            app_pw._power_now("Shut down")
+            app_pw._power_now("Sleep")
+        app_pw.log.info.assert_any_call("Shutting down the PC now.")
+        app_pw.log.info.assert_any_call("Hibernating the PC now.")
+        self.assertEqual(pp.call_args_list[0].args[0], "Shut down")
+
+    def test_app_layout_remember_and_restore(self):
+        from fta.gui import app as app_mod
+
+        class FakeTree:
+            def __init__(self, cols, widths):
+                self.cols = list(cols)
+                self.widths = dict(widths)
+
+            def __getitem__(self, key):
+                if key == "columns":
+                    return tuple(self.cols)
+                raise KeyError(key)
+
+            def column(self, cid, option=None, **kw):
+                if "width" in kw:
+                    self.widths[cid] = int(kw["width"])
+                    return None
+                if option == "width":
+                    return self.widths.get(cid, 0)
+                return None
+
+        class FakeNb:
+            def __init__(self, selected=0):
+                self._tabs = ["home", "queue", "lib", "services", "log"]
+                self._sel = selected
+
+            def tabs(self):
+                return tuple(self._tabs)
+
+            def index(self, x):
+                if isinstance(x, int):
+                    return x
+                return self._tabs.index(x)
+
+            def select(self, x=None):
+                if x is None:
+                    return self._sel
+                self._sel = self.index(x)
+                return self._sel
+
+        class FakeRoot:
+            def __init__(self):
+                self.w = 0
+                self.h = 0
+                self.x = 0
+                self.y = 0
+                self.geom = ""
+
+            def winfo_width(self):
+                return self.w
+
+            def winfo_height(self):
+                return self.h
+
+            def winfo_x(self):
+                return self.x
+
+            def winfo_y(self):
+                return self.y
+
+            def winfo_screenwidth(self):
+                return 1920
+
+            def winfo_screenheight(self):
+                return 1080
+
+            def geometry(self, val):
+                self.geom = val
+        app = object.__new__(app_mod.FtaApp)
+        app.smoke = True
+        app.root = FakeRoot()
+        app.root.w, app.root.h, app.root.x, app.root.y = 1100, 700, 30, 40
+        app.tree = FakeTree(("title", "service", "size", "status",
+                             "progress", "error"),
+                            {"title": 300, "size": 70})
+        app.lib = FakeTree(("at", "service", "title", "files"),
+                           {"title": 410})
+        app._lib_sort = ("title", True)
+        app.nb = FakeNb(selected=1)
+        app.services_frame = "services"
+        app._log_frame = "log"
+        saved = app._remember_layout()
+        self.assertEqual(saved["win"], "1100x700+30+40")
+        self.assertEqual(saved["cols"]["queue"]["title"], 300)
+        self.assertEqual(saved["cols"]["library"]["title"], 410)
+        self.assertEqual(saved["sort"]["library"], ["title", True])
+        self.assertEqual(saved["tab"], 1)
+        cfg = config.settings()
+        self.assertEqual(cfg["window_geometry"], "1100x700+30+40")
+        self.assertEqual(config.layout_from_settings()["tab"], 1)
+
+        app2 = object.__new__(app_mod.FtaApp)
+        app2.smoke = True
+        app2.root = FakeRoot()
+        app2.tree = FakeTree(app.tree.cols, {})
+        app2.lib = FakeTree(app.lib.cols, {})
+        app2._lib_sort = ("at", True)
+        app2.nb = FakeNb(0)
+        app2.simple_mode = False
+        app2.services_frame = "services"
+        app2._log_frame = "log"
+        calls = []
+        app2._fill_library = lambda: calls.append(1)
+        app2._restore_layout()
+        self.assertEqual(app2.root.geom, "1100x700+30+40")
+        self.assertEqual(app2.tree.widths["title"], 300)
+        self.assertEqual(app2.lib.widths["title"], 410)
+        self.assertEqual(app2._lib_sort, ("title", True))
+        self.assertEqual(calls, [1])
+        self.assertEqual(app2.nb.select(), 1)
+
+        config.save_settings({"layout": json.dumps(
+            {"win": "5000x5000+9000+9000", "tab": 99})})
+        app3 = object.__new__(app_mod.FtaApp)
+        app3.smoke = True
+        app3.root = FakeRoot()
+        app3.tree = FakeTree(app.tree.cols, {})
+        app3.lib = FakeTree(app.lib.cols, {})
+        app3._lib_sort = ("at", True)
+        app3.nb = FakeNb(0)
+        app3.simple_mode = True
+        app3.services_frame = "services"
+        app3._log_frame = "log"
+        app3._fill_library = lambda: None
+        app3._restore_layout()
+        self.assertEqual(app3.root.geom, "1920x1080+1820+980")
+        self.assertEqual(app3.nb.select(), 0)
+
+    def test_cli_rollback_beta_and_update_helpers(self):
+        import contextlib
+        from fta import updater, cli as fcli, bootstrap
+        from fta.gui import dialogs
+        row = {"version": "1.2.0", "latest": "1.2.0", "selectable": True,
+               "why": "", "assets": [], "page": "https://example.test/r"}
+        buf = io.StringIO()
+        with mock.patch.object(updater, "rollback_releases", return_value=[row]), \
+                mock.patch.object(updater, "stage_update",
+                                  return_value={"staged": True}) as st, \
+                mock.patch.object(updater, "start_installer") as si, \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["update", "--rollback", "1.2.0"])
+        self.assertEqual(rc, 0)
+        self.assertIn("update staged", buf.getvalue())
+        st.assert_called_once_with(row, rollback=True)
+        si.assert_called_once()
+        buf = io.StringIO()
+        with mock.patch.object(updater, "rollback_releases",
+                               return_value=[dict(row, selectable=False,
+                                                  why="this one", current=True)]), \
+                contextlib.redirect_stdout(buf):
+            self.assertEqual(fcli.main(["update", "--rollback", "1.2.0"]), 1)
+        self.assertIn("can't install v1.2.0", buf.getvalue())
+        res = {"ok": True, "current": "1.1.4", "latest": "1.1.5",
+               "update_available": True, "prerelease": True, "url": "",
+               "notes": "", "assets": []}
+        with mock.patch.object(updater, "check", return_value=res) as chk, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fcli.main(["update", "--check", "--beta"]), 0)
+        chk.assert_called_once_with(beta=True)
+        with mock.patch.object(updater, "install_selfcheck",
+                               return_value=[]) as sc, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fcli.main(["update", "--self-check"]), 0)
+        sc.assert_called_once()
+        with mock.patch.object(bootstrap, "update_all_tools",
+                               return_value={"ffmpeg": "same"}) as ua, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fcli.main(["update", "--tools"]), 0)
+        self.assertTrue(ua.call_args.kwargs.get("force"))
+        dialogs._skip_update_version("2.0.0")
+        self.assertEqual(config.settings()["skipped_version"], "2.0.0")
+
+    def test_when_done_label_helpers(self):
+        from fta.gui import dialogs
+        with mock.patch("fta.power.sleep_label", return_value="Hibernate"):
+            vals, word = dialogs._when_done_choices()
+        self.assertEqual(vals, ["Nothing", "Hibernate", "Shut down"])
+        self.assertEqual(word, "Hibernate")
+        self.assertEqual(dialogs._when_done_shown("Sleep", "Hibernate"), "Hibernate")
+        self.assertEqual(dialogs._when_done_shown("Nothing", "Hibernate"), "Nothing")
+        self.assertEqual(dialogs._when_done_shown("Shut down", "Hibernate"), "Shut down")
+        self.assertEqual(dialogs._when_done_stored("Hibernate", "Hibernate"), "Sleep")
+        self.assertEqual(dialogs._when_done_stored("Shut down", "Hibernate"), "Shut down")
+        self.assertEqual(dialogs._when_done_stored("junk", "Hibernate"), "Nothing")
+        self.assertEqual(dialogs._when_done_stored("Sleep", "Hibernate"), "Sleep")
+        with mock.patch("fta.power.sleep_label", return_value="Sleep"):
+            vals2, word2 = dialogs._when_done_choices()
+        self.assertEqual(vals2, ["Nothing", "Sleep", "Shut down"])
+        self.assertEqual(word2, "Sleep")
+        self.assertEqual(dialogs._when_done_shown("Sleep", "Sleep"), "Sleep")
+        self.assertEqual(dialogs._when_done_stored("Sleep", "Sleep"), "Sleep")
+
+    def test_rollback_stage_accepts_zip_only_row_and_derives_sums_url(self):
+        from fta import net, updater
+        root = Path(self.tmp.name) / "ziponly"
+        (root / "config").mkdir(parents=True)
+        (root / "config" / "settings.json").write_text(
+            '{"theme": "dark"}', encoding="utf-8")
+        blob = self._zip_bytes("1.2.0")
+        digest = hashlib.sha256(blob).hexdigest()
+        zurl = "https://example.test/releases/v1.2.0/FTA-v1.2.0.zip"
+        row = {"version": "1.2.0", "zip": zurl,
+               "page": "https://example.test/r"}
+        seen = []
+
+        def fake_text(url, **kw):
+            seen.append(url)
+            return "%s  FTA-v1.2.0.zip\n" % digest
+        with mock.patch.object(net, "fetch_text", side_effect=fake_text), \
+                mock.patch.object(net, "fetch_bytes", return_value=blob):
+            staged = updater.stage_update(row, root=root,
+                                          logs_dir=root / "logs", rollback=True)
+        self.assertEqual(staged["version"], "1.2.0")
+        self.assertTrue(staged.get("rollback"))
+        self.assertIn("https://example.test/releases/v1.2.0/SHA256SUMS.txt",
+                      seen)
+        self.assertTrue((root / "config" / "settings.json.pre-rollback").is_file())
+
+    def test_selfcheck_restores_missing_bat(self):
+        from fta import net, updater
+        base = Path(self.tmp.name) / "inst2"
+        base.mkdir()
+        self._write_shipped(base, "1.1.4")
+        (base / "FTA.bat").unlink()
+        good = b"@echo off\r\nrem FTA-bat-version: 1.1.4\r\n"
+        logs = []
+        with mock.patch.object(net, "fetch_bytes", return_value=good) as fb:
+            updater.install_selfcheck(log=logs.append, base=base)
+        fb.assert_called_once()
+        self.assertTrue((base / "FTA.bat").is_file())
+        self.assertIn("FTA-bat-version: 1.1.4",
+                      (base / "FTA.bat").read_text(encoding="ascii"))
+        self.assertTrue(any("was missing - restored it from the release" in x
+                            for x in logs))
+
+    def test_app_startup_maintenance_hooks(self):
+        from fta.gui import app as app_mod
+        from fta import updater
+
+        class SyncThread:
+            def __init__(self, target=None, **kw):
+                self.target = target
+
+            def start(self):
+                if self.target:
+                    self.target()
+        app = object.__new__(app_mod.FtaApp)
+        app.log = mock.Mock()
+        with mock.patch.object(updater, "restore_rollback_settings") as rr, \
+                mock.patch.object(updater, "finish_pending_update") as fp, \
+                mock.patch.object(updater, "_install_check_due", return_value=False):
+            app._startup_maintenance()
+        rr.assert_called_once_with(log=app.log.info)
+        fp.assert_called_once_with(log=app.log.info)
+        with mock.patch.object(updater, "restore_rollback_settings"), \
+                mock.patch.object(updater, "finish_pending_update"), \
+                mock.patch.object(updater, "_install_check_due", return_value=True), \
+                mock.patch.object(updater, "install_selfcheck") as sc, \
+                mock.patch.object(app_mod.threading, "Thread", SyncThread):
+            app._startup_maintenance()
+        sc.assert_called_once_with(log=app.log.info)
+
+    def test_app_minute_tick_respects_skipped_version(self):
+        from fta.gui import app as app_mod
+        from fta import updater
+
+        class SyncThread:
+            def __init__(self, target=None, **kw):
+                self.target = target
+
+            def start(self):
+                if self.target:
+                    self.target()
+
+        class Label:
+            def configure(self, text=""):
+                pass
+
+        class Q:
+            items = []
+        app = object.__new__(app_mod.FtaApp)
+        app.smoke = True
+        app._tick = 0
+        app._last_relay_check = time.time()
+        app._last_watch_check = time.time()
+        app._last_update_check = 0
+        app._scheduled_day = None
+        app.log = mock.Mock()
+        app.status_lbl = Label()
+        app.q = Q()
+        app._ui_call = lambda fn: fn()
+        app._note_update_available = mock.Mock()
+        res = {"ok": True, "current": "1.1.4", "latest": "2.0.0",
+               "update_available": True}
+        config.save_settings({"check_updates": True,
+                              "skipped_version": "2.0.0"})
+        with mock.patch.object(updater, "check", return_value=res) as chk, \
+                mock.patch.object(app_mod.threading, "Thread", SyncThread), \
+                mock.patch("fta.dvr.tick", return_value={}):
+            app._on_minute_tick()
+        chk.assert_called_once()
+        app._note_update_available.assert_not_called()
+        config.save_settings({"skipped_version": ""})
+        app._last_update_check = 0
+        app._tick = 0
+        with mock.patch.object(updater, "check", return_value=res), \
+                mock.patch.object(app_mod.threading, "Thread", SyncThread), \
+                mock.patch("fta.dvr.tick", return_value={}):
+            app._on_minute_tick()
+        app._note_update_available.assert_called_once_with("2.0.0")
+
+    def test_app_size_soon_cache_and_setting(self):
+        from fta.gui import app as app_mod
+        from fta import sizes
+
+        class Item:
+            def __init__(self, iid, url):
+                self.id = iid
+                self.url = url
+                self.status = "queued"
+                self.audio_only = False
+                self.size = ""
+                self.size_bytes = None
+        app = object.__new__(app_mod.FtaApp)
+        app.smoke = False
+        app._items = {"a": Item("a", "https://example.test/a"),
+                      "b": Item("b", "https://example.test/b")}
+        app._apply_size = mock.Mock()
+        key = app._size_key("https://example.test/a", False)
+        app._size_cache = {key: 123456}
+        config.save_settings({"size_estimates": True, "audio_only": False})
+        app._size_soon("a")
+        app._apply_size.assert_called_once_with("a", sizes.size_text(123456),
+                                                123456)
+        self.assertFalse(getattr(app, "_size_started", False))
+        app._items["a"].status = "downloading"
+        app._size_soon("a")
+        self.assertEqual(app._apply_size.call_count, 1)
+        config.save_settings({"size_estimates": False})
+        app._size_soon("b")
+        self.assertFalse(getattr(app, "_size_started", False))
+        self.assertEqual(app._apply_size.call_count, 1)
+
+    def test_app_presets_menu_lists_names_and_actions(self):
+        from fta.gui import app as app_mod
+
+        class Menu:
+            def __init__(self):
+                self.items = []
+
+            def add_command(self, **kw):
+                self.items.append(("cmd", kw.get("label"), kw.get("state"),
+                                   kw.get("command")))
+
+            def add_separator(self):
+                self.items.append(("sep",))
+        app = object.__new__(app_mod.FtaApp)
+        menu = Menu()
+        app._fill_presets_menu(menu)
+        labels = [i[1] for i in menu.items
+                  if i[0] == "cmd" and i[1] != "(no saved presets)"]
+        self.assertIn("Best quality (MKV)", labels)
+        self.assertIn("Audio only", labels)
+        for act in app_mod.PRESET_ACTIONS:
+            self.assertIn(act, labels)
+
+    def test_when_done_refuses_canceled(self):
+        from fta.gui import app as app_mod
+
+        class Item:
+            status = "canceled"
+
+        class Q:
+            items = [Item()]
+
+            def active_count(self):
+                return 0
+        app = object.__new__(app_mod.FtaApp)
+        app.smoke = True
+        app.log = mock.Mock()
+        app.q = Q()
+        app._when_done_begin("Sleep")
+        app.log.info.assert_any_call(
+            "The queue is done, but a download was canceled, so the PC stays on.")
+        self.assertFalse(hasattr(app, "_when_done_mode"))
+
+
 class ThemeTests(unittest.TestCase):
     def test_palettes_complete_and_resolution(self):
         from fta.gui import theme
@@ -9581,6 +10737,527 @@ class ThemeTests(unittest.TestCase):
         finally:
             theme.set_theme("dark")
             theme._CURRENT.update(old)
+
+
+class CatalogueAndExtrasTests(TempHome):
+    def test_ytdlp_catalogue_merged_after_curated(self):
+        cat = registry.catalogue_services()
+        cur = registry.curated_services()
+        self.assertGreaterEqual(len(cat), 1700)
+        self.assertGreaterEqual(len(cur), 1028)
+        self.assertEqual(len(registry.all_services()), len(cat) + len(cur))
+        ids = [s.id for s in registry.all_services()]
+        self.assertEqual(len(ids), len(set(ids)))
+        for s in cat:
+            self.assertEqual(s.origin, "yt-dlp")
+            self.assertEqual(s.engine, "yt-dlp")
+            self.assertEqual(s.resolver, "")
+        self.assertEqual(registry.match("https://7plus.com.au/show/x").id, "7plus")
+        self.assertEqual(registry.match("https://www.netflix.com/title/1").id, "netflix")
+        self.assertIsNone(registry.match("https://example.invalid/x"))
+
+    def test_learn_host_persists_and_reloads(self):
+        path = config.data_dir() / "ytdlp_hosts.json"
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        try:
+            host = registry.learn_host("TenPlay", "https://learned-ten.example/v/1")
+            self.assertEqual(host, "learned-ten.example")
+            got = registry.match("https://www.learned-ten.example/v/1")
+            self.assertEqual(got.id, "ytdlp-tenplay")
+            self.assertEqual(got.origin, "yt-dlp")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIn("learned-ten.example", data["ytdlp-tenplay"])
+            registry.reload()
+            self.assertEqual(registry.match("https://learned-ten.example/v/1").id,
+                             "ytdlp-tenplay")
+            # curated services still win on their own hosts
+            self.assertEqual(registry.match("https://10.com.au/x").id, "10play")
+            self.assertEqual(registry.learn_host("TenPlay", "https://learned-ten.example/x"),
+                             "")
+            self.assertEqual(registry.learn_host("Generic", "https://x.example/y"), "")
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            registry.reload()
+
+    def test_ytdlp_settings_normalized_and_persisted(self):
+        config.save_settings({"ytdlp_impersonate": "chrome", "ytdlp_xff": "US",
+                              "ytdlp_extractor_args": "a:b", "ytdlp_downloader": "aria2c",
+                              "ytdlp_cookies_from_browser": "firefox",
+                              "use_extras": False})
+        config.reset_cache()
+        s = config.settings()
+        self.assertEqual(s["ytdlp_impersonate"], "chrome")
+        self.assertEqual(s["ytdlp_xff"], "US")
+        self.assertEqual(s["ytdlp_extractor_args"], "a:b")
+        self.assertEqual(s["ytdlp_downloader"], "aria2c")
+        self.assertEqual(s["ytdlp_cookies_from_browser"], "firefox")
+        self.assertIs(s["use_extras"], False)
+        config.save_settings({"ytdlp_downloader": "wget", "ytdlp_xff": 5,
+                              "use_extras": "no"})
+        config.reset_cache()
+        s = config.settings()
+        self.assertEqual(s["ytdlp_downloader"], "")
+        self.assertEqual(s["ytdlp_xff"], "")
+        self.assertIs(s["use_extras"], True)
+
+    def test_ytdlp_extract_and_download_use_new_flags(self):
+        from fta import engines as eng
+        config.save_settings({
+            "ytdlp_extractor_args": "youtube:player_client=web; generic:impersonate",
+            "ytdlp_impersonate": "chrome", "ytdlp_xff": "US",
+            "ytdlp_cookies_from_browser": "firefox", "ytdlp_downloader": "aria2c",
+            "use_extras": True})
+        config.reset_cache()
+        captured = []
+
+        class ExtractProc:
+            returncode = 0
+            def __init__(self, cmd):
+                self.cmd = cmd
+                self.stdout = iter([])
+            def communicate(self, timeout=None):
+                return json.dumps({"title": "T", "extractor_key": "Generic",
+                                   "formats": [{"url": "https://cdn/x.mp4",
+                                                "protocol": "https", "ext": "mp4",
+                                                "height": 720}]}), ""
+            def kill(self):
+                pass
+            def wait(self, timeout=None):
+                return 0
+
+        with mock.patch.object(eng, "ytdlp_path", return_value="yt-dlp"), \
+                mock.patch.object(eng, "find_tool", return_value=None), \
+                mock.patch.object(eng, "optional_tool",
+                                  side_effect=lambda n: "C:/bin/%s.exe" % n), \
+                mock.patch.object(eng, "_run",
+                                  side_effect=lambda cmd, **k: (captured.append(cmd)
+                                                                or ExtractProc(cmd))):
+            plan = eng.ytdlp_extract("https://x.test/v", proxy="")
+            self.assertEqual(len(plan.streams), 1)
+            cmd = captured[-1]
+            for flag in ("--allow-unplayable-formats", "--impersonate",
+                         "--xff", "--cookies-from-browser",
+                         "--js-runtimes", "--extractor-args"):
+                self.assertIn(flag, cmd)
+            self.assertEqual(cmd[cmd.index("--impersonate") + 1], "chrome")
+            self.assertEqual(cmd[cmd.index("--xff") + 1], "US")
+            self.assertEqual(cmd[cmd.index("--cookies-from-browser") + 1], "firefox")
+            self.assertEqual(cmd[cmd.index("--js-runtimes") + 1],
+                             "deno:C:/bin/deno.exe")
+            args = [cmd[i + 1] for i, x in enumerate(cmd) if x == "--extractor-args"]
+            self.assertEqual(args, ["youtube:player_client=web", "generic:impersonate"])
+            eng.ytdlp_download("https://x.test/v", Path(self.tmp.name))
+            cmd = captured[-1]
+            self.assertIn("--downloader", cmd)
+            self.assertEqual(cmd[cmd.index("--downloader") + 1], "C:/bin/aria2c.exe")
+            self.assertNotIn("--no-check-certificates", cmd)
+            # duration-capped live recordings use the native downloader
+            eng.ytdlp_download("https://x.test/v", Path(self.tmp.name), duration=30)
+            self.assertNotIn("C:/bin/aria2c.exe", captured[-1])
+            # extras off disables Deno and aria2c
+            config.save_settings({"use_extras": False})
+            config.reset_cache()
+            eng.ytdlp_extract("https://x.test/v", proxy="")
+            cmd = captured[-1]
+            self.assertNotIn("--js-runtimes", cmd)
+            self.assertNotIn("--downloader", cmd)
+
+    def test_ytdlp_extract_defaults_do_not_scan_browsers(self):
+        from fta import engines as eng
+
+        class P:
+            returncode = 0
+            def __init__(self, cmd):
+                self.stdout = iter([])
+            def communicate(self, timeout=None):
+                return '{"title":"T","formats":[]}', ""
+            def kill(self):
+                pass
+
+        captured = []
+        with mock.patch.object(eng, "ytdlp_path", return_value="yt-dlp"), \
+                mock.patch.object(eng, "find_tool", return_value=None), \
+                mock.patch.object(eng, "_run",
+                                  side_effect=lambda cmd, **k: (captured.append(cmd)
+                                                                or P(cmd))):
+            eng.ytdlp_extract("https://x.test/v", proxy="")
+        cmd = captured[-1]
+        self.assertIn("--allow-unplayable-formats", cmd)
+        self.assertNotIn("--cookies-from-browser", cmd)
+        self.assertNotIn("--impersonate", cmd)
+        self.assertNotIn("--js-runtimes", cmd)
+
+    def test_streamlink_and_lux_parsers_and_extractors(self):
+        from fta import engines as eng
+        sl = {"streams": {"1080p": {
+            "type": "hls", "url": "https://cdn.example/x.m3u8",
+            "headers": {"User-Agent": "UA", "Referer": "https://site/x"},
+            "quality": "1080p"}}, "metadata": {"title": "SL Show"}}
+        plan = eng.parse_streamlink_info(sl, "https://site/x")
+        self.assertEqual(plan.engine, "streamlink")
+        self.assertEqual(plan.title, "SL Show")
+        self.assertEqual(len(plan.streams), 1)
+        self.assertEqual(plan.streams[0].kind, "hls")
+        self.assertEqual(plan.streams[0].headers.get("User-Agent"), "UA")
+        direct = eng.parse_streamlink_info(
+            {"type": "dash", "url": "https://cdn.example/m.mpd"}, "https://site/y")
+        self.assertEqual(direct.streams[0].kind, "dash")
+
+        lux = [{"site": "example", "title": "Lux Show",
+                "streams": {
+                    "video1": {"quality": "1080p", "ext": "mp4",
+                               "parts": [{"url": "https://cdn.example/a.mp4"},
+                                         {"url": "https://cdn.example/b.mp4"}]},
+                    "video2": {"quality": "720p", "ext": "m3u8",
+                               "parts": [{"url": "https://cdn.example/a.m3u8"}]}}}]
+        lp = eng.parse_lux_info(lux, "https://site/z")
+        self.assertEqual(lp.engine, "lux")
+        self.assertEqual(lp.title, "Lux Show")
+        self.assertEqual(len(lp.streams), 2)
+        notes = [s.note for s in lp.streams if s.url.endswith("a.mp4")][0]
+        self.assertIn("2 parts", notes)
+        self.assertEqual([s.kind for s in lp.streams if s.url.endswith("a.m3u8")], ["hls"])
+        with self.assertRaises(ResolveError):
+            eng.parse_lux_info({"err": "unsupported site"}, "https://site/e")
+
+        cookie = Path(self.tmp.name) / "cookies.txt"
+        cookie.write_text("# Netscape HTTP Cookie File\n"
+                          ".example.com\tTRUE\t/\tFALSE\t4102444800\tsid\tsecret123\n",
+                          encoding="utf-8")
+
+        class FakeProc:
+            def __init__(self, out, rc=0):
+                self.returncode = rc
+                self.out = out
+                self.pid = 4242
+            def communicate(self, timeout=None):
+                return self.out, ""
+            def kill(self):
+                pass
+
+        captured = []
+        with mock.patch.object(eng, "optional_tool",
+                               side_effect=lambda n: "C:/bin/%s.exe" % n), \
+                mock.patch.object(eng, "_run",
+                                  side_effect=lambda cmd, **kw: (captured.append(
+                                      (cmd, kw.get("env"))) or FakeProc(json.dumps(sl)))):
+            p = eng.streamlink_extract("https://site/x", cookie_file=str(cookie),
+                                       proxy="")
+        self.assertEqual(p.title, "SL Show")
+        cmd = captured[-1][0]
+        self.assertIn("--json", cmd)
+        self.assertIn("--http-cookies-file", cmd)
+        self.assertEqual(cmd[-1], "best")
+        self.assertEqual(cmd[-2], "https://site/x")
+
+        with mock.patch.object(eng, "optional_tool", return_value="C:/bin/lux.exe"), \
+                mock.patch.object(eng, "_run",
+                                  side_effect=lambda cmd, **kw: (captured.append(
+                                      (cmd, kw.get("env"))) or FakeProc(json.dumps(lux)))):
+            lp2 = eng.lux_extract("https://www.example.com/v/1", cookie_file=str(cookie),
+                                  proxy="")
+        self.assertEqual(lp2.title, "Lux Show")
+        cmd = captured[-1][0]
+        self.assertIn("-i", cmd)
+        self.assertIn("-j", cmd)
+        self.assertEqual(cmd[cmd.index("-c") + 1], "sid=secret123")
+        self.assertEqual(cmd[-1], "https://www.example.com/v/1")
+
+        with mock.patch.object(eng, "optional_tool", return_value="C:/bin/lux.exe"), \
+                mock.patch.object(eng, "_run",
+                                  side_effect=lambda cmd, **kw: (captured.append(
+                                      (cmd, kw.get("env"))) or FakeProc("bad", 1))):
+            with self.assertRaises(ResolveError):
+                eng.lux_extract("https://www.example.com/v/2", proxy="")
+        with mock.patch.object(eng, "optional_tool", return_value="C:/bin/lux.exe"), \
+                mock.patch.object(eng, "_run",
+                                  side_effect=lambda cmd, **kw: (captured.append(
+                                      (cmd, kw.get("env"))) or FakeProc("boom", 1))):
+            with self.assertRaises(ResolveError):
+                eng.streamlink_extract("https://site/x", proxy="")
+
+    def test_pipeline_falls_back_to_extras_and_learns_host(self):
+        from fta import engines as eng
+        lux_plan = MediaPlan(
+            title="Lux Show", engine="lux",
+            streams=[StreamVariant("https://cdn.example/x.m3u8", kind="hls")])
+        with mock.patch.object(eng, "ytdlp_path", return_value="yt-dlp"), \
+                mock.patch.object(eng, "ytdlp_extract",
+                                  side_effect=ResolveError("yt-dlp failed")), \
+                mock.patch.object(eng, "optional_tool",
+                                  side_effect=lambda n: "C:/bin/%s.exe" % n), \
+                mock.patch.object(eng, "streamlink_extract",
+                                  side_effect=ResolveError("no streams")), \
+                mock.patch.object(eng, "lux_extract",
+                                  return_value=lux_plan) as lx:
+            plan = pipeline.resolve("https://unknown.invalid/v/1", log=mock.Mock(),
+                                    allow_generic=False)
+        self.assertEqual(plan.engine, "lux")
+        lx.assert_called_once()
+        config.save_settings({"use_extras": False})
+        config.reset_cache()
+        with mock.patch.object(eng, "ytdlp_path", return_value="yt-dlp"), \
+                mock.patch.object(eng, "ytdlp_extract",
+                                  side_effect=ResolveError("yt-dlp failed")), \
+                mock.patch.object(eng, "optional_tool", return_value="x") as ot, \
+                mock.patch.object(eng, "lux_extract") as lx:
+            with self.assertRaises(ResolveError):
+                pipeline.resolve("https://unknown.invalid/v/1", log=mock.Mock(),
+                                 allow_generic=False)
+            ot.assert_not_called()
+            lx.assert_not_called()
+
+        ytdlp_plan = MediaPlan(
+            title="Y", engine="yt-dlp", page_url="https://tv.example.invalid/live/1",
+            streams=[StreamVariant("https://cdn.example/x.mp4", kind="mp4")],
+            extra={"extractor": "ExampleTV"})
+        with mock.patch.object(eng, "ytdlp_path", return_value="yt-dlp"), \
+                mock.patch.object(eng, "ytdlp_extract", return_value=ytdlp_plan), \
+                mock.patch.object(eng, "optional_tool", return_value=None), \
+                mock.patch.object(registry, "learn_host") as lh:
+            got = pipeline.resolve("https://tv.example.invalid/live/1",
+                                   log=mock.Mock(), allow_generic=False)
+        lh.assert_called_once_with("ExampleTV", "https://tv.example.invalid/live/1")
+        self.assertEqual(got.engine, "yt-dlp")
+
+    def test_bootstrap_optional_installers_and_checksum_helpers(self):
+        from fta import bootstrap
+
+        def zbytes(entries):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                for name, data in entries.items():
+                    z.writestr(name, data)
+            return buf.getvalue()
+
+        sums = ("%s  lux_9.0_Windows_x86_64.zip\n"
+                "SHA256 (deno.zip) = %s\n" % ("a" * 64, "b" * 64))
+        self.assertEqual(
+            bootstrap._checksum_for(sums, "lux_9.0_Windows_x86_64.zip"), "a" * 64)
+        self.assertEqual(bootstrap._checksum_for(sums, "deno.zip"), "b" * 64)
+        self.assertEqual(bootstrap._checksum_for(sums, "other.zip"), "")
+
+        root = Path(self.tmp.name)
+        zp = root / "one.zip"
+        zp.write_bytes(zbytes({"pkg/bin/lux.exe": b"luxbin"}))
+        dest = root / "out" / "lux.exe"
+        bootstrap._extract_zip_exe(zp, "lux.exe", dest)
+        self.assertEqual(dest.read_bytes(), b"luxbin")
+        zp2 = root / "tree.zip"
+        zp2.write_bytes(zbytes({"top/bin/streamlink.exe": b"s",
+                                "top/Python/python.exe": b"p",
+                                "top/../../evil.txt": b"e"}))
+        out = root / "tree"
+        bootstrap._extract_zip_tree(zp2, out)
+        self.assertEqual((out / "bin" / "streamlink.exe").read_bytes(), b"s")
+        self.assertEqual((out / "Python" / "python.exe").read_bytes(), b"p")
+        self.assertFalse((root / "evil.txt").exists())
+
+        b = config.bin_dir()
+        # Streamlink: nested portable zip with digest in the release asset
+        sl_blob = zbytes({"streamlink-9.0/bin/streamlink.exe": b"new-sl"})
+        sl_digest = hashlib.sha256(sl_blob).hexdigest()
+
+        def fake_sl_dl(url, dest, label, expected_sha256="", timeout=0):
+            self.assertEqual(expected_sha256, "sha256:" + sl_digest)
+            Path(dest).write_bytes(sl_blob)
+            return len(sl_blob)
+        old_dir = b / "streamlink"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        (old_dir / "old.txt").write_text("old", encoding="utf-8")
+        with mock.patch.object(bootstrap, "_find", return_value=None), \
+                mock.patch.object(bootstrap, "_gh_latest", return_value=[{
+                    "name": "streamlink-9.0-py315-x86_64.zip",
+                    "browser_download_url": "https://example.test/sl.zip",
+                    "digest": "sha256:" + sl_digest}]), \
+                mock.patch.object(bootstrap, "_download_file", side_effect=fake_sl_dl):
+            bootstrap.install_streamlink()
+        self.assertTrue((b / "streamlink" / "bin" / "streamlink.exe").is_file())
+        self.assertFalse((old_dir / "old.txt").exists())
+        self.assertFalse((b / ".old" / "streamlink").exists())
+
+        # Lux: checksum comes from a separate checksums file
+        lux_blob = zbytes({"lux.exe": b"lux-new"})
+        lux_digest = hashlib.sha256(lux_blob).hexdigest()
+        lux_assets = [
+            {"name": "lux_9.0_Windows_x86_64.zip",
+             "browser_download_url": "https://example.test/lux.zip"},
+            {"name": "lux_9.0_checksums.txt",
+             "browser_download_url": "https://example.test/lux-sums.txt"}]
+
+        def fake_lux_get(url, timeout=60):
+            self.assertIn("lux-sums.txt", url)
+            return ("%s  lux_9.0_Windows_x86_64.zip\n" % lux_digest).encode()
+
+        def fake_lux_dl(url, dest, label, expected_sha256="", timeout=0):
+            self.assertEqual(expected_sha256, lux_digest)
+            Path(dest).write_bytes(lux_blob)
+            return len(lux_blob)
+        with mock.patch.object(bootstrap, "_find", return_value=None), \
+                mock.patch.object(bootstrap, "_gh_latest", return_value=lux_assets), \
+                mock.patch.object(bootstrap, "_get", side_effect=fake_lux_get), \
+                mock.patch.object(bootstrap, "_download_file", side_effect=fake_lux_dl):
+            bootstrap.install_lux()
+        self.assertEqual((b / "lux.exe").read_bytes(), b"lux-new")
+
+        # ytarchive: SHA2-256SUMS file
+        yt_blob = zbytes({"ytarchive.exe": b"yt-new"})
+        yt_digest = hashlib.sha256(yt_blob).hexdigest()
+        yt_assets = [
+            {"name": "ytarchive_windows_amd64.zip",
+             "browser_download_url": "https://example.test/yt.zip"},
+            {"name": "SHA2-256SUMS",
+             "browser_download_url": "https://example.test/yt-sums.txt"}]
+
+        def fake_yt_dl(url, dest, label, expected_sha256="", timeout=0):
+            self.assertEqual(expected_sha256, yt_digest)
+            Path(dest).write_bytes(yt_blob)
+            return len(yt_blob)
+        with mock.patch.object(bootstrap, "_find", return_value=None), \
+                mock.patch.object(bootstrap, "_gh_latest", return_value=yt_assets), \
+                mock.patch.object(bootstrap, "_get", return_value=(
+                    "%s  ytarchive_windows_amd64.zip\n" % yt_digest).encode()), \
+                mock.patch.object(bootstrap, "_download_file", side_effect=fake_yt_dl):
+            bootstrap.install_ytarchive()
+        self.assertEqual((b / "ytarchive.exe").read_bytes(), b"yt-new")
+
+        # aria2c: no upstream digest is required
+        aria_blob = zbytes({"aria2-9.0-win-64bit-build1/aria2c.exe": b"aria-new"})
+        aria_cap = []
+
+        def fake_aria_dl(url, dest, label, expected_sha256="", timeout=0):
+            aria_cap.append(expected_sha256)
+            Path(dest).write_bytes(aria_blob)
+            return len(aria_blob)
+        with mock.patch.object(bootstrap, "_find", return_value=None), \
+                mock.patch.object(bootstrap, "_gh_latest", return_value=[{
+                    "name": "aria2-9.0-win-64bit-build1.zip",
+                    "browser_download_url": "https://example.test/aria.zip"}]), \
+                mock.patch.object(bootstrap, "_download_file", side_effect=fake_aria_dl):
+            bootstrap.install_aria2()
+        self.assertEqual(aria_cap, [""])
+        self.assertEqual((b / "aria2c.exe").read_bytes(), b"aria-new")
+
+        # Deno: single-exe zip, digest from the GitHub asset
+        deno_blob = zbytes({"deno.exe": b"deno-new"})
+        deno_digest = hashlib.sha256(deno_blob).hexdigest()
+
+        def fake_deno_dl(url, dest, label, expected_sha256="", timeout=0):
+            self.assertEqual(expected_sha256, "sha256:" + deno_digest)
+            Path(dest).write_bytes(deno_blob)
+            return len(deno_blob)
+        with mock.patch.object(bootstrap, "_find", return_value=None), \
+                mock.patch.object(bootstrap, "_gh_asset", return_value={
+                    "name": "deno-x86_64-pc-windows-msvc.zip",
+                    "browser_download_url": "https://example.test/deno.zip",
+                    "digest": "sha256:" + deno_digest}), \
+                mock.patch.object(bootstrap, "_download_file", side_effect=fake_deno_dl):
+            bootstrap.install_deno()
+        self.assertEqual((b / "deno.exe").read_bytes(), b"deno-new")
+
+        st = bootstrap.check_optional_tools()
+        self.assertEqual(set(st), {"streamlink", "lux", "ytarchive", "aria2c", "deno"})
+        self.assertTrue(all(st.values()), st)
+        self.assertEqual(Path(engines.find_tool("streamlink")).resolve(),
+                         (b / "streamlink" / "bin" / "streamlink.exe").resolve())
+        self.assertTrue(engines.optional_tool("streamlink"))
+        self.assertIsNone(engines.optional_tool("aria2c-lookalike"))
+
+    def test_ensure_extras_and_optional_tool_check(self):
+        from fta import bootstrap
+        installed = {"streamlink": True}
+        calls = []
+
+        def fake_find(name):
+            return "C:/bin/%s.exe" % name if installed.get(name) else None
+
+        def mk(name, fail=False):
+            def fn(force=False):
+                calls.append((name, force))
+                if fail:
+                    raise RuntimeError("boom")
+                installed[name] = True
+            return fn
+        with mock.patch.object(bootstrap, "_find", side_effect=fake_find), \
+                mock.patch.object(bootstrap, "install_streamlink",
+                                  side_effect=mk("streamlink")), \
+                mock.patch.object(bootstrap, "install_lux", side_effect=mk("lux")), \
+                mock.patch.object(bootstrap, "install_ytarchive",
+                                  side_effect=mk("ytarchive", True)), \
+                mock.patch.object(bootstrap, "install_aria2", side_effect=mk("aria2c")), \
+                mock.patch.object(bootstrap, "install_deno", side_effect=mk("deno")):
+            res = bootstrap.ensure_extras(quiet=True)
+            self.assertEqual(res["streamlink"], "ok")
+            self.assertEqual(res["lux"], "ok")
+            self.assertTrue(res["ytarchive"].startswith("failed ("), res)
+            self.assertEqual(res["aria2c"], "ok")
+            self.assertEqual(res["deno"], "ok")
+            self.assertNotIn(("streamlink", False), calls)
+            self.assertEqual(len(calls), 4)
+            calls.clear()
+            res = bootstrap.ensure_extras(quiet=True, force=True, only="lux")
+            self.assertEqual(res, {"lux": "ok"})
+            self.assertEqual(calls, [("lux", True)])
+
+    def test_cli_services_origin_doctor_and_update_extras(self):
+        import contextlib
+        import io as _io
+        from fta import bootstrap, cli as fcli
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["services", "--origin", "yt-dlp", "--json"])
+        self.assertEqual(rc, 0)
+        rows = json.loads(buf.getvalue())
+        self.assertTrue(rows)
+        self.assertTrue(all(r["origin"] == "yt-dlp" for r in rows))
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["services", "--origin", "curated", "--json"])
+        self.assertEqual(rc, 0)
+        rows = json.loads(buf.getvalue())
+        self.assertGreaterEqual(len(rows), 1028)
+        self.assertTrue(all(r["origin"] == "curated" for r in rows))
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["doctor", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(set(data["optional_tools"]),
+                         {"streamlink", "lux", "ytarchive", "aria2c", "deno"})
+        self.assertEqual(data["services"]["yt_dlp_catalogue"],
+                         len(registry.catalogue_services()))
+        self.assertGreaterEqual(data["services"]["curated"], 1028)
+
+        class P:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        with mock.patch.object(bootstrap, "ensure_extras",
+                               return_value={"deno": "ok"}) as ee, \
+                mock.patch.object(engines, "ytdlp_path", return_value="yt-dlp"), \
+                mock.patch.object(engines, "find_tool", return_value=None), \
+                mock.patch.object(engines, "optional_tool", return_value=None), \
+                mock.patch("subprocess.run", return_value=P()), \
+                contextlib.redirect_stdout(_io.StringIO()):
+            rc = fcli.main(["update", "--extras"])
+        self.assertEqual(rc, 0)
+        ee.assert_called_once()
+        self.assertFalse(ee.call_args.kwargs.get("force"))
+        with mock.patch.object(bootstrap, "ensure_extras",
+                               return_value={"lux": "failed (x)"}), \
+                mock.patch.object(engines, "ytdlp_path", return_value="yt-dlp"), \
+                mock.patch.object(engines, "find_tool", return_value=None), \
+                mock.patch.object(engines, "optional_tool", return_value=None), \
+                mock.patch("subprocess.run", return_value=P()), \
+                contextlib.redirect_stdout(_io.StringIO()):
+            rc = fcli.main(["update", "--extras"])
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":

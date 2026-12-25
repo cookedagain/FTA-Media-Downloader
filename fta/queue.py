@@ -6,8 +6,21 @@ import threading
 import time
 import uuid
 
-from . import config, pipeline, registry
+from . import config, pipeline, registry, sizes as _sizes
 from .model import FtaError, DownloadCanceled
+
+# Re-exported here so queue-related callers/tests can use the size helpers
+# alongside QueueItem without importing the helper module directly.
+SIZE_PRINT = _sizes.SIZE_PRINT
+SIZE_GAP_SECONDS = _sizes.SIZE_GAP_SECONDS
+
+
+def sizes_from_output(text):
+    return _sizes.sizes_from_output(text)
+
+
+def size_text(n):
+    return _sizes.size_text(n)
 
 
 class QueueItem:
@@ -30,6 +43,8 @@ class QueueItem:
         self.audio_only = bool(audio_only)
         self.speed = ""
         self.eta = ""
+        self.size = ""
+        self.size_bytes = None
         self.created = time.time()
         self.started = 0.0
         self.finished = 0.0
@@ -45,6 +60,7 @@ class QueueItem:
             "job_id": self.job_id, "sub_id": self.sub_id,
             "audio_only": self.audio_only,
             "speed": self.speed, "eta": self.eta,
+            "size": self.size, "size_bytes": self.size_bytes,
         }
 
 

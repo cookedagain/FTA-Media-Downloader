@@ -7,8 +7,10 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .. import config, cookies, keys, registry, relay
+from .. import VERSION, config, cookies, keys, registry, relay
 from . import theme
+
+PRESET_ACTIONS = config.PRESET_ACTIONS
 
 
 def _run_bg(win, work, done, interval=80):
@@ -55,6 +57,25 @@ def bind_escape(win, action=None):
         except Exception:
             pass
     win.bind("<Escape>", run)
+
+
+def _when_done_choices():
+    """The chooser values and the PC's real sleep word: SetSuspendState
+    hibernates when hibernation is on, so the choice says Hibernate then while
+    the stored setting stays 'Sleep'."""
+    from .. import power
+    sleep_word = power.sleep_label()
+    return ["Nothing", sleep_word, "Shut down"], sleep_word
+
+
+def _when_done_shown(stored, sleep_word):
+    return sleep_word if str(stored or "") == "Sleep" else str(stored or "Nothing")
+
+
+def _when_done_stored(shown, sleep_word):
+    if shown == sleep_word:
+        return "Sleep"
+    return shown if shown in config.WHEN_DONE_CHOICES else "Nothing"
 
 
 def open_folder(path):
@@ -364,6 +385,8 @@ def onboarding_dialog(root, start_step=0, on_done=None):
     prog.pack(fill="x", pady=(8, 6))
     install_btn = ttk.Button(p1, text="Install / repair tools")
     install_btn.pack(anchor="w", pady=(0, 10))
+    extras_btn = ttk.Button(p1, text="Install optional extras (Streamlink, Lux, ytarchive, aria2c, Deno)")
+    extras_btn.pack(anchor="w", pady=(0, 10))
     ttk.Label(p1, text="Save downloads to").pack(anchor="w", pady=(6, 2))
     frow = ttk.Frame(p1)
     frow.pack(fill="x")
@@ -383,6 +406,15 @@ def onboarding_dialog(root, start_step=0, on_done=None):
         lines = []
         for k, v in list(ts.items()) + list(ls.items()):
             lines.append("%-16s %s" % (k, "OK" if v else "missing"))
+        try:
+            opt = bootstrap.check_optional_tools()
+        except Exception:
+            opt = {}
+        if opt:
+            lines.append("")
+            lines.append("Optional extras (more site coverage):")
+            for k, v in opt.items():
+                lines.append("%-16s %s" % (k, "OK" if v else "optional"))
         tools_var.set("\n".join(lines))
         return all(ts.values()) and all(ls.values())
 
@@ -416,6 +448,34 @@ def onboarding_dialog(root, start_step=0, on_done=None):
         _run_bg(win, lambda: bool(bootstrap.ensure_all(quiet=True)), done)
 
     install_btn.configure(command=start_install)
+
+    def start_extras():
+        if state["installing"]:
+            return
+        state["installing"] = True
+        extras_btn.state(["disabled"])
+        try:
+            prog.start(12)
+        except Exception:
+            pass
+        tools_var.set("Installing optional extras... this can take a few minutes.")
+        extras_btn.configure(command=start_extras)
+
+        def done(ok, val):
+            state["installing"] = False
+            try:
+                prog.stop()
+            except Exception:
+                pass
+            try:
+                extras_btn.state(["!disabled"])
+            except Exception:
+                pass
+            refresh_tools()
+
+        _run_bg(win, lambda: bootstrap.ensure_extras(quiet=True), done)
+
+    extras_btn.configure(command=start_extras)
 
     # ---- step 2: ready ----
     p2 = pages[2]
@@ -569,6 +629,22 @@ def _simple_settings_dialog(root, on_saved=None):
     tray_var = tk.BooleanVar(value=bool(cfg.get("tray_mode", False)))
     ttk.Checkbutton(sec_opt, text="Keep in the system tray when closed",
                     variable=tray_var).pack(anchor="w", pady=2)
+    size_var = tk.BooleanVar(value=bool(cfg.get("size_estimates", True)))
+    ttk.Checkbutton(sec_opt, text="Estimate sizes before downloading",
+                    variable=size_var).pack(anchor="w", pady=2)
+    beta_var = tk.BooleanVar(value=bool(cfg.get("beta_updates", False)))
+    ttk.Checkbutton(sec_opt, text="Get beta updates",
+                    variable=beta_var).pack(anchor="w", pady=2)
+    extras_var = tk.BooleanVar(value=bool(cfg.get("use_extras", True)))
+    ttk.Checkbutton(sec_opt, text="Use optional extra tools when installed",
+                    variable=extras_var).pack(anchor="w", pady=2)
+    wdrow = ttk.Frame(sec_opt)
+    wdrow.pack(fill="x", pady=(4, 0))
+    ttk.Label(wdrow, text="When downloads finish").pack(side="left")
+    wd_choices, sleep_word = _when_done_choices()
+    wd_var = tk.StringVar(value=_when_done_shown(cfg.get("when_done"), sleep_word))
+    ttk.Combobox(wdrow, textvariable=wd_var, width=max(12, len(sleep_word) + 1),
+                 state="readonly", values=wd_choices).pack(side="left", padx=(8, 0))
     srow = ttk.Frame(sec_opt)
     srow.pack(fill="x", pady=(4, 0))
     ttk.Label(srow, text="Text size").pack(side="left")
@@ -615,6 +691,10 @@ def _simple_settings_dialog(root, on_saved=None):
         watch_var.set(bool(d.get("watch_clipboard", True)))
         start_var.set(bool(d.get("start_minimized", False)))
         tray_var.set(bool(d.get("tray_mode", False)))
+        size_var.set(bool(d.get("size_estimates", True)))
+        beta_var.set(bool(d.get("beta_updates", False)))
+        extras_var.set(bool(d.get("use_extras", True)))
+        wd_var.set(_when_done_shown(d.get("when_done"), sleep_word))
         scale_var.set(scales[1][0])
 
     def save():
@@ -628,6 +708,10 @@ def _simple_settings_dialog(root, on_saved=None):
             "watch_clipboard": bool(watch_var.get()),
             "start_minimized": bool(start_var.get()),
             "tray_mode": bool(tray_var.get()),
+            "size_estimates": bool(size_var.get()),
+            "beta_updates": bool(beta_var.get()),
+            "use_extras": bool(extras_var.get()),
+            "when_done": _when_done_stored(wd_var.get(), sleep_word),
             "ui_scale": scale_map.get(scale_var.get(), 1.0),
         }
         try:
@@ -791,6 +875,7 @@ def settings_dialog(root, on_saved=None, simple=None):
     win.minsize(540, 440)
     win.configure(bg=theme.col("bg"))
     win.transient(root)
+    from .. import bootstrap
     cfg = dict(config.settings())
     btns = ttk.Frame(win, padding=(14, 8, 14, 12))
     btns.pack(side="bottom", fill="x")   # packed first: always visible
@@ -920,6 +1005,64 @@ def settings_dialog(root, on_saved=None, simple=None):
     ttk.Label(row_lib, text="flat = one folder; plex/jellyfin/kodi = Show/Season folders",
               style="Muted.TLabel").pack(side="left", padx=(8, 0))
 
+    # ---- yt-dlp and extra tools ----
+    sec_yt = section("yt-dlp and extra tools")
+    row_yt = ttk.Frame(sec_yt)
+    row_yt.pack(fill="x", pady=(0, 6))
+    ttk.Label(row_yt, text="Impersonate").pack(side="left")
+    imp_var = tk.StringVar(value=str(cfg.get("ytdlp_impersonate") or ""))
+    ttk.Entry(row_yt, textvariable=imp_var, width=14).pack(side="left", padx=(6, 0))
+    ttk.Label(row_yt, text="X-Forwarded-For").pack(side="left", padx=(12, 0))
+    xff_var = tk.StringVar(value=str(cfg.get("ytdlp_xff") or ""))
+    ttk.Entry(row_yt, textvariable=xff_var, width=10).pack(side="left", padx=(6, 0))
+    ttk.Label(row_yt, text="Downloader").pack(side="left", padx=(12, 0))
+    dl_var = tk.StringVar(value=str(cfg.get("ytdlp_downloader") or ""))
+    ttk.Combobox(row_yt, textvariable=dl_var, values=["", "aria2c"], width=8,
+                 state="readonly").pack(side="left", padx=(6, 0))
+    row_yt2 = ttk.Frame(sec_yt)
+    row_yt2.pack(fill="x", pady=(0, 6))
+    ttk.Label(row_yt2, text="Extractor args").pack(side="left")
+    eargs_var = tk.StringVar(value=str(cfg.get("ytdlp_extractor_args") or ""))
+    ttk.Entry(row_yt2, textvariable=eargs_var).pack(
+        side="left", fill="x", expand=True, padx=(6, 0))
+    row_yt3 = ttk.Frame(sec_yt)
+    row_yt3.pack(fill="x", pady=(0, 6))
+    ttk.Label(row_yt3, text="Cookies from browser").pack(side="left")
+    cb_var = tk.StringVar(value=str(cfg.get("ytdlp_cookies_from_browser") or ""))
+    ttk.Entry(row_yt3, textvariable=cb_var, width=14).pack(side="left", padx=(6, 0))
+    ttk.Label(row_yt3, text="(explicit only, e.g. chrome; blank = off)",
+              style="Muted.TLabel").pack(side="left", padx=(6, 0))
+    extras_status_var = tk.StringVar(value="")
+
+    def refresh_extras_status():
+        try:
+            opt = bootstrap.check_optional_tools()
+        except Exception:
+            opt = {}
+        extras_status_var.set("  ".join(
+            "%s: %s" % (k, "OK" if v else "missing") for k, v in opt.items()))
+
+    def install_extras_now():
+        extras_btn.state(["disabled"])
+        extras_status_var.set("installing optional extras...")
+
+        def done(ok, val):
+            try:
+                extras_btn.state(["!disabled"])
+            except Exception:
+                pass
+            refresh_extras_status()
+        _run_bg(win, lambda: bootstrap.ensure_extras(quiet=True), done)
+
+    row_yt4 = ttk.Frame(sec_yt)
+    row_yt4.pack(fill="x")
+    extras_btn = ttk.Button(row_yt4, text="Install optional extras",
+                            command=install_extras_now)
+    extras_btn.pack(side="left")
+    ttk.Label(row_yt4, textvariable=extras_status_var,
+              style="Muted.TLabel").pack(side="left", padx=(8, 0))
+    refresh_extras_status()
+
     # ---- Behavior ----
     sec_beh = section("Behavior")
     sched_var = tk.BooleanVar(value=bool(cfg.get("schedule_enabled", False)))
@@ -979,6 +1122,10 @@ def settings_dialog(root, on_saved=None, simple=None):
         ("notify_flash", "Flash the taskbar button when downloads finish"),
         ("keep_awake", "Keep this PC awake while downloading or recording"),
         ("check_updates", "Check GitHub once a day for a newer FTA release (offers one-click install)"),
+        ("beta_updates", "Get beta updates: also offer GitHub pre-releases when checking for an update"),
+        ("size_estimates", "Estimate each queued download's size before downloading (a quick lookup, nothing downloaded)"),
+        ("tools_autoupdate", "Weekly background update check for helper tools (ffmpeg, N_m3u8DL-RE)"),
+        ("use_extras", "Use optional extra tools when installed (Streamlink, Lux, aria2c, Deno fallbacks)"),
     ]
     vars_ = {}
     for group, items in ((sec_lib, lib_flags), (sec_beh, beh_flags)):
@@ -989,6 +1136,15 @@ def settings_dialog(root, on_saved=None, simple=None):
     ask_eps = tk.BooleanVar(value=bool(cfg.get("ask_episodes", True)))
     ttk.Checkbutton(sec_beh, text="Ask which episodes to queue for show and playlist links",
                     variable=ask_eps).pack(anchor="w", pady=(6, 0))
+    row_wd = ttk.Frame(sec_beh)
+    row_wd.pack(fill="x", pady=(6, 0))
+    ttk.Label(row_wd, text="When the queue is done").pack(side="left")
+    wd_choices, sleep_word = _when_done_choices()
+    wd_var = tk.StringVar(value=_when_done_shown(cfg.get("when_done"), sleep_word))
+    ttk.Combobox(row_wd, textvariable=wd_var, width=max(12, len(sleep_word) + 1),
+                 state="readonly", values=wd_choices).pack(side="left", padx=(8, 0))
+    ttk.Label(row_wd, text="(a 60-second countdown lets you cancel)",
+              style="Muted.TLabel").pack(side="left", padx=(6, 0))
     simple_var = tk.BooleanVar(value=bool(cfg.get("simple_mode", True)))
     ttk.Checkbutton(sec_beh, text="Simple mode (default; hide advanced tools until needed)",
                     variable=simple_var).pack(anchor="w", pady=(6, 0))
@@ -1020,12 +1176,18 @@ def settings_dialog(root, on_saved=None, simple=None):
         smode_var.set(str(d.get("subtitle_mode") or "embed"))
         thr_var.set(str(d.get("download_threads") or 4))
         hook_var.set(str(d.get("post_hook") or ""))
+        imp_var.set(str(d.get("ytdlp_impersonate") or ""))
+        xff_var.set(str(d.get("ytdlp_xff") or ""))
+        dl_var.set(str(d.get("ytdlp_downloader") or ""))
+        eargs_var.set(str(d.get("ytdlp_extractor_args") or ""))
+        cb_var.set(str(d.get("ytdlp_cookies_from_browser") or ""))
         sched_var.set(bool(d.get("schedule_enabled", False)))
         hour_var.set(str(d.get("schedule_hour", 3)).zfill(2))
         watch_var.set(str(d.get("watch_interval_minutes", 240)))
         rate_var.set(str(d.get("bandwidth_limit_kbps") or 0))
         retry_var.set(str(d.get("auto_retry") or 0))
         ask_eps.set(bool(d.get("ask_episodes", True)))
+        wd_var.set(_when_done_shown(d.get("when_done"), sleep_word))
         simple_var.set(bool(d.get("simple_mode", True)))
         start_var.set(bool(d.get("start_minimized", False)))
         scale_var.set(str(d.get("ui_scale") or 1.0))
@@ -1060,9 +1222,15 @@ def settings_dialog(root, on_saved=None, simple=None):
                "bandwidth_limit_kbps": _int_or(rate_var, 0),
                "auto_retry": _int_or(retry_var, 0),
                "ask_episodes": bool(ask_eps.get()),
+               "when_done": _when_done_stored(wd_var.get(), sleep_word),
                "simple_mode": bool(simple_var.get()),
                "start_minimized": bool(start_var.get()),
                "post_hook": hook_var.get().strip(),
+               "ytdlp_impersonate": imp_var.get().strip(),
+               "ytdlp_xff": xff_var.get().strip(),
+               "ytdlp_downloader": dl_var.get().strip(),
+               "ytdlp_extractor_args": eargs_var.get().strip(),
+               "ytdlp_cookies_from_browser": cb_var.get().strip(),
                "schedule_enabled": bool(sched_var.get()),
                "schedule_hour": hour_saved,
                "watch_interval_minutes": watch_saved}
@@ -2041,29 +2209,20 @@ def shortcuts_dialog(root):
                command=win.destroy).pack(side="right")
 
 
-def _offer_update(root, res):
-    """Offer one-click install of a newer release (portable zip builds)."""
+def _skip_update_version(version):
+    """Remember the release version the user chose to skip."""
+    ver = str(version or "")
+    try:
+        config.save_settings({"skipped_version": ver})
+    except Exception:
+        pass
+    return ver
+
+
+def _install_app_update(root, info, rollback=False):
+    """Download, verify, stage and start installing a release (or rollback)."""
     from .. import updater
-    latest = str(res.get("latest") or "?")
-    cur = str(res.get("current") or "")
-    asset = updater.pick_update_asset(res)
-    if not updater.can_self_update() or asset is None:
-        msg = ("New FTA release available: v%s (you have %s)\n%s"
-               % (latest, cur, res.get("url") or ""))
-        if not updater.can_self_update():
-            msg += ("\n\nOne-click install works for the portable zip release; "
-                    "download the release zip to update this copy.")
-        elif asset is None:
-            msg += "\n\nThe release has no downloadable zip asset."
-        messagebox.showinfo("FTA", msg, parent=root)
-        return
-    if not messagebox.askyesno(
-            "FTA update",
-            "New FTA release available: v%s (you have %s).\n\n"
-            "Download and install it now? FTA will close and restart. "
-            "Downloads, settings, cookies and device files are kept."
-            % (latest, cur), parent=root):
-        return
+    latest = str(info.get("version") or info.get("latest") or "?")
     win = tk.Toplevel(root)
     win.title("Updating FTA")
     win.transient(root)
@@ -2090,8 +2249,12 @@ def _offer_update(root, res):
         except Exception:
             pass
         if not ok:
-            messagebox.showerror("FTA", "Couldn't install the update:\n%s" % val,
-                                 parent=root)
+            if rollback:
+                msg = ("Couldn't install v%s:\n\n%s\n\nYou can download it from "
+                       "the release page instead." % (latest, val))
+            else:
+                msg = "Couldn't install the update:\n%s" % val
+            messagebox.showerror("FTA", msg, parent=root)
             return
         try:
             updater.start_installer(val)
@@ -2099,13 +2262,184 @@ def _offer_update(root, res):
             messagebox.showerror("FTA", "Couldn't start the update installer:\n%s"
                                  % ex, parent=root)
             return
+        try:
+            config.save_settings({
+                "running_beta": bool(info.get("prerelease")),
+                "skipped_version": "",
+            })
+        except Exception:
+            pass
         app = getattr(root, "_fta_app", None)
         if app is not None and hasattr(app, "_exit_for_update"):
             root.after(100, app._exit_for_update)
         else:
             root.after(100, root.destroy)
 
-    _run_bg(win, lambda: updater.stage_update(res), done)
+    if rollback:
+        work = lambda: updater.stage_update(info, rollback=True)
+    else:
+        work = lambda: updater.stage_update(info)
+    _run_bg(win, work, done)
+
+
+def _offer_update(root, res, force=False):
+    """Offer one-click install of a newer release (portable zip builds)."""
+    from .. import updater
+    latest = str(res.get("latest") or "?")
+    cur = str(res.get("current") or "")
+    asset = updater.pick_update_asset(res)
+    if not updater.can_self_update() or asset is None or root is None:
+        msg = ("New FTA release available: v%s (you have %s)\n%s"
+               % (latest, cur, res.get("url") or ""))
+        if not updater.can_self_update():
+            msg += ("\n\nOne-click install works for the portable zip release; "
+                    "download the release zip to update this copy.")
+        elif asset is None:
+            msg += "\n\nThe release has no downloadable zip asset."
+        messagebox.showinfo("FTA", msg, parent=root)
+        return
+    beta = bool(res.get("prerelease"))
+    win = tk.Toplevel(root)
+    win.title("Beta" if beta else "FTA v%s" % latest)
+    win.transient(root)
+    try:
+        win.configure(bg=theme.col("bg"))
+    except Exception:
+        pass
+    ttk.Label(win, text="FTA v%s is out%s - you have v%s."
+              % (latest, " (a beta)" if beta else "", cur or VERSION),
+              font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(14, 6))
+    notes = tk.Text(win, width=80, height=14, wrap="word", relief="flat")
+    notes.insert("1.0", (res.get("notes") or "").replace("\r\n", "\n").strip()
+                 or "(no notes)")
+    notes.config(state="disabled")
+    notes.pack(fill="both", expand=True, padx=14, pady=4)
+    ttk.Label(win, wraplength=560, justify="left", text=(
+        "Update now downloads it, closes FTA, puts the new files in this folder "
+        "and starts it again. Your settings, cookies, device files, history and "
+        "downloads are kept.")).pack(anchor="w", padx=14, pady=6)
+    b = ttk.Frame(win)
+    b.pack(fill="x", padx=14, pady=(4, 14))
+    ttk.Button(b, text="Update now", style="Accent.TButton",
+               command=lambda: (win.destroy(),
+                                _install_app_update(root, res, rollback=False))).pack(side="left")
+
+    def open_page():
+        import webbrowser
+        url = str(res.get("url") or "")
+        if url:
+            webbrowser.open(url)
+    ttk.Button(b, text="Open the release page", command=open_page).pack(side="left", padx=6)
+    ttk.Button(b, text="Later", command=win.destroy).pack(side="right")
+    ttk.Button(b, text="Skip this version",
+               command=lambda: (_skip_update_version(latest), win.destroy())).pack(
+        side="right", padx=6)
+    return win
+
+
+def rollback_dialog(root, releases=None):
+    """'Install a different version': pick a stable release to install.
+    Releases below ROLLBACK_FLOOR are greyed out, the running version is
+    marked 'this one'; installing uses the same verified update path."""
+    if releases is not None:
+        return _show_rollback_dialog(root, releases)
+    from .. import updater
+
+    def done(ok, val):
+        if not ok:
+            messagebox.showerror(
+                "FTA", "Couldn't ask GitHub for the list of versions:\n\n%s" % val,
+                parent=root)
+            return
+        _show_rollback_dialog(root, val)
+    _run_bg(root, updater.rollback_releases, done)
+    return None
+
+
+def _show_rollback_dialog(root, releases):
+    from .. import updater
+    win = tk.Toplevel(root)
+    win.title("Install a different version")
+    win.transient(root)
+    try:
+        win.configure(bg=theme.col("bg"))
+    except Exception:
+        pass
+    ttk.Label(win, text="Choose a version to install",
+              font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(14, 4))
+    ttk.Label(win, wraplength=580, justify="left", text=(
+        "Your settings, queue, history and downloads are kept. A copy of your "
+        "settings is saved as settings.json.pre-rollback first. Versions before "
+        "v%s can't be installed this way."
+        % ".".join(str(x) for x in updater.ROLLBACK_FLOOR))).pack(
+        anchor="w", padx=14, pady=4)
+    by = {r["version"]: r for r in releases}
+    tv = ttk.Treeview(win, columns=("version", "what"), show="headings",
+                      selectmode="browse",
+                      height=min(12, max(3, len(releases))))
+    tv.heading("version", text="Version")
+    tv.heading("what", text="")
+    tv.column("version", width=130, anchor="w")
+    tv.column("what", width=400, anchor="w")
+    tv.tag_configure("off", foreground="#888")
+    for r in releases:
+        why = r.get("why") or ("this one" if r.get("current") else "")
+        tv.insert("", "end", iid=r["version"], values=("v" + r["version"], why),
+                  tags=() if r.get("selectable") else ("off",))
+    tv.pack(fill="both", expand=True, padx=14, pady=4)
+    note = tk.StringVar(value="")
+    ttk.Label(win, textvariable=note, foreground="#888").pack(anchor="w", padx=14)
+    b = ttk.Frame(win)
+    b.pack(fill="x", padx=14, pady=(4, 14))
+    install = ttk.Button(b, text="Install this version", state="disabled")
+
+    def picked(*_a):
+        sel = tv.selection()
+        row = by.get(sel[0]) if sel else None
+        ok = bool(row and row.get("selectable"))
+        install.configure(state="normal" if ok else "disabled")
+        if not row:
+            note.set("")
+        elif ok:
+            note.set("Install v%s - settings, queue, history and downloads are kept."
+                     % row["version"])
+        elif row.get("current"):
+            note.set("v%s is the version you're running already." % row["version"])
+        else:
+            note.set("v%s: %s" % (row["version"], row.get("why") or "can't be installed"))
+
+    def go():
+        sel = tv.selection()
+        row = by.get(sel[0]) if sel else None
+        if not row or not row.get("selectable"):
+            return
+        win.destroy()
+        _install_app_update(root, row, rollback=True)
+
+    install.configure(command=go)
+    tv.bind("<<TreeviewSelect>>", picked)
+    install.pack(side="left")
+    ttk.Button(b, text="Cancel", command=win.destroy).pack(side="right")
+    return win
+
+
+def install_check_dialog(root, log_fn=None):
+    """'Check the installation': look the install over and repair what's broken."""
+    from .. import updater
+    log = log_fn or config.log("selfcheck").info
+
+    def done(ok, val):
+        if not ok:
+            messagebox.showerror("FTA", "The install check couldn't finish:\n%s" % val,
+                                 parent=root)
+            return
+        if val:
+            messagebox.showinfo("FTA", "Install check finished:\n\n%s" % "\n".join(val),
+                                parent=root)
+        else:
+            messagebox.showinfo("FTA", "The installation looks complete (v%s)." % VERSION,
+                                parent=root)
+    _run_bg(root, lambda: updater.install_selfcheck(log=log), done)
 
 
 def maintenance_dialog(root, log_path=None, on_restored=None):

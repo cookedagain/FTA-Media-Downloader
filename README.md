@@ -148,15 +148,40 @@ window unless noted.
   `.m3u`/`.m3u8` playlists) onto the window, taskbar flash when downloads
   finish, start minimized, optional **system-tray mode** (closing the window
   hides FTA while downloads continue; a tray notification appears when the
-  queue finishes), and text-size scaling (85%-150%).
+  queue finishes), and text-size scaling (85%-150%). Option presets live in
+  the Advanced toolbar; the Queue has a Start later button, a Size estimate
+  column (`size_estimates`), and a When the queue is done choice (Sleep/
+  Hibernate or Shut down after a 60-second cancelable countdown, skipped
+  after failures or cancellations); FTA remembers the window, column,
+  library-sort and open-tab layout between runs and allows one copy per
+  folder (`.running` lock).
+- **Updates**: Help > Check for updates (beta channel optional under
+  `beta_updates`, skip a version with `skipped_version`), Help > Install a
+  different version... for stable releases (settings backed up to
+  `settings.json.pre-rollback`), Help > Check the installation to repair
+  corrupt state, 0-byte tool stubs, a stale `FTA.bat` or missing shipped
+  files from the release zip, plus weekly helper-tool update checks
+  (`tools_autoupdate`).
 
 ### Downloads
 
 - **Omnibox** accepts a single link, a list of links (one per line), or a
   title (which opens title search).
-- **1028 services** in the registry (`fta/data/services.json`; full list in
-  [`docs/SERVICES.md`](docs/SERVICES.md)) plus direct media URLs
-  (`.m3u8`, `.mpd`, `.mp4`, `.mp3`, ...).
+- **1028 curated services** in the registry (`fta/data/services.json`; full
+  list in [`docs/SERVICES.md`](docs/SERVICES.md)) plus a bundled generated
+  catalogue of every yt-dlp extractor (1,753 entries in
+  `fta/data/ytdlp_extractors.json`, shown as the `yt-dlp catalogue` source in
+  Services), and direct media URLs (`.m3u8`, `.mpd`, `.mp4`, `.mp3`, ...).
+  Curated services always win when both match a link; hosts discovered from a
+  successful yt-dlp extraction are remembered in `data/ytdlp_hosts.json`.
+- **Optional extra tools**: install Streamlink, Lux, ytarchive, aria2c and
+  Deno on demand from the Setup wizard, Advanced Settings, Tools > Install
+  optional extras or `fta update --extras` (SHA-256 verified where upstream
+  publishes checksums). Streamlink and Lux are extraction fallbacks after
+  yt-dlp, aria2c can download for yt-dlp, and Deno gives yt-dlp a JavaScript
+  runtime; `use_extras` can turn the fallbacks off. yt-dlp options such as
+  extractor args, impersonation, X-Forwarded-For, browser cookies and
+  downloader are configurable in Advanced Settings.
 - **Episode selection** for shows, seasons, playlists and channels: FTA asks
   which episodes to queue (Settings > Ask which episodes to queue). Whole
   seasons and playlists fan out into one queue item per episode.
@@ -250,10 +275,11 @@ window unless noted.
 - **Context menus** on Queue, Library and Services rows (open file/folder,
   copy source link, retry, cancel, remove; open service site, copy site link,
   copy service ID).
-- **Services tab** with region filter, debounced search, and a live health
-  check sweep that reports progress and can be stopped.
-- **Settings** grouped into Downloads, Quality and tracks, Library, Behavior
-  and Post-download command, with Restore defaults.
+- **Services tab** with region and source (curated / yt-dlp catalogue)
+  filters, debounced search, and a live health check sweep that reports
+  progress and can be stopped.
+- **Settings** grouped into Downloads, Quality and tracks, Library, yt-dlp and
+  extra tools, Behavior and Post-download command, with Restore defaults.
 - **Tools menu**: in Simple mode, everyday items (Settings, Find a show or
   movie, download folder, desktop shortcut) with an **Advanced tools** submenu
   for cookies, device file, content keys, relays, watchlists, subscriptions,
@@ -278,7 +304,8 @@ All preferences live in `config/settings.json` and are editable from
 | Downloads | download folder, parallel downloads, appearance (dark/light/system), bandwidth limit (KB/s), auto-retry failed items |
 | Quality and tracks | quality cap, container, audio format, audio track, audio language, subtitle mode, threads, subtitle languages |
 | Library | folder layout, episode naming, NFO, sidecar, metadata, archive mode |
-| Behavior | audio only, watch clipboard, system tray, free relays, notification sound, taskbar flash, keep awake, update check, off-peak taping hour, idle auto-check interval, episode picker, simple mode, start minimized, text size |
+| yt-dlp and extra tools | impersonate client, X-Forwarded-For, downloader (`aria2c`), extractor args, explicit cookies-from-browser, Install optional extras (Streamlink, Lux, ytarchive, aria2c, Deno) with live status |
+| Behavior | audio only, watch clipboard, system tray, free relays, notification sound, taskbar flash, keep awake, update check, beta updates, size estimates, weekly tool auto-update, use optional extra tools, When the queue is done (Nothing/Sleep/Shut down), off-peak taping hour, idle auto-check interval, episode picker, simple mode, start minimized, text size |
 | Post-download command | optional command run per file with `{file}`, `{title}`, `{service}` placeholders |
 
 The default Settings dialog is a compact simple view (save folder, quality,
@@ -298,7 +325,7 @@ get <url> [--json] [--out DIR] [--audio] [--duration N] [--archive] [--hook CMD]
     [--audio-codec auto|ec-3|ac-3|aac|opus] [--audio-lang LANG]
     [--subs embed|srt|none] [--sub-langs LANGS] [--threads N] [--rate-limit KBPS]
 batch <file> [same download flags as get] [--skip-existing] [--dry-run] [--jobs N]
-services [--region R] [--status S] [--search TEXT] [--check] [--json]
+services [--region R] [--status S] [--search TEXT] [--origin curated|yt-dlp] [--check] [--json]
 find <title> [--region R] [--json]
 history [query] [--limit N] [--json] [--csv FILE] [--stats] [--ok | --failed]
     [--service SVC] [--since WHEN] [--days N]
@@ -322,7 +349,7 @@ relay add|list|check|remove|route|free|speed|bench|best ...
 backup [--out FILE] | restore <file> [--dry-run]
 log export [FILE] | tail [-n N] [--redact]
 settings list [--json] | get KEY | set KEY VALUE
-update [--force] [--check] [--install]
+update [--force] [--check] [--install] [--rollback VERSION] [--beta] [--self-check] [--tools] [--extras]
 doctor [--json]
 completion bash | powershell
 ```
@@ -334,13 +361,18 @@ saved settings. `get --json`, `probe --json`, `find --json`, `history --json` (o
 commands print machine-readable output for scripts. `batch --jobs N` downloads
 up to N URLs in parallel; `batch --dry-run` previews a list and what
 `--skip-existing` would skip. `services --search TEXT` filters the registry
-by name, id, host, category or access. `fta completion bash` and
+by name, id, host, category, access or note; `--origin curated|yt-dlp` limits
+it to curated services or the generated yt-dlp catalogue. `fta completion bash` and
 `fta completion powershell` print completion scripts to load in your profile;
 `fta log tail` shows the end of the app log (`--redact` masks tokens and
 usernames). `fta settings list|get|set` reads or updates saved settings from
 the command line. `fta update --install` checks for a newer portable release,
 downloads and verifies it, and installs it (restarting FTA after the command
-exits).
+exits); `--rollback VERSION` installs a different stable release,
+`--beta` includes pre-releases, `--self-check` repairs the installation,
+`--tools` checks the helper tools for newer builds and `--extras` installs the
+optional helper tools (Streamlink, Lux, ytarchive, aria2c, Deno). `fta settings set`
+validates `when_done`, `presets` and `layout` values.
 
 ## Files and configuration
 
@@ -360,6 +392,7 @@ config/recordings.json          DVR schedule
 data/history.jsonl              download history
 data/keys.json                  cached content keys
 data/service_status.json        health sweep results
+data/ytdlp_hosts.json           hosts learned from yt-dlp extractions
 downloads/                      default download folder
 logs/fta.log                    application log (rotates at 2 MB)
 ```
@@ -370,7 +403,9 @@ logs/fta.log                    application log (rotates at 2 MB)
   tools on first run and needs an internet connection for that. Run the
   **Setup wizard...** from Tools; if the download is blocked, check
   `logs/fta.log`. `Help > App checkup` or `fta doctor` shows which tools are
-  installed (`MISSING` means not fetched yet).
+  installed (`MISSING` means not fetched yet) and which optional extras are
+  present; install extras from the Setup wizard, Advanced Settings or
+  `fta update --extras`.
 - **A service will not resolve**: click the service tile on Home and use the
   guided sign-in helper (or `Tools > Advanced tools > Import cookies...`) if
   it needs a sign-in, and set a region relay (Advanced

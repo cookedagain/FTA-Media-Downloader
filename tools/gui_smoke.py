@@ -190,6 +190,11 @@ def main():
     root.update()
     dialogs.shortcuts_dialog(root)
     root.update()
+    dialogs._show_rollback_dialog(root, [
+        {"version": "1.2.0", "selectable": True, "why": "", "current": False},
+        {"version": "1.1.4", "selectable": False, "why": "this one", "current": True},
+    ])
+    root.update()
     # themes: dark default, switch to light (applies to open widgets), back
     from fta.gui import theme as _theme
     app.apply_theme("light")

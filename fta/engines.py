@@ -43,12 +43,67 @@ def safe_stem(text: str) -> str:
 def find_tool(name: str):
     """Locate a helper binary: bundled bin/ first, then PATH."""
     exe = name if name.lower().endswith(".exe") else name + ".exe"
+    stem = name[:-4] if name.lower().endswith(".exe") else name
     b = config.bin_dir()
-    for pat in (exe, name):
+    for pat in (exe, name, "%s/%s" % (stem, exe),
+                "%s/bin/%s" % (stem, exe)):
         p = b / pat
         if p.is_file():
             return str(p)
     return shutil.which(name)
+
+
+def optional_tool(name: str):
+    """Path to an optional helper tool, or None.
+
+    Verifies the returned file's basename so mocked find_tool() results (e.g.
+    a patched ffmpeg path for every lookup) are never mistaken for extras."""
+    p = find_tool(name)
+    if not p:
+        return None
+    try:
+        base = Path(str(p)).stem.lower()
+    except Exception:
+        return None
+    want = name.lower()
+    if want.endswith(".exe"):
+        want = want[:-4]
+    return p if base == want else None
+
+
+def _ytdlp_common_args(settings=None, allow_deno=True):
+    """Arguments shared by yt-dlp extract/playlist/download commands."""
+    cfg = settings if settings is not None else config.settings()
+    args = []
+    try:
+        pdir = config.data_dir() / "ytdlp-plugins"
+        if pdir.is_dir():
+            args += ["--plugin-dirs", str(pdir)]
+    except Exception:
+        pass
+    ext = str(cfg.get("ytdlp_extractor_args") or "").strip()
+    if ext:
+        for part in re.split(r"[;\n]+", ext):
+            part = part.strip()
+            if part:
+                args += ["--extractor-args", part]
+    imp = str(cfg.get("ytdlp_impersonate") or "").strip()
+    if imp:
+        args += ["--impersonate", imp]
+    xff = str(cfg.get("ytdlp_xff") or "").strip()
+    if xff:
+        args += ["--xff", xff]
+    if allow_deno and bool(cfg.get("use_extras", True)):
+        deno = optional_tool("deno")
+        if deno:
+            args += ["--js-runtimes", "deno:%s" % deno]
+    return args
+
+
+def _ytdlp_browser_args(settings=None):
+    cfg = settings if settings is not None else config.settings()
+    browser = str(cfg.get("ytdlp_cookies_from_browser") or "").strip()
+    return ["--cookies-from-browser", browser] if browser else []
 
 
 def ytdlp_path():
@@ -231,6 +286,8 @@ def parse_ytdlp_info(info: dict, page_url: str = "") -> MediaPlan:
         streams.append(StreamVariant(
             url=url, kind=kind, quality=str(quality),
             drm="widevine" if has_drm else "",
+            pssh=str(f.get("pssh") or info.get("pssh") or ""),
+            kid=str(f.get("kid") or info.get("kid") or ""),
             source="yt-dlp",
             note=str(f.get("format_id") or ""),
             headers={"Referer": page_url} if page_url else {},
@@ -293,6 +350,30 @@ def _json_from_output(text: str):
     raise ValueError("no JSON object in output")
 
 
+def _json_value_from_output(text: str):
+    """First JSON object or array in tool stdout (tolerates diagnostic noise)."""
+    dec = json.JSONDecoder()
+    text = text or ""
+    for i, ch in enumerate(text):
+        if ch not in "[{":
+            continue
+        try:
+            obj, _end = dec.raw_decode(text, i)
+        except ValueError:
+            continue
+        if isinstance(obj, (dict, list)):
+            return obj
+    raise ValueError("no JSON in output")
+
+
+def _tool_error_line(text: str, fallback: str) -> str:
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if "error" in low or "no playable" in low or "failed" in low:
+            return line.strip()[:300]
+    return fallback
+
+
 def _safe_engine_creds(proxy, cookie_file, headers, log=None):
     """Keep login cookies and auth headers off untrusted relays.
 
@@ -323,8 +404,12 @@ def ytdlp_extract(url: str, cookie_file=None, timeout=90, log=None, proxy=None) 
     if proxy is None:
         proxy = _relay_proxy(url)
     cookie_file, _ = _safe_engine_creds(proxy, cookie_file, None, log)
+    cfg = config.settings()
     cmd = [exe, "--ignore-config", "--no-warnings", "--no-playlist", "--dump-single-json",
-           "--skip-download", "--socket-timeout", "20", "--retries", "1"]
+           "--skip-download", "--socket-timeout", "20", "--retries", "1",
+           "--allow-unplayable-formats"]
+    cmd += _ytdlp_common_args(cfg)
+    cmd += _ytdlp_browser_args(cfg)
     if cookie_file:
         cmd += ["--cookies", str(cookie_file)]
     if proxy:
@@ -415,8 +500,11 @@ def ytdlp_playlist_entries(url: str, cookie_file=None, proxy=None, timeout=90,
     if proxy is None:
         proxy = _relay_proxy(url)
     cookie_file, _ = _safe_engine_creds(proxy, cookie_file, None, log)
+    cfg = config.settings()
     cmd = [exe, "--ignore-config", "--no-warnings", "--yes-playlist", "--flat-playlist",
            "--dump-single-json", "--skip-download", "--socket-timeout", "20", "--retries", "1"]
+    cmd += _ytdlp_common_args(cfg)
+    cmd += _ytdlp_browser_args(cfg)
     if cookie_file:
         cmd += ["--cookies", str(cookie_file)]
     if proxy:
@@ -477,6 +565,7 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
     if proxy is None:
         proxy = _relay_proxy(url)
     cookie_file, headers = _safe_engine_creds(proxy, cookie_file, headers, log)
+    cfg = config.settings()
     cmd = [exe, "--ignore-config", "--newline", "--no-warnings", "--no-playlist",
            "--ignore-errors",
            "-o", str(outdir / name), "--print", "after_move:filepath"]
@@ -484,6 +573,13 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
     if ffb:
         # don't depend on PATH: point yt-dlp at our bundled ffmpeg directly
         cmd += ["--ffmpeg-location", ffb]
+    cmd += _ytdlp_common_args(cfg)
+    cmd += _ytdlp_browser_args(cfg)
+    downloader = str(cfg.get("ytdlp_downloader") or "").strip().lower()
+    if downloader == "aria2c" and not duration and bool(cfg.get("use_extras", True)):
+        aria = optional_tool("aria2c")
+        if aria:
+            cmd += ["--downloader", aria]
     if fmt:
         cmd += ["-f", fmt]
     if container in ("mp4", "mkv"):
@@ -640,6 +736,208 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
 
 def outdir_str(outdir: Path) -> str:
     return str(Path(outdir).resolve())
+
+
+# ---------- Streamlink / Lux extraction fallbacks --------------------------
+
+_STREAM_TYPE_KIND = {
+    "hls": "hls", "hlsvariant": "hls", "dash": "dash", "http": "mp4",
+    "rtmp": "page", "rtmpe": "page", "rtsp": "page", "mms": "page",
+    "akamaihd": "hls",
+}
+
+
+def parse_streamlink_info(obj, page_url: str = "") -> MediaPlan:
+    """Turn Streamlink's `--json` stream description into a MediaPlan."""
+    if isinstance(obj, list):
+        obj = next((x for x in obj if isinstance(x, dict)), {})
+    if not isinstance(obj, dict):
+        obj = {}
+
+    def _variant(d, quality=""):
+        if not isinstance(d, dict):
+            return None
+        u = str(d.get("url") or "")
+        if not u:
+            return None
+        typ = str(d.get("type") or "").strip().lower()
+        kind = _STREAM_TYPE_KIND.get(typ, "")
+        if not kind:
+            low = u.lower()
+            kind = "hls" if ".m3u8" in low else (
+                "dash" if ".mpd" in low else "mp4")
+        headers = {}
+        raw_h = d.get("headers")
+        if isinstance(raw_h, dict):
+            headers = {str(k): str(v) for k, v in raw_h.items()
+                       if k and v is not None}
+        elif isinstance(raw_h, list):
+            for item in raw_h:
+                if isinstance(item, str) and ":" in item:
+                    k, v = item.split(":", 1)
+                    headers[k.strip()] = v.strip()
+        if page_url:
+            headers.setdefault("Referer", page_url)
+        return StreamVariant(
+            url=u, kind=kind,
+            quality=str(d.get("quality") or quality or "best"),
+            headers=headers, source="streamlink", note=typ)
+
+    streams = []
+    direct = _variant(obj)
+    if direct is not None:
+        streams.append(direct)
+    else:
+        mapping = (obj.get("streams")
+                   if isinstance(obj.get("streams"), dict) else obj)
+        for name, val in mapping.items():
+            if isinstance(val, dict) and val.get("url"):
+                v = _variant(val, str(name))
+                if v is not None:
+                    streams.append(v)
+    meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+    title = str(meta.get("title") or obj.get("title")
+                or obj.get("id") or "").strip()
+    return MediaPlan(
+        title=title, page_url=page_url, streams=streams,
+        engine="streamlink",
+        extra={"streamlink_url": page_url})
+
+
+def streamlink_extract(url: str, cookie_file=None, timeout=90, log=None,
+                       proxy=None) -> MediaPlan:
+    exe = optional_tool("streamlink")
+    if not exe:
+        raise ResolveError("Streamlink is not installed")
+    if proxy is None:
+        proxy = _relay_proxy(url)
+    cookie_file, _ = _safe_engine_creds(proxy, cookie_file, None, log)
+    cmd = [exe, "--json", "--loglevel", "error"]
+    if cookie_file:
+        cmd += ["--http-cookies-file", str(cookie_file)]
+    if proxy:
+        cmd += ["--http-proxy", proxy]
+    cmd += [url, "best"]
+    if log:
+        log.info("asking Streamlink about %s" % url)
+    p = _run(cmd)
+    try:
+        try:
+            out, _ = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(p)
+            raise ResolveError("Streamlink timed out reading the page")
+    finally:
+        _unregister(p)
+    if p.returncode != 0:
+        raise ResolveError(_tool_error_line(
+            out, "Streamlink could not read this link"))
+    try:
+        obj = _json_value_from_output(out)
+    except ValueError as ex:
+        raise ResolveError("Streamlink returned unexpected output: %s" % ex)
+    plan = parse_streamlink_info(obj, page_url=url)
+    if not plan.streams:
+        raise ResolveError("Streamlink found no playable streams")
+    return plan
+
+
+def parse_lux_info(data, page_url: str = "") -> MediaPlan:
+    """Turn Lux's `-i -j` JSON output into a MediaPlan."""
+    items = data if isinstance(data, list) else [data]
+    picked = None
+    for it in items:
+        if isinstance(it, dict) and it.get("streams"):
+            picked = it
+            break
+    if picked is None:
+        picked = next((it for it in items if isinstance(it, dict)), None)
+    if picked is None:
+        raise ValueError("no Lux data in output")
+    smap = picked.get("streams")
+    streams = []
+    if isinstance(smap, dict):
+        for sid, st in smap.items():
+            if not isinstance(st, dict):
+                continue
+            parts = st.get("parts")
+            if not isinstance(parts, list) or not parts:
+                continue
+            first = parts[0] if isinstance(parts[0], dict) else {}
+            u = str(first.get("url") or "")
+            if not u:
+                continue
+            ext = str(st.get("ext") or first.get("ext") or "").lower()
+            low = u.lower()
+            kind = "hls" if ("m3u8" in low or ext == "m3u8") else (
+                "dash" if ("mpd" in low or ext == "mpd") else "mp4")
+            headers = {"Referer": page_url} if page_url else {}
+            note = str(sid)
+            if len(parts) > 1:
+                note += " (%d parts)" % len(parts)
+            streams.append(StreamVariant(
+                url=u, kind=kind,
+                quality=str(st.get("quality") or sid),
+                headers=headers, source="lux", note=note))
+    title = str(picked.get("title") or picked.get("site") or "").strip()
+    if not streams and picked.get("err"):
+        raise ResolveError(str(picked.get("err"))[:300])
+    return MediaPlan(
+        title=title, page_url=page_url, streams=streams,
+        engine="lux",
+        extra={"lux_url": page_url,
+               "lux_site": str(picked.get("site") or "")})
+
+
+def lux_extract(url: str, cookie_file=None, timeout=90, log=None,
+                proxy=None) -> MediaPlan:
+    exe = optional_tool("lux")
+    if not exe:
+        raise ResolveError("Lux is not installed")
+    if proxy is None:
+        proxy = _relay_proxy(url)
+    cookie_file, _ = _safe_engine_creds(proxy, cookie_file, None, log)
+    cmd = [exe, "-i", "-j"]
+    if cookie_file:
+        try:
+            from . import net
+            cookie_hdr = net.netscape_cookie_header(cookie_file, url)
+        except Exception:
+            cookie_hdr = ""
+        if cookie_hdr:
+            if cookie_hdr.lower().startswith("cookie:"):
+                cookie_hdr = cookie_hdr.split(":", 1)[1].strip()
+            cmd += ["-c", cookie_hdr]
+    env = None
+    if proxy:
+        env = {"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy,
+               "http_proxy": proxy, "https_proxy": proxy}
+    cmd += [url]
+    if log:
+        log.info("asking Lux about %s" % url)
+    p = _run(cmd, env=env)
+    try:
+        try:
+            out, _ = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(p)
+            raise ResolveError("Lux timed out reading the page")
+    finally:
+        _unregister(p)
+    if p.returncode != 0:
+        raise ResolveError(_tool_error_line(
+            out, "Lux could not read this link"))
+    try:
+        obj = _json_value_from_output(out)
+    except ValueError as ex:
+        raise ResolveError("Lux returned unexpected output: %s" % ex)
+    try:
+        plan = parse_lux_info(obj, page_url=url)
+    except ValueError as ex:
+        raise ResolveError("Lux returned unexpected output: %s" % ex)
+    if not plan.streams:
+        raise ResolveError("Lux found no playable streams")
+    return plan
 
 
 # ---------- N_m3u8DL-RE ----------------------------------------------------

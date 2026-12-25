@@ -8,18 +8,23 @@ One window:
 """
 from __future__ import annotations
 
+import json
 import os
 import queue as qmod
+import re
 import subprocess
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from .. import VERSION, config, pipeline, registry
+from .. import VERSION, config, pipeline, registry, sizes as sizes_mod
 from ..queue import DownloadQueue
 from . import dnd, simple, theme
+
+PRESET_ACTIONS = config.PRESET_ACTIONS
+WHEN_DONE_SECONDS = 60
 
 # 64x64 app icon (blue border, 'FTA' on dark) - embedded so no extra ship file
 _ICON_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAhklEQVR42u3auwmAMBQF0MwgWDmUEzqfjZ0DaKsW8hIkGjlwu3x4p7lFSBqnremknwC6fmguAAAAAAAAAAAAAAAAZ8C8rPEcrys+eEl8JwAAQABQXBFPTXyzCgAAkN9CFQDxAQAAANQoAAAAAADA1wCeFgEAAAAAAAAAAAAAACoD/F5/DbADOKB8ePKjqO8AAAAASUVORK5CYII=")
@@ -58,6 +63,20 @@ class FtaApp:
         except Exception:
             pass
         self.smoke = smoke
+        self._lock_held = False
+        self._preset_current = ""
+        self._size_started = False
+        if not smoke:
+            from .. import lock as lock_mod
+            try:
+                held = lock_mod.acquire(
+                    config.install_dir(),
+                    log=lambda msg: config.log("app").warn(msg))
+            except Exception:
+                held = True
+            if not held:
+                raise RuntimeError("FTA is already running from this folder.")
+            self._lock_held = True
         self.events = qmod.Queue()
         self._ui_q = qmod.Queue()
         self._lib_rows = {}
@@ -94,6 +113,7 @@ class FtaApp:
         self._build_menu()
         self._bind_shortcuts()
         self._apply_mode()
+        self._install_layout()
         self._refresh_title()
         root.protocol("WM_DELETE_WINDOW", self._close)
         root.after(120, self._drain)
@@ -107,6 +127,8 @@ class FtaApp:
         self._apply_tray_mode()
         self._setup_drag_drop()
         if not self.smoke:
+            self._startup_maintenance()
+            root.after(30000, self._auto_tool_update)
             root.after(350, self._maybe_onboard)
         try:
             self.url_entry.focus_set()
@@ -400,6 +422,15 @@ class FtaApp:
                                         variable=self.clip_var,
                                         command=self._toggle_clip)
         self.clip_chk.pack(side="left", padx=(6, 0))
+        ttk.Label(self.adv_bar, text="Preset", style="Muted.TLabel").pack(
+            side="left", padx=(10, 0))
+        self._preset_sel = tk.StringVar(value="")
+        self.cb_presets = ttk.Combobox(self.adv_bar, textvariable=self._preset_sel,
+                                       state="readonly", width=20,
+                                       values=self._preset_values())
+        self.cb_presets.pack(side="left", padx=(4, 0))
+        self.cb_presets.bind("<<ComboboxSelected>>",
+                             lambda e: self._presets_picked())
         self.dest_lbl = ttk.Label(self.root, text="", style="Muted.TLabel", padding=(20, 0))
         self.dest_lbl.pack(fill="x")
         self._refresh_dest()
@@ -446,10 +477,11 @@ class FtaApp:
         qwrap = ttk.Frame(qf)
         self._qwrap = qwrap
         qwrap.pack(fill="both", expand=True)
-        cols = ("title", "service", "status", "progress", "error")
+        cols = ("title", "service", "size", "status", "progress", "error")
         self.tree = ttk.Treeview(qwrap, columns=cols, show="headings",
                                  selectmode="extended")
         for c, w, t in (("title", 360, "Title"), ("service", 130, "Service"),
+                        ("size", 80, "Size"),
                         ("status", 110, "Status"), ("progress", 80, "Progress"),
                         ("error", 300, "Message")):
             self.tree.heading(c, text=t, anchor="w")
@@ -475,6 +507,8 @@ class FtaApp:
         qbtns.pack(fill="x")
         self.btn_pause = ttk.Button(qbtns, text="Pause queue", command=self.on_toggle_pause)
         self.btn_pause.pack(side="left", padx=(0, 6))
+        self.b_later = ttk.Button(qbtns, text="Start later", command=self._later_button)
+        self.b_later.pack(side="left", padx=(0, 6))
         self.btn_clear = ttk.Button(qbtns, text="Clear finished", command=self.on_clear)
         self.btn_clear.pack(side="left")
         ttk.Button(qbtns, text="Cancel selected", command=self.on_cancel_sel).pack(side="left", padx=(6, 0))
@@ -557,6 +591,12 @@ class FtaApp:
         self.region_box["values"] = regions
         self.region_box.pack(side="left")
         self.region_box.bind("<<ComboboxSelected>>", lambda e: self._fill_services())
+        self.origin_var = tk.StringVar(value="All sources")
+        self.origin_box = ttk.Combobox(filt, textvariable=self.origin_var, state="readonly",
+                                       width=16)
+        self.origin_box["values"] = ["All sources", "Curated", "yt-dlp catalogue"]
+        self.origin_box.pack(side="left", padx=(6, 0))
+        self.origin_box.bind("<<ComboboxSelected>>", lambda e: self._fill_services())
         self.search_var = tk.StringVar()
         self.svc_search = ttk.Entry(filt, textvariable=self.search_var, width=30)
         ttk.Label(filt, text="Search", style="Muted.TLabel").pack(side="left")
@@ -1066,9 +1106,11 @@ class FtaApp:
                         from .. import updater
                         res = updater.check()
                         if res.get("ok") and res.get("update_available"):
-                            self._ui_call(
-                                lambda ver=res["latest"]:
-                                self._note_update_available(ver))
+                            skipped = str(config.settings().get("skipped_version") or "")
+                            if str(res.get("latest") or "") != skipped:
+                                self._ui_call(
+                                    lambda ver=res["latest"]:
+                                    self._note_update_available(ver))
                     except Exception:
                         pass
                 threading.Thread(target=check_upd, daemon=True).start()
@@ -1123,10 +1165,10 @@ class FtaApp:
                 self.status_lbl.configure(text="stopping sweep...")
             return
         reg = self.region_var.get()
+        origin = self._origin_filter()
         q = self.search_var.get().strip().lower()
         targets = [s for s in registry.all_services()
-                   if (reg == "All regions" or reg in s.regions)
-                   and (not q or q in s.name.lower() or q in s.id)]
+                   if self._svc_matches(s, reg, origin, q)]
         self._checking = True
         stop = threading.Event()
         self._svc_stop = stop
@@ -1189,11 +1231,22 @@ class FtaApp:
             menu.add_command(label="Restore settings backup...", command=self.on_restore)
             menu.add_command(label="Export redacted log...", command=self.on_export_log)
             menu.add_separator()
+            menu.add_command(label="Update helper tools now",
+                             command=self.on_update_tools)
+            menu.add_command(label="Install optional extras (Streamlink, Lux, "
+                                  "ytarchive, aria2c, Deno)...",
+                             command=self.on_install_extras)
             menu.add_command(label="Open config folder", command=self.on_open_config)
+
+        def add_presets_menu(menu):
+            pm = tk.Menu(menu, tearoff=0)
+            self._fill_presets_menu(pm)
+            menu.add_cascade(label="Presets", menu=pm)
 
         if simple_on:
             tools.add_command(label="Settings...", command=self.on_settings)
             tools.add_command(label="Setup wizard...", command=self.on_setup_wizard)
+            add_presets_menu(tools)
             tools.add_command(label="Find a show or movie...", command=self.on_discover)
             tools.add_command(label="Choose download folder...", command=self.on_pick_dir)
             tools.add_command(label="Open downloads folder", command=self.on_open_dl)
@@ -1208,6 +1261,7 @@ class FtaApp:
         else:
             tools.add_command(label="Settings...", command=self.on_settings)
             tools.add_command(label="Setup wizard...", command=self.on_setup_wizard)
+            add_presets_menu(tools)
             tools.add_separator()
             add_advanced_items(tools)
             tools.add_separator()
@@ -1222,6 +1276,10 @@ class FtaApp:
         helpm = tk.Menu(menubar, tearoff=0)
         helpm.add_command(label="App checkup", command=self.on_checkup)
         helpm.add_command(label="Check for updates", command=self.on_check_updates)
+        helpm.add_command(label="Install a different version...",
+                          command=self.on_install_older)
+        helpm.add_command(label="Check the installation",
+                          command=self.on_install_check)
         helpm.add_separator()
         helpm.add_command(label="Keyboard shortcuts", accelerator="F1",
                           command=self.on_shortcuts)
@@ -1329,6 +1387,11 @@ class FtaApp:
         self._refresh_tiles()
         self._fill_recent()
         self._apply_tray_mode(cfg)
+        try:
+            if hasattr(self, "cb_presets"):
+                self.cb_presets.configure(values=self._preset_values())
+        except Exception:
+            pass
         self.status_lbl.configure(text="settings saved")
 
     def on_cookies(self):
@@ -1599,6 +1662,8 @@ class FtaApp:
 
     def on_toggle_pause(self):
         if self.q.is_paused():
+            if getattr(self, "_timed_start_after", None):
+                self._timed_start_cancel(silent=True)
             self.q.resume()
             self.btn_pause.configure(text="Pause queue")
             self.status_lbl.configure(text="queue resumed")
@@ -1634,7 +1699,7 @@ class FtaApp:
             except tk.TclError:
                 pass
         self._apply_queue_filter()
-        self.count_lbl.configure(text="%d active / %d total" % (self.q.active_count(), len(self._items)))
+        self._refresh_counts()
 
     def _fill_log(self):
         text = config.tail_text(config.logs_dir() / "fta.log", max_bytes=200_000)
@@ -1906,7 +1971,7 @@ class FtaApp:
                 except Exception:
                     pass
             vals = (item.title or item.url, item.service_name or item.service or "",
-                    status, prog, err)
+                    getattr(item, "size", "") or "", status, prog, err)
             tag = "active" if status in ("resolving", "downloading") else (
                 status if status in STATUS_COLOR else "")
             if iid in self._q_all_order:
@@ -1915,6 +1980,8 @@ class FtaApp:
                 self.tree.insert("", "end", iid=iid, values=vals, tags=(tag,))
                 self._q_all_order.append(iid)
             self._apply_queue_filter()
+            if kind == "add":
+                self._size_soon(iid)
             if kind == "done" and item.status == "done":
                 self._fill_library()
                 self._notify_done()
@@ -1931,10 +1998,10 @@ class FtaApp:
                 except Exception:
                     pass
         if kind in ("add", "update", "done", "remove"):
-            n = self.q.active_count()
-            total = len(self._items)
-            self.count_lbl.configure(text="%d active / %d total" % (n, total))
+            self._refresh_counts()
             self._refresh_title()
+        if kind == "done" and self.q.active_count() == 0:
+            self._maybe_when_done()
 
     def _notify_done(self):
         """One sound when the queue drains (not a beep per episode)."""
@@ -2034,19 +2101,51 @@ class FtaApp:
         self._search_after = None
         self._fill_services()
 
+    def _origin_filter(self):
+        label = self.origin_var.get() if hasattr(self, "origin_var") else "All sources"
+        if label == "Curated":
+            return "curated"
+        if label == "yt-dlp catalogue":
+            return "yt-dlp"
+        return ""
+
+    def _svc_matches(self, s, reg, origin, q):
+        if reg != "All regions" and reg not in s.regions:
+            return False
+        org = getattr(s, "origin", "curated")
+        if origin and org != origin:
+            return False
+        if q:
+            hay = " ".join((
+                str(s.name or ""), str(s.id or ""), str(s.note or ""),
+                str(org), " ".join(str(h) for h in (getattr(s, "hosts", None) or [])),
+            )).lower()
+            if q not in hay:
+                return False
+        return True
+
     def _fill_services(self):
         for iid in self.svc_tree.get_children():
             self.svc_tree.delete(iid)
         reg = self.region_var.get()
+        origin = self._origin_filter()
         q = self.search_var.get().strip().lower()
         n = 0
-        for s in sorted(registry.all_services(), key=lambda x: (x.regions[0] if x.regions else "", x.name.lower())):
-            if reg != "All regions" and reg not in s.regions:
+        n_cur = 0
+        n_cat = 0
+        for s in sorted(registry.all_services(), key=lambda x: (
+                x.regions[0] if x.regions else "", x.name.lower())):
+            if not self._svc_matches(s, reg, origin, q):
                 continue
-            if q and q not in s.name.lower() and q not in s.id:
-                continue
-            path = "Preview layer" if s.access == "preview" else (
-                "Resolver" if s.resolver else ("yt-dlp" if s.engine in ("auto", "yt-dlp") else s.engine))
+            is_cat = getattr(s, "origin", "curated") == "yt-dlp"
+            if is_cat:
+                path = "yt-dlp catalogue"
+                n_cat += 1
+            else:
+                path = "Preview layer" if s.access == "preview" else (
+                    "Resolver" if s.resolver else (
+                        "yt-dlp" if s.engine in ("auto", "yt-dlp") else s.engine))
+                n_cur += 1
             self.svc_tree.insert("", "end", iid=s.id, values=(
                 s.name, ",".join(s.regions), s.category,
                 ACCESS_LABEL.get(s.access, s.access),
@@ -2054,7 +2153,8 @@ class FtaApp:
                 path),
                 tags=(s.access, "odd") if n % 2 else (s.access,))
             n += 1
-        self.svc_lbl.configure(text="%d shown" % n)
+        self.svc_lbl.configure(
+            text="%d shown (%d curated, %d yt-dlp)" % (n, n_cur, n_cat))
 
     def _clear_svc_search(self, _e=None):
         self.search_var.set("")
@@ -2105,6 +2205,734 @@ class FtaApp:
                 menu.tk_popup(event.x_root, event.y_root)
             finally:
                 menu.grab_release()
+
+    # ---------- startup maintenance ----------
+    def _startup_maintenance(self):
+        try:
+            from .. import updater
+            updater.restore_rollback_settings(log=self.log.info)
+            updater.finish_pending_update(log=self.log.info)
+            if updater._install_check_due():
+                self.log.info("Checking the installation (first run of v%s) ..." % VERSION)
+
+                def job():
+                    try:
+                        updater.install_selfcheck(log=self.log.info)
+                    except Exception as ex:
+                        self.log.warn("The install check couldn't finish: %s" % ex)
+                threading.Thread(target=job, name="fta-install-check",
+                                 daemon=True).start()
+        except Exception:
+            pass
+
+    # ---------- remember the layout ----------
+    def _layout_tables(self):
+        return (("queue", getattr(self, "tree", None)),
+                ("library", getattr(self, "lib", None)))
+
+    def _install_layout(self):
+        self._restore_layout()
+
+    def _remember_layout(self):
+        got = {}
+        try:
+            if self.root.winfo_width() > 1:
+                got["win"] = "%dx%d+%d+%d" % (
+                    self.root.winfo_width(), self.root.winfo_height(),
+                    self.root.winfo_x(), self.root.winfo_y())
+        except Exception:
+            pass
+        cols = {}
+        for name, tree in self._layout_tables():
+            if tree is None:
+                continue
+            try:
+                cols[name] = {cid: int(tree.column(cid, "width"))
+                              for cid in tree["columns"]}
+            except Exception:
+                pass
+        if cols:
+            got["cols"] = cols
+        sort = {}
+        try:
+            lib_sort = getattr(self, "_lib_sort", None)
+            if lib_sort:
+                sort["library"] = [str(lib_sort[0]), bool(lib_sort[1])]
+        except Exception:
+            pass
+        if sort:
+            got["sort"] = sort
+        try:
+            got["tab"] = int(self.nb.index(self.nb.select()))
+        except Exception:
+            pass
+        old = config.layout_from_settings()
+        old.update(got)
+        cfg = {"layout": json.dumps(old)}
+        try:
+            if isinstance(got.get("win"), str):
+                cfg["window_geometry"] = got["win"]
+        except Exception:
+            pass
+        try:
+            config.save_settings(cfg)
+        except Exception:
+            pass
+        return old
+
+    def _restore_layout(self):
+        got = config.layout_from_settings()
+        if not got:
+            return
+        win = got.get("win")
+        if isinstance(win, str) and win:
+            m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", win)
+            if m:
+                w, h, x, y = (int(g) for g in m.groups())
+                try:
+                    sw = self.root.winfo_screenwidth()
+                    sh = self.root.winfo_screenheight()
+                except Exception:
+                    sw, sh = 1920, 1080
+                w = max(1, min(w, sw))
+                h = max(1, min(h, sh))
+                x = min(max(x, 100 - w), sw - 100)
+                y = min(max(y, 0), sh - 100)
+                try:
+                    self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
+                except Exception:
+                    pass
+        cols = got.get("cols")
+        if isinstance(cols, dict):
+            for name, tree in self._layout_tables():
+                widths = cols.get(name)
+                if not isinstance(widths, dict) or tree is None:
+                    continue
+                for cid, wd in widths.items():
+                    try:
+                        tree.column(cid, width=int(wd))
+                    except Exception:
+                        pass
+        sort = got.get("sort")
+        if isinstance(sort, dict):
+            sp = sort.get("library")
+            try:
+                col, desc = sp
+                cols_list = list(self.lib["columns"])
+                if str(col) in cols_list:
+                    self._lib_sort = (str(col), bool(desc))
+                    self._fill_library()
+            except Exception:
+                pass
+        tab = got.get("tab")
+        if isinstance(tab, int) and 0 <= tab < len(self.nb.tabs()):
+            try:
+                idx_services = self.nb.index(self.services_frame)
+            except Exception:
+                idx_services = -1
+            try:
+                idx_log = self.nb.index(self._log_frame)
+            except Exception:
+                idx_log = -1
+            if not self.simple_mode or tab not in (idx_services, idx_log):
+                try:
+                    self.nb.select(tab)
+                except Exception:
+                    pass
+
+    # ---------- option presets ----------
+    def _presets(self):
+        return config.presets_from_settings()
+
+    def _preset_values(self):
+        return list(self._presets()) + list(PRESET_ACTIONS)
+
+    def _fill_presets_menu(self, menu):
+        presets = self._presets()
+        if presets:
+            for name in presets:
+                menu.add_command(
+                    label=name,
+                    command=lambda n=name: self._preset_apply(n))
+        else:
+            menu.add_command(label="(no saved presets)", state="disabled")
+        menu.add_separator()
+        menu.add_command(label=PRESET_ACTIONS[0], command=self._preset_save_as)
+        menu.add_command(label=PRESET_ACTIONS[1], command=self._preset_rename)
+        menu.add_command(label=PRESET_ACTIONS[2], command=self._preset_delete)
+
+    def _refresh_presets_ui(self):
+        try:
+            if hasattr(self, "cb_presets"):
+                self.cb_presets.configure(values=self._preset_values())
+        except Exception:
+            pass
+        try:
+            self._build_menu()
+        except Exception:
+            pass
+
+    def _presets_store(self, presets):
+        config.save_settings({"presets": json.dumps(presets)})
+        self._refresh_presets_ui()
+
+    def _presets_picked(self):
+        picked = self._preset_sel.get()
+        if picked == PRESET_ACTIONS[0]:
+            self._preset_save_as()
+        elif picked == PRESET_ACTIONS[1]:
+            self._preset_rename()
+        elif picked == PRESET_ACTIONS[2]:
+            self._preset_delete()
+        elif picked:
+            self._preset_apply(picked)
+        if picked in PRESET_ACTIONS:
+            self._preset_sel.set(self._preset_current)
+
+    def _preset_value(self, key):
+        val = config.settings().get(key, config.DEFAULTS.get(key))
+        if isinstance(config.DEFAULTS.get(key), bool):
+            return bool(val)
+        return str(val if val is not None else "")
+
+    def _preset_apply(self, name):
+        preset = self._presets().get(name)
+        if not isinstance(preset, dict):
+            return
+        updates = {}
+        for key, value in preset.items():
+            if key not in config.DEFAULTS or key == "download_dir":
+                continue
+            dval = config.DEFAULTS[key]
+            if isinstance(dval, bool):
+                if not isinstance(value, bool):
+                    continue
+                updates[key] = value
+            elif isinstance(dval, int):
+                if isinstance(value, bool):
+                    continue
+                try:
+                    updates[key] = int(str(value))
+                except (TypeError, ValueError):
+                    continue
+            elif isinstance(dval, float):
+                try:
+                    updates[key] = float(str(value))
+                except (TypeError, ValueError):
+                    continue
+            else:
+                updates[key] = str(value)
+        if updates:
+            config.save_settings(updates)
+            self._after_settings()
+        self._preset_current = name
+        self._preset_sel.set(name)
+        self.log.info("Options filled from the preset '%s'." % name)
+
+    def _preset_save_as(self):
+        name = (simpledialog.askstring(
+            "FTA", "Name for these options:", parent=self.root) or "").strip()[:60]
+        if not name:
+            return
+        presets = self._presets()
+        if name in PRESET_ACTIONS or name in presets:
+            if name in PRESET_ACTIONS or not messagebox.askyesno(
+                    "FTA", "'%s' exists already - replace it with the current options?"
+                    % name, parent=self.root):
+                return
+        presets[name] = {k: self._preset_value(k)
+                         for k in config.PRESET_KEYS if k in config.DEFAULTS}
+        self._presets_store(presets)
+        self._preset_current = name
+        self._preset_sel.set(name)
+        self.log.info("Saved the options as the preset '%s'." % name)
+
+    def _preset_rename(self):
+        name = self._preset_current
+        if not name or name not in self._presets():
+            messagebox.showinfo("FTA", "Pick a preset in the dropdown first, then Rename.",
+                                parent=self.root)
+            return
+        new = (simpledialog.askstring(
+            "FTA", "New name for the preset '%s':" % name, initialvalue=name,
+            parent=self.root) or "").strip()[:60]
+        if not new or new == name or new in PRESET_ACTIONS or new in self._presets():
+            if new:
+                messagebox.showinfo("FTA", "That name is taken - pick another.",
+                                    parent=self.root)
+            return
+        presets = self._presets()
+        presets[new] = presets.pop(name)
+        self._presets_store(presets)
+        self._preset_current = new
+        self._preset_sel.set(new)
+        self.log.info("The preset '%s' is now called '%s'." % (name, new))
+
+    def _preset_delete(self):
+        name = self._preset_current
+        if not name or name not in self._presets():
+            messagebox.showinfo("FTA", "Pick a preset in the dropdown first, then Delete.",
+                                parent=self.root)
+            return
+        if not messagebox.askyesno(
+                "FTA", "Delete the preset '%s'? The options stay as they are." % name,
+                parent=self.root):
+            return
+        presets = self._presets()
+        presets.pop(name, None)
+        self._presets_store(presets)
+        self._preset_current = ""
+        self._preset_sel.set("")
+        self.log.info("Deleted the preset '%s'." % name)
+
+    # ---------- helper tool updates ----------
+    def _auto_tool_update(self, force=False):
+        if os.name != "nt" or getattr(self, "smoke", False):
+            return
+        if not force and not bool(config.settings().get("tools_autoupdate", True)):
+            return
+        if self.q.active_count() > 0:
+            if force:
+                self.status_lbl.configure(text="wait for downloads to finish first")
+            else:
+                try:
+                    self.root.after(15 * 60 * 1000, self._auto_tool_update)
+                except Exception:
+                    pass
+            return
+        if force:
+            self.status_lbl.configure(text="checking helper tools...")
+
+        def work():
+            try:
+                from .. import bootstrap
+                res = bootstrap.update_all_tools(
+                    log=self.log.info, busy=lambda: self.q.active_count() > 0,
+                    force=force)
+            except Exception as ex:
+                res = {"error": str(ex)}
+            done = [n for n, r in res.items() if r == "updated"]
+            bad = ["%s: %s" % (n, r) for n, r in res.items()
+                   if isinstance(r, str) and r.startswith(("kept", "couldn't"))]
+
+            def report():
+                if done:
+                    self.log.info("Tools updated: %s" % ", ".join(done))
+                for b in bad:
+                    self.log.info("Tool update - %s" % b)
+                if force and not done:
+                    self.log.info("All helper tools are up to date." if not bad
+                                  else "Tool check finished.")
+                if force:
+                    self.status_lbl.configure(text="helper tools check finished")
+            self._ui_call(report)
+        threading.Thread(target=work, name="fta-tool-update", daemon=True).start()
+
+    def on_update_tools(self):
+        self._auto_tool_update(force=True)
+
+    def on_install_extras(self):
+        if getattr(self, "smoke", False):
+            return
+        self.status_lbl.configure(text="installing optional extras...")
+
+        def work():
+            try:
+                from .. import bootstrap
+                res = bootstrap.ensure_extras(quiet=True)
+            except Exception as ex:
+                res = {"error": str(ex)}
+
+            def report():
+                ok = [n for n, r in res.items() if r == "ok"]
+                bad = ["%s: %s" % (n, r) for n, r in res.items() if r != "ok"]
+                if ok:
+                    self.log.info("Optional extras ready: %s" % ", ".join(ok))
+                for b in bad:
+                    self.log.info("Optional extra - %s" % b)
+                self.status_lbl.configure(text="optional extras ready")
+            self._ui_call(report)
+        threading.Thread(target=work, name="fta-extras", daemon=True).start()
+
+    # ---------- size estimates ----------
+    def _size_key(self, url, audio_only=False):
+        return json.dumps([str(url or ""), bool(audio_only)])
+
+    def _size_site(self, url):
+        try:
+            from urllib.parse import urlparse
+            return (urlparse(str(url or "")).hostname or "").lower()
+        except Exception:
+            return ""
+
+    def _size_soon(self, iid):
+        if getattr(self, "smoke", False):
+            return
+        if not bool(config.settings().get("size_estimates", True)):
+            return
+        it = self._items.get(iid)
+        if not it or it.status != "queued":
+            return
+        opts = config.settings()
+        audio_only = bool(getattr(it, "audio_only", False) or opts.get("audio_only"))
+        key = self._size_key(it.url, audio_only)
+        cache = self.__dict__.setdefault("_size_cache", {})
+        if key in cache:
+            self._apply_size(iid, sizes_mod.size_text(cache[key]), cache[key])
+            return
+        waiting = self.__dict__.setdefault("_size_waiting", set())
+        if iid in waiting:
+            return
+        waiting.add(iid)
+        self.__dict__.setdefault("_size_q", qmod.Queue()).put(iid)
+        if not getattr(self, "_size_started", False):
+            self._size_started = True
+            threading.Thread(target=self._size_worker, name="fta-size",
+                             daemon=True).start()
+
+    def _size_worker(self):
+        q = self.__dict__.setdefault("_size_q", qmod.Queue())
+        while True:
+            iid = q.get()
+            try:
+                if self._size_pace(iid):
+                    self._size_one(iid)
+            except Exception:
+                pass
+
+    def _size_site_downloading(self, site):
+        try:
+            return any(it.status in ("resolving", "downloading")
+                       and self._size_site(it.url) == site
+                       for it in list(self._items.values()))
+        except Exception:
+            return False
+
+    def _size_pace(self, iid):
+        it = self._items.get(iid)
+        if not it or it.status != "queued":
+            self.__dict__.setdefault("_size_waiting", set()).discard(iid)
+            return False
+        site = self._size_site(it.url)
+        if self._size_site_downloading(site):
+            time.sleep(2)
+            self.__dict__.setdefault("_size_q", qmod.Queue()).put(iid)
+            return False
+        last = self.__dict__.setdefault("_size_last", {}).get(site)
+        if last is not None:
+            left = sizes_mod.SIZE_GAP_SECONDS - (time.time() - last)
+            if left > 0:
+                time.sleep(left)
+        return True
+
+    def _size_one(self, iid):
+        it = self._items.get(iid)
+        if not it or it.status != "queued":
+            return
+        self.__dict__.setdefault("_size_waiting", set()).discard(iid)
+        opts = config.settings()
+        audio_only = bool(getattr(it, "audio_only", False) or opts.get("audio_only"))
+        key = self._size_key(it.url, audio_only)
+        cache = self.__dict__.setdefault("_size_cache", {})
+        if key not in cache:
+            probe_opts = {"quality_preference": opts.get("quality_preference"),
+                          "audio_only": audio_only}
+            try:
+                n = sizes_mod.probe_size(it.url, probe_opts)
+            except Exception:
+                n = None
+            self.__dict__.setdefault("_size_last", {})[
+                self._size_site(it.url)] = time.time()
+            cache[key] = n
+        n = cache[key]
+        self._ui_call(lambda: self._apply_size(iid, sizes_mod.size_text(n), n))
+
+    def _apply_size(self, iid, text, n):
+        it = self._items.get(iid)
+        if it is None:
+            return
+        it.size = text
+        it.size_bytes = n
+        try:
+            if self.tree.exists(iid):
+                self.tree.set(iid, "size", text)
+        except Exception:
+            pass
+        self._refresh_counts()
+
+    def _queued_bytes(self):
+        return sum(getattr(it, "size_bytes", None) or 0
+                   for it in self._items.values()
+                   if getattr(it, "size_bytes", None)
+                   and it.status in ("queued", "resolving", "downloading"))
+
+    def _refresh_counts(self):
+        txt = "%d active / %d total" % (self.q.active_count(), len(self._items))
+        need = self._queued_bytes()
+        if need:
+            txt += "  -  queued ~%s" % sizes_mod.size_text(need)
+        try:
+            self.count_lbl.configure(text=txt)
+        except Exception:
+            pass
+
+    # ---------- start later ----------
+    def _later_button(self):
+        if getattr(self, "_timed_start_after", None):
+            self._timed_start_cancel()
+            return
+        self._start_later_dialog()
+
+    def _start_later_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("Start the queue later")
+        win.transient(self.root)
+        f = ttk.Frame(win)
+        f.pack(fill="both", expand=True, padx=14, pady=10)
+        r = ttk.Frame(f)
+        r.pack(anchor="w")
+        ttk.Label(r, text="Start the queue at").pack(side="left")
+        hours = ["%02d" % n for n in range(24)]
+        minutes = ["%02d" % (5 * n) for n in range(12)]
+        hh = tk.StringVar(value=hours[(time.localtime().tm_hour + 1) % 24])
+        mm = tk.StringVar(value="00")
+        ttk.Combobox(r, textvariable=hh, state="readonly", width=5,
+                     values=hours).pack(side="left", padx=4)
+        ttk.Label(r, text=":").pack(side="left")
+        ttk.Combobox(r, textvariable=mm, state="readonly", width=5,
+                     values=minutes).pack(side="left", padx=4)
+        day = tk.StringVar(value="today")
+        dr = ttk.Frame(f)
+        dr.pack(anchor="w", pady=(6, 0))
+        for text, val in (("Today", "today"), ("Tomorrow", "tomorrow")):
+            ttk.Radiobutton(dr, text=text, value=val, variable=day).pack(side="left")
+        ttk.Label(f, foreground="#888", wraplength=380, justify="left", text=(
+            "The queue starts by itself at that time. FTA has to stay open - "
+            "if the app is closed, nothing happens.")).pack(anchor="w", pady=6)
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=(4, 0))
+        ttk.Button(b, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(b, text="Set it", command=lambda: (
+            self._timed_start_set(hh.get(), mm.get(), day.get()) and win.destroy()
+        )).pack(side="right", padx=6)
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.lift()
+        return win
+
+    def _timed_start_set(self, h, m, day="today"):
+        try:
+            hh, mm = int(h), int(m)
+        except (TypeError, ValueError):
+            return False
+        lt = time.localtime()
+        target = time.mktime((lt.tm_year, lt.tm_mon,
+                              lt.tm_mday + (1 if day == "tomorrow" else 0),
+                              hh, mm, 0, 0, 0, -1))
+        if day != "tomorrow" and target <= time.time():
+            messagebox.showinfo(
+                "FTA", "That time today has already gone - pick a later time, or "
+                       "choose tomorrow.", parent=self.root)
+            return False
+        self._timed_start_cancel(silent=True)  # re-arming replaces the previous timer
+        when = "%02d:%02d %s" % (hh, mm, day)
+        self._timed_start_when = when
+        self._timed_start_after = self.root.after(
+            max(1000, int((target - time.time()) * 1000)), self._timed_start_go)
+        paused_now = not self.q.is_paused()
+        self._timed_start_paused = paused_now
+        if paused_now:
+            self.q.pause()
+            try:
+                self.btn_pause.configure(text="Resume queue")
+            except Exception:
+                pass
+        if hasattr(self, "b_later"):
+            self.b_later.configure(text="Cancel start")
+        self.log.info("The queue will start by itself at %s." % when)
+        try:
+            self.status_lbl.configure(text="timed start: %s" % when)
+        except Exception:
+            pass
+        return True
+
+    def _timed_start_cancel(self, silent=False, resume=True):
+        aid = getattr(self, "_timed_start_after", None)
+        if aid:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        self.__dict__.pop("_timed_start_after", None)
+        self.__dict__.pop("_timed_start_when", None)
+        paused_by = self.__dict__.pop("_timed_start_paused", False)
+        if resume and paused_by and self.q.is_paused():
+            self.q.resume()
+            try:
+                self.btn_pause.configure(text="Pause queue")
+            except Exception:
+                pass
+        if hasattr(self, "b_later"):
+            self.b_later.configure(text="Start later")
+        if not silent:
+            self.log.info("Cancelled the timed start.")
+            try:
+                self.status_lbl.configure(text="timed start cancelled")
+            except Exception:
+                pass
+
+    def _timed_start_go(self):
+        self.__dict__.pop("_timed_start_after", None)
+        when = self.__dict__.pop("_timed_start_when", None) or ""
+        paused_by = self.__dict__.pop("_timed_start_paused", False)
+        if hasattr(self, "b_later"):
+            self.b_later.configure(text="Start later")
+        has_queued = any(it.status == "queued" for it in self.q.items)
+        if not has_queued:
+            self.log.info("The timed start came around%s, but nothing is queued."
+                          % (" (%s)" % when if when else ""))
+            if paused_by and self.q.is_paused():
+                self.q.resume()
+                try:
+                    self.btn_pause.configure(text="Pause queue")
+                except Exception:
+                    pass
+            return
+        self.log.info("It's %s - starting the queue as planned." % when)
+        if self.q.is_paused():
+            self.q.resume()
+            try:
+                self.btn_pause.configure(text="Pause queue")
+            except Exception:
+                pass
+        try:
+            self.status_lbl.configure(text="timed start: queue resumed")
+        except Exception:
+            pass
+
+    # ---------- when the queue is done ----------
+    def _maybe_when_done(self):
+        if getattr(self, "smoke", False):
+            return
+        try:
+            mode = str(config.settings().get("when_done") or "Nothing")
+        except Exception:
+            return
+        if mode in ("Sleep", "Shut down"):
+            self._when_done_begin(mode)
+
+    def _when_done_begin(self, mode):
+        if mode not in ("Sleep", "Shut down"):
+            return
+        if getattr(self, "_when_done_mode", None):
+            return
+        st = [it.status for it in self.q.items]
+        if "error" in st:
+            self.log.info("The queue is done, but something failed, so the PC stays on.")
+            return
+        if "canceled" in st:
+            self.log.info("The queue is done, but a download was canceled, so the PC stays on.")
+            return
+        if self.q.active_count() > 0 or any(
+                s in ("queued", "resolving", "downloading") for s in st):
+            self.log.info("The queue is done, but a download is running, so the PC stays on.")
+            return
+        from .. import power
+        self._when_done_mode = mode
+        self._when_done_left = WHEN_DONE_SECONDS
+        self._when_done_after = None
+        self._when_done_word = power.sleep_label() if mode == "Sleep" else ""
+        try:
+            self._when_done_window()
+        except Exception:
+            pass  # windowless tests keep counting down to the (mocked) command
+        self.log.info("The queue is done: %s in %d seconds - press Cancel to stay up."
+                      % (self._when_done_doing(), WHEN_DONE_SECONDS))
+        self._when_done_after = self.root.after(1000, self._when_done_tick)
+
+    def _when_done_doing(self, capital=False):
+        if self.__dict__.get("_when_done_mode") == "Sleep":
+            from .. import power
+            word = self.__dict__.get("_when_done_word") or power.sleep_label()
+            if capital:
+                return "Hibernating" if word == "Hibernate" else "Sleeping"
+            return "hibernating" if word == "Hibernate" else "sleeping"
+        return "Shutting down" if capital else "shutting the PC down"
+
+    def _when_done_window(self):
+        win = tk.Toplevel(self.root)
+        self._when_done_win = win
+        win.title("When the queue is done")
+        win.transient(self.root)
+        f = ttk.Frame(win)
+        f.pack(fill="both", expand=True, padx=18, pady=14)
+        self._when_done_msg = tk.StringVar(value="%s in %d seconds" % (
+            self._when_done_doing(capital=True), self._when_done_left))
+        ttk.Label(f, textvariable=self._when_done_msg, font=("", 12, "bold"),
+                  wraplength=380, justify="center").pack(pady=(0, 10))
+        ttk.Button(f, text="Cancel",
+                   command=self._when_done_cancel).pack(ipadx=24, ipady=8)
+        win.lift()
+
+    def _when_done_tick(self):
+        self._when_done_left -= 1
+        if self._when_done_left <= 0:
+            mode = self._when_done_mode
+            self.log.info("The queue is done - %s now." % self._when_done_doing())
+            self._when_done_cleanup()
+            self._power_now(mode)
+            return
+        msg = getattr(self, "_when_done_msg", None)
+        if msg is not None:
+            msg.set("%s in %d seconds" % (
+                self._when_done_doing(capital=True), self._when_done_left))
+        self._when_done_after = self.root.after(1000, self._when_done_tick)
+
+    def _when_done_cancel(self):
+        self._when_done_cleanup()
+        self.log.info("Cancelled - the PC stays on.")
+
+    def _when_done_cleanup(self):
+        aid = getattr(self, "_when_done_after", None)
+        if aid:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        win = getattr(self, "_when_done_win", None)
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        for k in ("_when_done_after", "_when_done_win", "_when_done_msg",
+                  "_when_done_mode", "_when_done_left", "_when_done_word"):
+            self.__dict__.pop(k, None)
+
+    def _power_now(self, mode):
+        from .. import power
+        word = power.sleep_label() if mode == "Sleep" else ""
+        if mode == "Shut down":
+            self.log.info("Shutting down the PC now.")
+        else:
+            self.log.info("%s the PC now."
+                          % ("Hibernating" if word == "Hibernate" else "Sleeping"))
+        try:
+            power.power_now(mode)
+        except Exception:
+            pass
+
+    # ---------- rollback and install check ----------
+    def on_install_older(self):
+        from . import dialogs
+        if self.q.active_count() > 0:
+            messagebox.showinfo("FTA", "Wait for downloads to finish first.",
+                                parent=self.root)
+            return
+        dialogs.rollback_dialog(self.root)
+
+    def on_install_check(self):
+        from . import dialogs
+        dialogs.install_check_dialog(self.root, log_fn=self.log.info)
 
     # ---------- system tray ----------
     def _tray_tip(self) -> str:
@@ -2214,6 +3042,14 @@ class FtaApp:
 
     def _shutdown(self):
         self._quitting = True
+        try:
+            self._when_done_cleanup()
+        except Exception:
+            pass
+        try:
+            self._timed_start_cancel(silent=True, resume=False)
+        except Exception:
+            pass
         tray = getattr(self, "_tray", None)
         if tray is not None:
             try:
@@ -2221,6 +3057,10 @@ class FtaApp:
             except Exception:
                 pass
             self._tray = None
+        try:
+            self._remember_layout()
+        except Exception:
+            pass
         try:
             config.save_settings({"window_geometry": self.root.geometry()})
         except Exception:
@@ -2231,6 +3071,13 @@ class FtaApp:
             engines.terminate_all()
         except Exception:
             pass
+        if getattr(self, "_lock_held", False):
+            try:
+                from .. import lock as lock_mod
+                lock_mod.release()
+            except Exception:
+                pass
+            self._lock_held = False
         try:
             self.root.destroy()
         except Exception:
@@ -2278,9 +3125,27 @@ def main():
     root = tk.Tk()
     try:
         FtaApp(root)
+    except RuntimeError as ex:
+        if "already running" not in str(ex).lower():
+            try:
+                root.destroy()
+            except Exception:
+                pass
+            raise
+        try:
+            messagebox.showinfo(
+                "FTA", "FTA is already running from this folder.\n\n"
+                       "Use the window that's already open.", parent=root)
+        finally:
+            root.destroy()
+        return
     except Exception as ex:
         from ..model import FtaError
         if not isinstance(ex, FtaError):
+            try:
+                root.destroy()
+            except Exception:
+                pass
             raise
         from tkinter import messagebox
         try:

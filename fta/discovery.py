@@ -146,22 +146,30 @@ def match_services(show: dict, query: str = "", region: str = "") -> list:
         return []
     toks = _tokens(net_name)
     want_region = (region or "").strip().upper()
-    scored = []
-    for svc in registry.all_services():
-        name_l = svc.name.lower()
-        id_l = svc.id.lower()
-        service_toks = (_tokens(name_l) | _tokens(id_l)
-                        | _SERVICE_ALIASES.get(id_l, set()))
-        score = 0
-        if net_name == name_l or net_name == id_l:
-            score = 100
-        elif toks & service_toks:
-            score = 50
-        if not score:
-            continue
-        if want_region and want_region not in [r.upper() for r in (svc.regions or [])]:
-            continue
-        scored.append((score, svc))
+    def _match(pool):
+        found = []
+        for svc in pool:
+            name_l = svc.name.lower()
+            id_l = svc.id.lower()
+            service_toks = (_tokens(name_l) | _tokens(id_l)
+                            | _SERVICE_ALIASES.get(id_l, set()))
+            score = 0
+            if net_name == name_l or net_name == id_l:
+                score = 100
+            elif toks & service_toks:
+                score = 50
+            if not score:
+                continue
+            if want_region and want_region not in [r.upper() for r in (svc.regions or [])]:
+                continue
+            found.append((score, svc))
+        return found
+
+    # Curated services always win; the generated yt-dlp catalogue is only a
+    # fallback for networks with no curated match.
+    scored = _match(registry.curated_services())
+    if not scored:
+        scored = _match(registry.catalogue_services())
     scored.sort(key=lambda x: (-x[0], x[1].name.lower()))
     out, seen = [], set()
     term = query or str((show or {}).get("name") or "")

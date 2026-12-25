@@ -183,7 +183,7 @@ def cmd_completion(args):
               "--library --dry-run --delete --layout plex jellyfin kodi flat\" -- \"$cur\") ) ;;")
         print("    log) COMPREPLY=( $(compgen -W \"export tail --lines --redact\" -- \"$cur\") ) ;;")
         print("    settings) COMPREPLY=( $(compgen -W \"list get set --json\" -- \"$cur\") ) ;;")
-        print("    update) COMPREPLY=( $(compgen -W \"--force --check --install\" -- \"$cur\") ) ;;")
+        print("    update) COMPREPLY=( $(compgen -W \"--force --check --install --rollback --beta --self-check --tools\" -- \"$cur\") ) ;;")
         print("  esac")
         print("}")
         print("complete -F _fta_complete fta")
@@ -217,7 +217,7 @@ def cmd_completion(args):
         print("            'repair' = '--json --root --dry-run'")
         print("            'organize' = '--json --root --dry-run --layout plex jellyfin kodi flat'")
         print("            'dupes' = '--json --root --delete'")
-        print("            'update' = '--force --check --install'")
+        print("            'update' = '--force --check --install --rollback --beta --self-check --tools'")
         print("        }")
         print("        if ($map.ContainsKey($cmd)) { $words = $map[$cmd].Split(\" \") }")
         print("    }")
@@ -326,10 +326,17 @@ def cmd_services(args):
                 str(getattr(s, "category", "") or ""),
                 str(getattr(s, "access", "") or ""),
                 str(getattr(s, "auth", "") or ""),
+                str(getattr(s, "note", "") or ""),
+                str(getattr(s, "origin", "") or ""),
                 " ".join(str(h) for h in (getattr(s, "hosts", None) or [])),
             )).lower()
             return search in hay
         svcs = [s for s in svcs if _svc_matches(s)]
+    origin = str(getattr(args, "origin", "") or "").strip().lower()
+    if origin in ("yt-dlp", "catalogue", "catalog"):
+        svcs = [s for s in svcs if getattr(s, "origin", "curated") == "yt-dlp"]
+    elif origin == "curated":
+        svcs = [s for s in svcs if getattr(s, "origin", "curated") == "curated"]
     if args.region:
         svcs = [s for s in svcs if args.region.lower() in [r.lower() for r in s.regions]]
     if args.status:
@@ -365,6 +372,7 @@ def cmd_services(args):
                 "id": s.id, "name": s.name, "regions": list(s.regions),
                 "category": s.category, "access": s.access, "auth": s.auth,
                 "drm": s.drm, "status": s.status, "note": s.note,
+                "origin": getattr(s, "origin", "curated"),
             })
         print(json.dumps(rows, ensure_ascii=False, indent=1))
         return 0
@@ -997,6 +1005,21 @@ def cmd_settings(args):
         except ValueError as ex:
             print("invalid value for %s: %s" % (key, ex))
             return 2
+        if key == "when_done" and value not in config.WHEN_DONE_CHOICES:
+            print("invalid value for when_done: choose Nothing, Sleep or Shut down")
+            return 2
+        if key == "presets" and not config.valid_presets(value):
+            print("invalid value for presets: expected a JSON object of "
+                  "name -> {option: value}")
+            return 2
+        if key == "layout":
+            try:
+                layout_ok = isinstance(json.loads(value), dict)
+            except (TypeError, ValueError):
+                layout_ok = False
+            if not layout_ok:
+                print("invalid value for layout: expected a JSON object")
+                return 2
         config.save_settings({key: value})
         print("%s = %s" % (key, json.dumps(value, ensure_ascii=False)))
         return 0
@@ -1008,16 +1031,75 @@ def cmd_update(args):
     """Refresh the engines in bin/: yt-dlp self-updates; ffmpeg/N_m3u8DL-RE
     are reinstalled from their latest builds with --force. --check asks
     GitHub Releases for a newer FTA version; --install downloads, verifies
-    and installs it, then restarts FTA after this command exits."""
-    if getattr(args, "check", False) or getattr(args, "install", False):
+    and installs it, then restarts FTA after this command exits. --rollback
+    VERSION installs a different stable release; --beta includes pre-releases;
+    --self-check looks the installation over and repairs what it can."""
+    rollback_ver = str(getattr(args, "rollback", "") or "").strip()
+    if rollback_ver:
         from . import updater
-        res = updater.check()
+        try:
+            rows = updater.rollback_releases()
+        except Exception as ex:
+            print("couldn't list FTA releases:", str(ex)[:200])
+            return 1
+        want = rollback_ver.lstrip("vV")
+        row = next((r for r in rows if r.get("version") == want), None)
+        if row is None:
+            avail = ", ".join("v%s" % r["version"] for r in rows
+                              if r.get("selectable")) or "none"
+            print("no stable FTA release v%s was found (can install: %s)"
+                  % (want, avail))
+            return 1
+        if not row.get("selectable"):
+            print("can't install v%s: %s" % (want, row.get("why") or "not selectable"))
+            return 1
+        import os
+        try:
+            staged = updater.stage_update(row, rollback=True)
+            updater.start_installer(staged, parent_pid=os.getpid())
+        except Exception as ex:
+            print("couldn't install v%s:" % want, str(ex)[:200])
+            return 1
+        print("update staged; FTA will install v%s and restart when this "
+              "command exits" % want)
+        return 0
+    if getattr(args, "self_check", False):
+        from . import updater
+        found = updater.install_selfcheck(log=print)
+        return 0 if found is not None else 1
+    extras_failed = False
+    if getattr(args, "extras", False):
+        from . import bootstrap
+        res = bootstrap.ensure_extras(
+            quiet=False, force=bool(getattr(args, "force", False)))
+        if res:
+            print("optional tools: " + ", ".join(
+                "%s=%s" % (k, ("ok" if v == "ok" else v))
+                for k, v in res.items()))
+        else:
+            print("no optional tools to install")
+        extras_failed = any(v != "ok" for v in res.values())
+    if getattr(args, "tools", False):
+        from . import bootstrap
+        res = bootstrap.update_all_tools(log=print, force=True)
+        bad = any(isinstance(r, str) and r.startswith(("kept", "couldn't"))
+                  for r in res.values())
+        if not res:
+            print("no helper tools to check")
+        elif not bad:
+            print("helper tools checked")
+        return 1 if (bad or extras_failed) else 0
+    if getattr(args, "check", False) or getattr(args, "install", False) or \
+            getattr(args, "beta", False):
+        from . import updater
+        res = updater.check(beta=True) if getattr(args, "beta", False) else updater.check()
         if not res.get("ok"):
             print("couldn't check for updates:", res.get("error") or "unknown error")
             return 1
         if res.get("update_available"):
-            print("new FTA release available: v%s (you have %s)" % (
-                res["latest"], res["current"]))
+            print("new FTA release available: v%s (you have %s)%s" % (
+                res["latest"], res["current"],
+                " [beta]" if res.get("prerelease") else ""))
             if res.get("url"):
                 print("  " + res["url"])
             if getattr(args, "install", False):
@@ -1033,7 +1115,7 @@ def cmd_update(args):
         else:
             print("FTA %s is up to date (latest release: v%s)" % (
                 res["current"], res["latest"]))
-        return 0
+        return 1 if extras_failed else 0
     import subprocess
     from . import engines
     ydl = engines.ytdlp_path()
@@ -1052,8 +1134,8 @@ def cmd_update(args):
     out = ((p.stdout or "") + (p.stderr or "")).strip()
     for line in out.splitlines()[-3:]:
         print("  " + line)
-    failed = p.returncode != 0
-    if failed:
+    failed = p.returncode != 0 or extras_failed
+    if p.returncode != 0:
         print("  yt-dlp update exited with status %d" % p.returncode)
     if args.force:
         from . import bootstrap
@@ -1071,6 +1153,10 @@ def cmd_update(args):
             print("  N_m3u8DL-RE reinstall failed: %s" % str(ex)[:120])
     for t in ("yt-dlp", "ffmpeg", "N_m3u8DL-RE"):
         print("%-12s %s" % (t, "ok" if engines.find_tool(t) else "MISSING"))
+    if getattr(args, "extras", False):
+        for t in ("streamlink", "lux", "ytarchive", "aria2c", "deno"):
+            print("%-12s %s" % (t, "ok" if engines.optional_tool(t)
+                                else "optional/missing"))
     return 1 if failed else 0
 
 
@@ -1584,6 +1670,10 @@ def cmd_doctor(args):
     info["tkinter"] = tk
     for t in ("yt-dlp", "ffmpeg", "ffprobe", "N_m3u8DL-RE"):
         info["tools"][t] = "ok" if engines.find_tool(t) else "MISSING"
+    info["optional_tools"] = {
+        t: ("ok" if engines.optional_tool(t) else "optional/missing")
+        for t in ("streamlink", "lux", "ytarchive", "aria2c", "deno")
+    }
     try:
         libs_dir = config.libs_dir()
         if libs_dir.is_dir() and str(libs_dir) not in sys.path:
@@ -1608,6 +1698,11 @@ def cmd_doctor(args):
     from . import registry as _reg
     drm_count = len(_reg.drm_services())
     total_svcs = len(_reg.all_services())
+    info["services"] = {
+        "curated": len(_reg.curated_services()),
+        "yt_dlp_catalogue": len(_reg.catalogue_services()),
+        "total": total_svcs,
+    }
     info["key_layer_coverage"] = {"drm_services": drm_count, "services": total_svcs}
     cfg = config.settings()
     info["relays"] = {
@@ -1624,6 +1719,11 @@ def cmd_doctor(args):
     print("home:", info["home"])
     print("tkinter:", tk)
     print("tools:", ", ".join("%s=%s" % kv for kv in info["tools"].items()))
+    print("optional tools:", ", ".join(
+        "%s=%s" % kv for kv in info["optional_tools"].items()))
+    print("services: %d curated + %d yt-dlp catalogue = %d" % (
+        info["services"]["curated"], info["services"]["yt_dlp_catalogue"],
+        info["services"]["total"]))
     print("libraries:", ", ".join("%s=%s" % kv for kv in info["libraries"].items()))
     kl = info["key_layer"]
     print("key layer:", kl.get("state", ""), "| device:", kl.get("device") or "not set")
@@ -1697,7 +1797,10 @@ def _main(argv=None):
     s.add_argument("--region", default=None)
     s.add_argument("--status", default="", help="filter: ok|blocked|dead")
     s.add_argument("--search", default="", metavar="TEXT",
-                   help="only show services matching name/id/host/category/access")
+                   help="only show services matching name/id/host/category/access/note")
+    s.add_argument("--origin", default="",
+                   choices=["", "curated", "yt-dlp", "catalogue"],
+                   help="filter by curated services or the generated yt-dlp catalogue")
     s.add_argument("--check", action="store_true",
                    help="live-check services (slow sweep, verdicts saved)")
     s.add_argument("--workers", type=int, default=8)
@@ -1742,6 +1845,17 @@ def _main(argv=None):
     u.add_argument("--install", action="store_true",
                    help="download, verify and install a newer FTA release, "
                         "then restart (implies --check)")
+    u.add_argument("--rollback", metavar="VERSION", default="",
+                   help="install a different stable FTA release (e.g. 1.1.4)")
+    u.add_argument("--beta", action="store_true",
+                   help="include GitHub pre-releases when checking for an update")
+    u.add_argument("--self-check", dest="self_check", action="store_true",
+                   help="check the installation and repair what can be repaired")
+    u.add_argument("--tools", action="store_true",
+                   help="check every helper tool (ffmpeg, N_m3u8DL-RE) for a newer build")
+    u.add_argument("--extras", action="store_true",
+                   help="install optional helper tools (Streamlink, Lux, ytarchive, "
+                        "aria2c, Deno) for extra site coverage")
     bk = sub.add_parser("backup")
     bk.add_argument("--out", default=None)
     rs = sub.add_parser("restore")

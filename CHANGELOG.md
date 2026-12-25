@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+- **Updates and rollback**: beta channel option (`beta_updates` / `fta update
+  --beta`), skipped versions (`skipped_version`), "Install a different
+  version..." for stable releases (with a `.pre-rollback` settings backup and
+  restore on the next forward update), a pending-update marker finished on
+  next start, and an installation self-check (first start of a version and
+  Help > Check the installation) that cleans corrupt state files and 0-byte
+  tool stubs and restores a stale/missing `FTA.bat` or shipped file from the
+  release zip verified against `SHA256SUMS.txt` (`fta update --self-check`).
+- **Queue quality-of-life**: option presets in the Advanced toolbar,
+  Start later (pauses the queue and resumes it at the chosen time, with
+  Cancel start), When the queue is done actions (Sleep/Hibernate or Shut
+  down with a 60-second cancelable countdown, refused after failures or
+  cancellations), file-size estimates in a new Queue Size column
+  (`size_estimates`, `fta update --tools` and weekly helper-tool update
+  checks), remembered window/column/sort/tab layout, and a single-instance
+  folder lock (`.running`).
+- **CLI**: `fta update --rollback VERSION`, `--beta`, `--self-check`,
+  `--tools`, and `fta settings` validation for the new choices/preset/layout
+  JSON.
+- **All yt-dlp services**: a generated catalogue of every yt-dlp extractor
+  (1,753 entries) is bundled as `fta/data/ytdlp_extractors.json` and merged
+  after the 1,028 curated services; curated matches always win, hosts learned
+  from successful extractions are remembered in `data/ytdlp_hosts.json`, and
+  the Services tab / `fta services --origin curated|yt-dlp` can filter by
+  source. yt-dlp calls now honour `ytdlp_extractor_args`, `ytdlp_impersonate`,
+  `ytdlp_xff`, `ytdlp_cookies_from_browser` (explicit opt-in only),
+  `ytdlp_downloader` (`aria2c`), a user plugin folder
+  (`data/ytdlp-plugins/`), Deno as an optional `--js-runtimes` runtime and
+  `--allow-unplayable-formats` so protected streams still expose formats.
+- **Optional extra tools**: Streamlink, Lux, ytarchive, aria2c and Deno can
+  be installed on demand (`fta update --extras`, the Setup wizard, Advanced
+  Settings, or Tools > Install optional extras) with SHA-256 verification
+  where upstream provides checksums. Streamlink and Lux act as extraction
+  fallbacks after yt-dlp, aria2c can be used as yt-dlp's downloader, Deno
+  helps solve JS challenges, and `use_extras` turns fallbacks off. `fta
+  doctor` now reports optional tool status.
+
 ## 1.1.4 - 2026-12-25
 
 One-click in-app updates and Windows system-tray mode.

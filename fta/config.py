@@ -123,7 +123,125 @@ DEFAULTS = {
     "download_threads": 4,          # concurrent fragment downloads (0/1 = off)
     "bandwidth_limit_kbps": 0,      # 0 = unlimited; applied to yt-dlp downloads
     "auto_retry": 0,                # automatic retries for failed queue items
+    "beta_updates": False,          # also offer GitHub pre-releases when checking for updates
+    "skipped_version": "",          # release version the user chose to skip
+    "running_beta": False,          # this install came from a pre-release
+    "layout": "{}",                 # remembered window/table layout (JSON object)
+    "when_done": "Nothing",         # when the queue finishes: Nothing | Sleep | Shut down
+    "size_estimates": True,         # estimate each queued row's size (nothing downloaded)
+    "tools_autoupdate": True,       # weekly background check for newer helper tools
+    "ytdlp_extractor_args": "",     # extra --extractor-args entries (;-separated)
+    "ytdlp_impersonate": "",        # --impersonate CLIENT[:OS] (needs curl_cffi)
+    "ytdlp_xff": "",                # --xff VALUE (e.g. US or default)
+    "ytdlp_cookies_from_browser": "",  # explicit --cookies-from-browser name (off by default)
+    "ytdlp_downloader": "",         # "" auto | "aria2c" (when aria2c is installed)
+    "use_extras": True,             # use optional helper tools when installed
 }
+
+# Option keys captured by a preset. The save folder (and window state) stay out:
+# presets travel between machines and a path from another PC would be wrong.
+PRESET_KEYS = ("max_concurrent", "audio_only", "archive_metadata", "archive_mode",
+               "write_sidecar", "write_nfo", "episode_naming", "library_layout",
+               "subtitle_langs", "quality_preference", "container_preference",
+               "audio_format", "ask_episodes", "subtitle_mode", "audio_language",
+               "audio_codec", "download_threads", "bandwidth_limit_kbps",
+               "auto_retry")
+
+WHEN_DONE_CHOICES = ("Nothing", "Sleep", "Shut down")
+PRESET_ACTIONS = ("Save current options as ...", "Rename", "Delete")
+
+
+def _preset_base():
+    """Defaults for PRESET_KEYS in preset-value shape (str or bool only)."""
+    out = {}
+    for k in PRESET_KEYS:
+        v = DEFAULTS.get(k)
+        out[k] = v if isinstance(v, (str, bool)) else str(v)
+    return out
+
+
+def _starter_presets():
+    base = _preset_base()
+    return {
+        "Best quality (MKV)": dict(base, quality_preference="best",
+                                   container_preference="mkv"),
+        "Audio only": dict(base, audio_only=True, audio_format="m4a",
+                           subtitle_mode="none"),
+    }
+
+
+DEFAULTS["presets"] = json.dumps(_starter_presets())
+
+
+def valid_presets(value) -> bool:
+    """True when |value| (JSON text or parsed object) is a valid preset map:
+    name -> {option: str|bool}."""
+    data = value
+    if isinstance(value, str):
+        try:
+            data = json.loads(value)
+        except (ValueError, TypeError):
+            return False
+    if not isinstance(data, dict):
+        return False
+    for name, preset in data.items():
+        if not (isinstance(name, str) and name.strip()):
+            return False
+        if not isinstance(preset, dict):
+            return False
+        for key, val in preset.items():
+            if not isinstance(key, str) or not isinstance(val, (str, bool)):
+                return False
+    return True
+
+
+def presets_from_settings(cfg=None) -> dict:
+    """The saved option presets as a dict (empty on any malformed value)."""
+    raw = (cfg if cfg is not None else settings()).get("presets")
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return data if valid_presets(data) else {}
+
+
+def layout_from_settings(cfg=None) -> dict:
+    """The remembered window layout as a dict (empty when unreadable)."""
+    raw = (cfg if cfg is not None else settings()).get("layout")
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _normalize_settings(out: dict) -> dict:
+    """Keep the JSON-valued and choice settings valid when read from disk."""
+    if not valid_presets(out.get("presets")):
+        out["presets"] = DEFAULTS["presets"]
+    raw_layout = out.get("layout")
+    try:
+        parsed_layout = json.loads(raw_layout) if isinstance(raw_layout, str) else None
+    except (ValueError, TypeError):
+        parsed_layout = None
+    if not isinstance(parsed_layout, dict):
+        out["layout"] = DEFAULTS["layout"]
+    if out.get("when_done") not in WHEN_DONE_CHOICES:
+        out["when_done"] = DEFAULTS["when_done"]
+    for key in ("beta_updates", "running_beta", "size_estimates", "tools_autoupdate",
+                "use_extras"):
+        if not isinstance(out.get(key), bool):
+            out[key] = DEFAULTS[key]
+    if not isinstance(out.get("skipped_version"), str):
+        out["skipped_version"] = ""
+    for key in ("ytdlp_extractor_args", "ytdlp_impersonate", "ytdlp_xff",
+                "ytdlp_cookies_from_browser"):
+        if not isinstance(out.get(key), str):
+            out[key] = DEFAULTS[key]
+    if out.get("ytdlp_downloader") not in ("", "aria2c"):
+        out["ytdlp_downloader"] = ""
+    return out
+
 
 _lock = threading.Lock()
 _cache: dict = {}
@@ -316,6 +434,7 @@ def _load_settings_unlocked() -> dict:
             out.update(raw)
     except (OSError, ValueError):
         pass
+    out = _normalize_settings(out)
     _cache["settings"] = out
     _cache["settings_sig"] = sig
     return out
@@ -333,6 +452,7 @@ def save_settings(new: dict | None = None) -> dict:
             cur = dict(_load_settings_unlocked())
             if new:
                 cur.update(new)
+            cur = _normalize_settings(cur)
             atomic_write_text(settings_path(),
                               json.dumps(cur, indent=2, ensure_ascii=False))
             _cache["settings"] = cur

@@ -24,6 +24,7 @@ keys.py
 keyserver.py
 library.py
 licenses.py
+lock.py
 metadata.py
 model.py
 net.py
@@ -43,6 +44,7 @@ resolvers/generic.py
 resolvers/nz.py
 resolvers/pluto.py
 resolvers/previews.py
+sizes.py
 subscriptions.py
 tray.py
 updater.py
@@ -50,3 +52,4 @@ versioning.py
 watch.py
 data/licenses.json
 data/services.json
+data/ytdlp_extractors.json

@@ -135,11 +135,39 @@ def resolve(url: str, log=None, allow_generic=True) -> MediaPlan:
                     log.info("retrying through the next free relay")
                 else:
                     break
+    empty_plan = None
+    if (plan is not None and plan.engine == "yt-dlp"
+            and not plan.streams and not plan.extra.get("episodes")):
+        # yt-dlp found the page but no playable formats: let the extra
+        # extractors and the generic page scan have a try, keeping the
+        # metadata as a last resort.
+        empty_plan = plan
+        plan = None
+        errs.append("yt-dlp: no playable formats")
+    if plan is None and bool(config.settings().get("use_extras", True)):
+        for label, fn in (("streamlink", engines.streamlink_extract),
+                          ("lux", engines.lux_extract)):
+            if not engines.optional_tool(label):
+                continue
+            try:
+                plan = fn(url, cookie_file=cookies or None, log=log,
+                          proxy=proxy_route)
+                if (plan is not None and not plan.streams
+                        and not plan.extra.get("episodes")):
+                    errs.append("%s: no playable streams" % label)
+                    plan = None
+                if plan is not None:
+                    break
+            except Exception as ex:
+                errs.append("%s: %s" % (label, ex))
+                log.warn("%s could not read %s: %s" % (label, url, ex))
     if plan is None and allow_generic:
         try:
             plan = resolvers.get("@generic")(url, log=log)
         except Exception as ex:
             errs.append("page scan: %s" % ex)
+    if plan is None and empty_plan is not None:
+        plan = empty_plan
     if plan is None:
         msg = "could not resolve this link"
         if errs:
@@ -148,6 +176,13 @@ def resolve(url: str, log=None, allow_generic=True) -> MediaPlan:
             msg += (" - %s needs your own account session: import cookies with Tools > "
                     "Import cookies, or `fta cookies from-browser %s`" % (svc.name, svc.id))
         raise ResolveError(msg)
+    if plan.engine == "yt-dlp":
+        extractor = str(plan.extra.get("extractor") or "").strip()
+        if extractor:
+            try:
+                registry.learn_host(extractor, url)
+            except Exception:
+                pass
     if svc:
         plan.service = plan.service or svc.id
         plan.service_name = plan.service_name or svc.name
@@ -557,7 +592,9 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
             audio_lang=audio_lang, audio_codec=audio_codec, threads=threads,
             rate_limit_kbps=rate_limit_kbps,
             cancel_event=cancel_event)
-    elif plan.engine == "yt-dlp" and plan.extra.get("ytdlp_url") and variant is None:
+    elif (plan.engine == "yt-dlp" and plan.extra.get("ytdlp_url")
+          and variant is None
+          and not any(getattr(s, "drm", "") for s in plan.streams)):
         cookie = plan_cookie
         chosen_fmt = fmt or ytdlp_format_for(q_cap)
         files = engines.ytdlp_download(
