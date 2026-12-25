@@ -172,9 +172,12 @@ def set_route(service_id: str, relay_id: str):
 
 def healthy_relays():
     """User relays that aren't flagged dead by a recent health pass."""
-    all_rows = load_relays()
-    rows = [r for r in all_rows if r.get("healthy") is not False]
-    return rows if rows else all_rows
+    return [r for r in load_relays() if r.get("healthy") is not False]
+
+
+def _canonical_region(region: str) -> str:
+    r = (region or "").strip().upper()
+    return "GB" if r == "UK" else r
 
 
 def _region_ok(region: str, country: str) -> bool:
@@ -252,9 +255,9 @@ def route_proxy(service_id: str, log=None) -> ProxyRoute:
     svc = registry.get(service_id)
     if not svc or svc.access != "geo":
         return ProxyRoute()
-    regions = {x.upper() for x in (svc.regions or [])}
+    regions = {_canonical_region(x) for x in (svc.regions or [])}
     for r in healthy_relays():
-        if str(r.get("region") or "").upper() in regions:
+        if _canonical_region(r.get("region")) in regions:
             return ProxyRoute(r.get("url"), "user", trusted=True)
     if config.settings().get("use_free_relays", False):
         try:
@@ -362,12 +365,12 @@ def benchmark_relays(relay_id: str = "", region: str = "", timeout: int = 15,
     """Benchmark user relays (optionally one id or one region), save latency
     and health, return results sorted fastest-first."""
     rows = load_relays()
-    want_region = (region or "").strip().upper()
+    want_region = _canonical_region(region)
     targets = []
     for r in rows:
         if relay_id and r.get("id") != relay_id:
             continue
-        if want_region and str(r.get("region") or "").upper() != want_region:
+        if want_region and _canonical_region(r.get("region")) != want_region:
             continue
         targets.append(r)
     results = []
@@ -427,8 +430,9 @@ def pick_fastest(region: str, log=None):
     region = (region or "").strip().upper()
     if not region:
         return None
+    canonical = _canonical_region(region)
     rows = [r for r in load_relays()
-            if str(r.get("region") or "").upper() == region]
+            if _canonical_region(r.get("region")) == canonical]
     if rows:
         results = benchmark_relays(region=region, log=log)
         ok = [r for r in results if r.get("ok")]
@@ -440,9 +444,12 @@ def pick_fastest(region: str, log=None):
     try:
         from . import freeproxy
         cache = freeproxy.load_cache()
+        now = time.time()
         cands = []
         for code in freeproxy.region_codes([region]):
             entry = cache.get(code) or {}
+            if now - float(entry.get("checked") or 0) >= freeproxy.TTL:
+                continue
             for row in (entry.get("proxies") or []):
                 if isinstance(row, dict) and row.get("url") and freeproxy.now_ok(row):
                     cands.append({"kind": "free", "id": "", "region": region,

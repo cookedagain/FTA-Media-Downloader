@@ -184,8 +184,7 @@ def discover(codes: list, candidates: int = MAX_CANDIDATES, log=None) -> dict:
             if rows:
                 cache[c] = {"checked": now, "proxies": rows[:MAX_KEEP]}
             else:
-                cache.setdefault(c, {"checked": now, "proxies": []})
-                cache[c]["checked"] = now
+                cache[c] = {"checked": now, "proxies": []}
         save_cache(cache)
     for c in codes:
         if log:
@@ -271,10 +270,19 @@ def pick(regions, log=None):
     return None
 
 
+def _normalized(url) -> str:
+    """Compare proxy URLs after the socks5 -> socks5h request normalization."""
+    s = str(url or "").strip()
+    if s.lower().startswith("socks5://"):
+        return "socks5h://" + s[len("socks5://"):]
+    return s
+
+
 def report_failure(url: str):
     """Drop a proxy that just failed so the next pick uses another one."""
     if not url:
         return
+    target = _normalized(url)
     with _lock:
         cache = load_cache()
         changed = False
@@ -282,7 +290,8 @@ def report_failure(url: str):
             if not isinstance(entry, dict):
                 continue
             rows = entry.get("proxies") or []
-            keep = [r for r in rows if r.get("url") != url]
+            keep = [r for r in rows
+                    if not (isinstance(r, dict) and _normalized(r.get("url")) == target)]
             if len(keep) != len(rows):
                 entry["proxies"] = keep
                 changed = True

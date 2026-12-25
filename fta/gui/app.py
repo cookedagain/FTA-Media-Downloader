@@ -1756,8 +1756,11 @@ class FtaApp:
             parent=self.root)
         if not path:
             return
+        q = ""
+        if hasattr(self, "lib_filter_var"):
+            q = (self.lib_filter_var.get() or "").strip()
         try:
-            n = library.export_playlist(path)
+            n = library.export_playlist(path, query=q)
         except OSError as ex:
             messagebox.showerror("FTA", "Playlist export failed: %s" % ex,
                                  parent=self.root)

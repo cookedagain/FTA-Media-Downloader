@@ -13,6 +13,7 @@ name=value string needs a domain (defaults to the service's first host).
 """
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from . import config, registry
 
 NETSCAPE_HEADER = ("# Netscape HTTP Cookie File\n"
                    "# Imported by FTA - keep this file private\n")
+_SAFE_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def cookies_dir() -> Path:
@@ -27,7 +29,10 @@ def cookies_dir() -> Path:
 
 
 def cookie_path(service_id: str) -> Path:
-    return cookies_dir() / ("%s.txt" % service_id)
+    sid = str(service_id or "").strip()
+    if not _SAFE_ID_RX.match(sid) or ".." in sid:
+        sid = "_invalid_"
+    return cookies_dir() / ("%s.txt" % sid)
 
 
 def service_hosts(service_id: str) -> list:
@@ -102,8 +107,12 @@ def parse_set_cookie_lines(text: str) -> list:
             line = line.split(":", 1)[1].strip()
         if not line or "=" not in line:
             continue
+        if ":" in line.split("=", 1)[0]:
+            continue  # another header line such as Cookie: session=abc
         parts = [p.strip() for p in line.split(";") if p.strip()]
         name, val = parts[0].split("=", 1)
+        if not name.strip():
+            continue
         attrs = {}
         for p in parts[1:]:
             if "=" in p:
@@ -157,6 +166,9 @@ def import_text(service_id: str, text: str, domain: str = "") -> dict:
                 secure = "secure" in attrs
                 lines.append(netscape_line(dom, name, val, path=path, secure=secure, expires=exp))
                 written += 1
+            if not lines:
+                return {"ok": False, "skipped": skipped,
+                        "error": "no Set-Cookie entries matched %s" % service_id}
         else:
             pairs = parse_cookie_string(text)
             host = domain or (hosts[0] if hosts else "")

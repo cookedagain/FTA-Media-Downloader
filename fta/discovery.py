@@ -117,12 +117,23 @@ def search_url_for(service_id: str, query: str) -> str:
     pat = SEARCH_URLS.get((service_id or "").lower())
     if not pat:
         return ""
-    return pat.format(q=quote((query or "").strip()))
+    return pat.format(q=quote((query or "").strip(), safe=""))
+
+
+_SERVICE_ALIASES = {
+    "7plus": {"seven", "7"},
+    "9now": {"nine", "9"},
+    "10play": {"ten", "10"},
+    "my5": {"5", "five"},
+    "itvx": {"itv"},
+    "threenow": {"three"},
+}
 
 
 def _tokens(text: str) -> set:
-    stop = {"the", "tv", "channel", "network", "plus", "play", "streaming", "online", "hd"}
-    return {t for t in re.findall(r"[a-z0-9]+", str(text or "").lower())
+    stop = {"the", "tv", "channel", "network", "plus", "play",
+            "streaming", "online", "hd"}
+    return {t for t in re.findall(r"[a-z]+|[0-9]+", str(text or "").lower())
             if t and t not in stop}
 
 
@@ -137,13 +148,13 @@ def match_services(show: dict, query: str = "", region: str = "") -> list:
     for svc in registry.all_services():
         name_l = svc.name.lower()
         id_l = svc.id.lower()
+        service_toks = (_tokens(name_l) | _tokens(id_l)
+                        | _SERVICE_ALIASES.get(id_l, set()))
         score = 0
         if net_name == name_l or net_name == id_l:
             score = 100
-        elif toks & _tokens(name_l):
+        elif toks & service_toks:
             score = 50
-        elif any(t in id_l for t in toks if len(t) >= 3):
-            score = 35
         if not score:
             continue
         if want_region and want_region not in [r.upper() for r in (svc.regions or [])]:
@@ -171,25 +182,27 @@ def local_matches(query: str) -> list:
     q = (query or "").strip().lower()
     if not q:
         return []
-    out, seen = [], set()
+    out, seen = [], {}
 
     def add(kind, title, url, service=""):
         key = (kind, url or title)
         if key in seen:
-            return
-        seen.add(key)
-        out.append({"kind": kind, "title": title or url, "url": url or "",
-                    "service": service or ""})
+            return seen[key]
+        entry = {"kind": kind, "title": title or url, "url": url or "",
+                 "service": service or ""}
+        seen[key] = entry
+        out.append(entry)
+        return entry
 
     from . import pipeline, watch, subscriptions
     for rec in reversed(pipeline.read_history(500)):
         hay = ("%s %s" % (rec.get("title") or "", rec.get("url") or "")).lower()
         if q in hay:
             files = rec.get("files") or []
-            add("library", rec.get("title") or "", rec.get("url") or "",
-                rec.get("service") or "")
-            if files:
-                out[-1]["files"] = [str(f) for f in files[:3]]
+            entry = add("library", rec.get("title") or "", rec.get("url") or "",
+                        rec.get("service") or "")
+            if files and "files" not in entry:
+                entry["files"] = [str(f) for f in files[:3]]
             if len(out) >= 20:
                 return out
     for it in watch.load():

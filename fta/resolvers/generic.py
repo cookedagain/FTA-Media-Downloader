@@ -15,6 +15,7 @@ from urllib.parse import urljoin
 from .. import net
 from ..engines import proof_manifest
 from ..model import MediaPlan, StreamVariant, ResolveError
+from .previews import _meta_content
 
 OG_TITLE_RX = re.compile(r'property=["\']og:title["\']\s+content=["\']([^"\']*)')
 TITLE_RX = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
@@ -96,7 +97,7 @@ def _jsonld_urls(text: str):
                 for k in ("contentUrl", "embedUrl"):
                     v = cur.get(k)
                     if isinstance(v, str) and v.startswith("http"):
-                        out.append((v, k))
+                        out.append((html.unescape(v), k))
                 stack.extend(cur.values())
     return out
 
@@ -117,9 +118,9 @@ def _embed_url(src: str):
 
 
 def _page_title(text: str) -> str:
-    og = OG_TITLE_RX.search(text)
+    og = _meta_content(text, ("og:title",))
     if og:
-        return html.unescape(og.group(1)).strip()
+        return html.unescape(og).strip()
     t = TITLE_RX.search(text)
     return re.sub(r"\s+", " ", html.unescape(t.group(1))).strip() if t else ""
 
@@ -142,18 +143,19 @@ def resolve_generic(url: str, log=None):
     text = text.replace("\\/", "/")
     title = _page_title(text)
     raw = []
-    m = OG_VIDEO_RX.search(text)
-    if m:
-        raw.append((html.unescape(m.group(1)), "og:video"))
+    og_video = _meta_content(
+        text, ("og:video", "og:video:url", "og:video:secure_url"))
+    if og_video:
+        raw.append((html.unescape(og_video), "og:video"))
     for v, key in _jsonld_urls(text):
         raw.append((v, key))
     for m in M3U8_RX.finditer(text):
-        raw.append((m.group(0).replace("\\/", "/"), "page m3u8"))
+        raw.append((html.unescape(m.group(0)).replace("\\/", "/"), "page m3u8"))
     for m in MPD_RX.finditer(text):
-        raw.append((m.group(0).replace("\\/", "/"), "page mpd"))
+        raw.append((html.unescape(m.group(0)).replace("\\/", "/"), "page mpd"))
     if not raw:
         for m in MP4_RX.finditer(text):
-            raw.append((m.group(0).replace("\\/", "/"), "page mp4"))
+            raw.append((html.unescape(m.group(0)).replace("\\/", "/"), "page mp4"))
     if not raw:
         for m in VIDEO_SRC_RX.finditer(text):
             src = html.unescape(m.group(1)).strip()

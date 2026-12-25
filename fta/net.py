@@ -72,11 +72,10 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None and origin_of(newurl) != origin_of(req.full_url):
-            for h in ("cookie", "authorization", "proxy-authorization"):
-                for container in (new.headers, new.unredirected_hdrs):
-                    for k in list(container):
-                        if k.lower() == h:
-                            container.pop(k, None)
+            for container in (new.headers, new.unredirected_hdrs):
+                for k in list(container):
+                    if CREDENTIAL_HEADER_RX.search(str(k)):
+                        container.pop(k, None)
         return new
 
 
@@ -209,10 +208,11 @@ def _report_dead_proxy(proxy):
 
 
 def _proxy_request(url, req_headers, data, method, timeout, proxy,
-                   max_bytes=None):
+                   max_bytes=None, cookie_file=None):
     """One request through an HTTP/SOCKS proxy via requests (libs/), tolerant of
     partial bodies. Redirects are followed manually so credentials are stripped
-    when a redirect changes host and TLS verification is always on.
+    when a redirect changes host, trusted-relay cookie headers are rebuilt for
+    each hop's URL, and TLS verification is always on.
     Returns (final_url, status, bytes)."""
     requests = _proxy_libs()
     proxy = _normalize_proxy(proxy)
@@ -222,8 +222,17 @@ def _proxy_request(url, req_headers, data, method, timeout, proxy,
     verb = method or ("POST" if data is not None else "GET")
     payload = data
     for _hop in range(8):
+        hop_headers = headers
+        if cookie_file:
+            hop_headers = dict(headers)
+            for k in list(hop_headers):
+                if str(k).lower() == "cookie":
+                    hop_headers.pop(k, None)
+            cookie_header = netscape_cookie_header(cookie_file, current)
+            if cookie_header:
+                hop_headers["Cookie"] = cookie_header
         try:
-            r = requests.request(verb, current, headers=headers, data=payload,
+            r = requests.request(verb, current, headers=hop_headers, data=payload,
                                  proxies=proxies, timeout=timeout, verify=True,
                                  stream=True, allow_redirects=False)
         except Exception:
@@ -277,28 +286,67 @@ def _read_body(resp, max_bytes=None):
     headers = getattr(resp, "headers", None)
     enc = (headers.get("Content-Encoding") or "").lower() if headers else ""
     if not max_bytes:
-        return _decode_body(resp.read(), headers)
+        try:
+            raw = resp.read()
+        except http.client.IncompleteRead as e:
+            raw = e.partial or b""
+        return _decode_body(raw, headers)
     limit = int(max_bytes)
     if enc in ("gzip", "x-gzip", "deflate"):
         import zlib
-        if enc == "deflate":
-            head = resp.read(2)
-            if len(head) == 2 and ((head[0] << 8) + head[1]) % 31 == 0:
-                wbits = zlib.MAX_WBITS
+        raw = b""
+        try:
+            if enc == "deflate":
+                try:
+                    head = resp.read(2)
+                except http.client.IncompleteRead as e:
+                    head = e.partial or b""
+                raw += head
+                if len(head) == 2 and ((head[0] << 8) + head[1]) % 31 == 0:
+                    wbits = zlib.MAX_WBITS
+                else:
+                    wbits = -zlib.MAX_WBITS
+                dec = zlib.decompressobj(wbits)
+                out = bytearray(dec.decompress(head))
             else:
-                wbits = -zlib.MAX_WBITS
-            dec = zlib.decompressobj(wbits)
-            out = bytearray(dec.decompress(head))
-        else:
-            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            out = bytearray()
-        while len(out) < limit:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            out.extend(dec.decompress(chunk))
-        return bytes(out[:limit])
-    raw = resp.read(limit)
+                dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                out = bytearray()
+            while len(out) < limit:
+                try:
+                    chunk = resp.read(65536)
+                except http.client.IncompleteRead as e:
+                    chunk = e.partial or b""
+                    if chunk:
+                        raw += chunk
+                        try:
+                            out.extend(dec.decompress(chunk))
+                        except zlib.error:
+                            pass
+                    break
+                if not chunk:
+                    break
+                raw += chunk
+                try:
+                    out.extend(dec.decompress(chunk))
+                except zlib.error:
+                    if not out:
+                        try:
+                            rest = resp.read()
+                        except Exception:
+                            rest = b""
+                        return _decode_body(raw + (rest or b""), headers)[:limit]
+                    break
+            try:
+                out.extend(dec.flush())
+            except zlib.error:
+                pass
+            return bytes(out[:limit])
+        except zlib.error:
+            return _decode_body(raw, headers)[:limit]
+    try:
+        raw = resp.read(limit)
+    except http.client.IncompleteRead as e:
+        raw = e.partial or b""
     return _decode_body(raw, headers)[:limit]
 
 
@@ -336,15 +384,16 @@ def request_bytes(url, headers=None, data=None, method=None, timeout=25,
         else:
             req_headers = strip_credentials(req_headers)
             cookie_file = None
+    proxy_cookie_file = None
     if proxy and cookie_file and not any(
             str(k).lower() == "cookie" for k in req_headers):
-        # requests has no cookie jar here: carry cookies across trusted relays
-        cookie_header = netscape_cookie_header(cookie_file, url)
-        if cookie_header:
-            req_headers["Cookie"] = cookie_header
+        # requests has no cookie jar here: rebuild cookies from the file for
+        # every hop so same-origin redirects still respect cookie paths.
+        proxy_cookie_file = cookie_file
     if proxy:
         final, status, raw = _proxy_request(
-            url, req_headers, data, method, timeout, proxy, max_bytes=max_bytes)
+            url, req_headers, data, method, timeout, proxy, max_bytes=max_bytes,
+            cookie_file=proxy_cookie_file)
         return final, status, raw
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     opener = build_opener(cookie_file)

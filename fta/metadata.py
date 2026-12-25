@@ -20,8 +20,9 @@ from . import config
 
 TVMAZE_SEARCH = "https://api.tvmaze.com/search/shows?q={q}"
 
-_EP_RX = re.compile(r"\b[Ss](\d{1,2})\s*[.\- ]?[Ee](\d{1,3})\b")
-_YEAR_RX = re.compile(r"\b(19\d{2}|20\d{2})\b")
+_EP_RX = re.compile(
+    r"(?<![A-Za-z0-9])[Ss](\d{1,2})\s*[._\- ]?[Ee](\d{1,3})(?![A-Za-z0-9])")
+_YEAR_RX = re.compile(r"\((19\d{2}|20\d{2})\)\s*$")
 _BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]+')
 _WIN_RESERVED = {
     "CON", "PRN", "AUX", "NUL",
@@ -57,17 +58,18 @@ def split_series_title(title: str) -> dict:
     m = _EP_RX.search(t)
     if m:
         season, episode = int(m.group(1)), int(m.group(2))
-        show = t[:m.start()].strip(" -|,")
-        after = t[m.end():].strip(" -|,:")
+        show = t[:m.start()].strip(" ._-|,:")
+        while show and show[-1] in "([":
+            show = show[:-1].strip(" ._-|,:")
+        after = t[m.end():].strip(" ._-|,:()[]")
     ym = _YEAR_RX.search(show)
     if ym:
         year = int(ym.group(1))
-        show = (show[:ym.start()] + " " + show[ym.end():]).strip(" -|,()")
-    clean = _BAD.sub(" ", show or "")
-    clean = re.sub(r"\s+", " ", clean).strip()
-    return {"show": clean or (title or ""), "season": season, "episode": episode,
-            "year": year, "after": _BAD.sub(" ", after).strip(),
-            "clean": clean or (title or "")}
+        show = show[:ym.start()].strip(" ._-|,:")
+    show = re.sub(r"\s+", " ", _BAD.sub(" ", show or "")).strip(" ._-|,:()[]")
+    after = re.sub(r"\s+", " ", _BAD.sub(" ", after)).strip(" ._-|,:()[]")
+    return {"show": show or (title or ""), "season": season, "episode": episode,
+            "year": year, "after": after, "clean": show or (title or "")}
 
 
 def safe_component(text: str, fallback: str = "Untitled") -> str:
@@ -155,6 +157,11 @@ def write_nfo(path, plan, meta=None, kind: str = "movie") -> str:
     nfo = p.with_suffix(".nfo")
     info = plan.extra.get("tvmaze") or (meta or {}) or {}
     split = split_series_title(plan.title or p.stem)
+    if kind == "episode":
+        stem_split = split_series_title(p.stem)
+        if (stem_split["season"] is not None
+                and stem_split["episode"] is not None):
+            split = stem_split
     root = ET.Element("episodedetails" if kind == "episode" else "movie")
     if kind == "episode":
         _sub(root, "showtitle", info.get("name") or split["show"])

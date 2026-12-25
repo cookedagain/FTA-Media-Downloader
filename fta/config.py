@@ -283,7 +283,11 @@ def tail_lines(path, limit: int = 500, max_bytes: int = 512_000) -> list:
     text = tail_text(path, max_bytes=max_bytes)
     if not text:
         return []
-    lines = text.splitlines()
+    text = text.replace("\r\n", "\n")
+    lines = [line[:-1] if line.endswith("\r") else line
+             for line in text.split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
     limit = int(limit or 0)
     return lines[-limit:] if limit > 0 else lines
 
@@ -323,15 +327,16 @@ def settings() -> dict:
 
 
 def save_settings(new: dict | None = None) -> dict:
-    with _lock:
-        cur = dict(_load_settings_unlocked())
-        if new:
-            cur.update(new)
-        atomic_write_text(settings_path(),
-                          json.dumps(cur, indent=2, ensure_ascii=False))
-        _cache["settings"] = cur
-        _cache["settings_sig"] = _settings_sig()
-        return dict(cur)
+    with STATE_LOCK:
+        with _lock:
+            cur = dict(_load_settings_unlocked())
+            if new:
+                cur.update(new)
+            atomic_write_text(settings_path(),
+                              json.dumps(cur, indent=2, ensure_ascii=False))
+            _cache["settings"] = cur
+            _cache["settings_sig"] = _settings_sig()
+            return dict(cur)
 
 
 def reset_cache():

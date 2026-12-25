@@ -25,15 +25,26 @@ def _safe(text: str) -> str:
 def _stitch_url(url: str) -> str:
     """Fill the device query fields Pluto's stitcher requires (HTTP 400 without
     deviceMake/deviceModel/deviceType); non-empty values already in the feed
-    URL are kept."""
+    URL are kept and repeated query keys are preserved."""
     parts = urllib.parse.urlsplit(url)
-    query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+    pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
     for key, value in (("deviceMake", "Chrome"), ("deviceModel", "Chrome"),
                        ("deviceType", "web"), ("appName", "web")):
-        if not query.get(key):
-            query[key] = value
+        if any(k == key and v for k, v in pairs):
+            continue
+        replaced = False
+        new_pairs = []
+        for k, v in pairs:
+            if k == key and not v and not replaced:
+                new_pairs.append((k, value))
+                replaced = True
+            elif not (k == key and not v):
+                new_pairs.append((k, v))
+        if not replaced:
+            new_pairs.append((key, value))
+        pairs = new_pairs
     return urllib.parse.urlunsplit(
-        (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query),
+        (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(pairs),
          parts.fragment))
 
 
@@ -57,13 +68,21 @@ def pluto(url: str, log=None):
     pick = None
     for ch in channels:
         cs = str(ch.get("slug") or "").lower()
-        if cs == slug or cs.startswith(slug + "-"):
+        if cs == slug:
             pick = ch
             break
     if pick is None:
         for ch in channels:
             cs = str(ch.get("slug") or "").lower()
-            if cs and cs in (url or "").lower():
+            if cs and cs.startswith(slug + "-"):
+                pick = ch
+                break
+    if pick is None:
+        segments = {seg.lower() for seg in
+                    urllib.parse.urlsplit(url or "").path.split("/") if seg}
+        for ch in channels:
+            cs = str(ch.get("slug") or "").lower()
+            if cs and cs in segments:
                 pick = ch
                 break
     if pick is None:

@@ -92,10 +92,11 @@ def fetch_keys_remote(pssh_b64: str, license_url: str, service: str = "",
     """
     if pssh_b64 or kid or content_id:
         hit = keys.cached_keys(pssh_b64, kid, content_id)
-        if hit:
+        cached = hit.get("keys") if isinstance(hit, dict) else hit
+        if cached:
             if log:
                 log.info("keys present in cache")
-            return hit["keys"] if isinstance(hit, dict) else hit
+            return cached
     if not license_url:
         raise keys.KeyError_("no license endpoint is known for this service")
     if log:

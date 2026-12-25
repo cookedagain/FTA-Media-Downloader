@@ -159,12 +159,17 @@ def cmd_completion(args):
         print("    batch) COMPREPLY=( $(compgen -W \"--out --audio --duration "
               "--quality --container --audio-format --audio-codec --audio-lang "
               "--subs --sub-langs --threads --rate-limit --hook --archive "
-              "--skip-existing\" -- \"$cur\") ) ;;")
-        print("    get) COMPREPLY=( $(compgen -W \"--out --audio --duration "
+              "--skip-existing --jobs\" -- \"$cur\") ) ;;")
+        print("    get) COMPREPLY=( $(compgen -W \"--json --out --audio --duration "
               "--quality --container --audio-format --audio-codec --audio-lang "
               "--subs --sub-langs --threads --rate-limit --hook --archive\" -- \"$cur\") ) ;;")
-        print("    history) COMPREPLY=( $(compgen -W \"--limit --json --csv --stats\" -- \"$cur\") ) ;;")
-        print("    playlist) COMPREPLY=( $(compgen -W \"--out --root\" -- \"$cur\") ) ;;")
+        print("    services) COMPREPLY=( $(compgen -W \"--json --region --status "
+              "--check --workers\" -- \"$cur\") ) ;;")
+        print("    doctor) COMPREPLY=( $(compgen -W \"--json\" -- \"$cur\") ) ;;")
+        print("    history) COMPREPLY=( $(compgen -W \"--limit --json --csv --stats --ok --failed\" -- \"$cur\") ) ;;")
+        print("    playlist) COMPREPLY=( $(compgen -W \"--out --root --search --service\" -- \"$cur\") ) ;;")
+        print("    verify|repair|organize|dupes) COMPREPLY=( $(compgen -W \"--json --root "
+              "--library --dry-run --delete --layout plex jellyfin kodi flat\" -- \"$cur\") ) ;;")
         print("  esac")
         print("}")
         print("complete -F _fta_complete fta")
@@ -173,16 +178,22 @@ def cmd_completion(args):
 
 
 def cmd_get(args):
+    import json
+    as_json = bool(getattr(args, "json", False))
     log = config.log("cli")
-    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    if not as_json:
+        log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
     opts = _dl_opts(args)
+    episode_rows = []
     try:
         plan = pipeline.resolve(args.url, log=log)
-        print("title:", plan.title or "(untitled)")
+        if not as_json:
+            print("title:", plan.title or "(untitled)")
         eps = plan.extra.get("episodes") or []
         if eps and not plan.streams:
             # a show/playlist link resolves to an episode list: download each
-            print("show/playlist: %d episode(s) - downloading all" % len(eps))
+            if not as_json:
+                print("show/playlist: %d episode(s) - downloading all" % len(eps))
             files, fails = [], 0
             for j, ep in enumerate(eps, 1):
                 u = ep.get("url") if isinstance(ep, dict) else ep
@@ -198,14 +209,29 @@ def cmd_get(args):
                         **opts)
                     got = r2.get("files", []) if isinstance(r2, dict) else []
                     files.extend(got)
-                    print("  [%d/%d] %s -> %s" % (j, len(eps), label[:60],
-                                                  ", ".join(got) or "(nothing)"))
+                    episode_rows.append({"title": label, "url": str(u),
+                                         "ok": True, "files": got, "error": ""})
+                    if not as_json:
+                        print("  [%d/%d] %s -> %s" % (j, len(eps), label[:60],
+                                                      ", ".join(got) or "(nothing)"))
                 except Exception as ex:
                     fails += 1
-                    print("  [%d/%d] failed: %s" % (j, len(eps), ex))
-            print("saved:", ", ".join(files) or "(nothing)")
-            if fails:
-                print("%d episode(s) failed" % fails)
+                    episode_rows.append({"title": label, "url": str(u),
+                                         "ok": False, "files": [], "error": str(ex)})
+                    if not as_json:
+                        print("  [%d/%d] failed: %s" % (j, len(eps), ex))
+            if as_json:
+                print(json.dumps({
+                    "ok": bool(files), "url": args.url,
+                    "title": plan.title or "", "engine": plan.engine,
+                    "service": plan.service or "", "files": files,
+                    "episodes": episode_rows,
+                    "failed": fails,
+                }, ensure_ascii=False, indent=1))
+            else:
+                print("saved:", ", ".join(files) or "(nothing)")
+                if fails:
+                    print("%d episode(s) failed" % fails)
             return 0 if files else 1
         res = pipeline.download(plan, outdir=args.out, log=log,
                                 progress=lambda kind, d: None,
@@ -215,13 +241,28 @@ def cmd_get(args):
                                 archive_mode=(True if getattr(args, "archive", False) else None),
                                 **opts)
     except FtaError as ex:
-        print("failed:", ex)
+        if as_json:
+            print(json.dumps({"ok": False, "url": args.url, "files": [],
+                              "episodes": episode_rows, "error": str(ex)},
+                             ensure_ascii=False, indent=1))
+        else:
+            print("failed:", ex)
         return 2
-    print("saved:", ", ".join(res.get("files", [])) or "(nothing)")
-    return 0 if res.get("files") else 1
+    files = res.get("files", []) if isinstance(res, dict) else []
+    if as_json:
+        print(json.dumps({
+            "ok": bool(files), "url": args.url, "title": plan.title or "",
+            "engine": plan.engine, "service": plan.service or "",
+            "files": files, "episodes": [],
+        }, ensure_ascii=False, indent=1))
+    else:
+        print("saved:", ", ".join(files) or "(nothing)")
+    return 0 if files else 1
 
 
 def cmd_services(args):
+    import json
+    as_json = bool(getattr(args, "json", False))
     svcs = registry.all_services()
     if args.region:
         svcs = [s for s in svcs if args.region.lower() in [r.lower() for r in s.regions]]
@@ -231,20 +272,35 @@ def cmd_services(args):
     if getattr(args, "check", False):
         from . import health
         n = len(svcs)
-        print("checking %d service%s..." % (n, "" if n == 1 else "s"))
+        if not as_json:
+            print("checking %d service%s..." % (n, "" if n == 1 else "s"))
         last = [0]
 
         def prog(_r, done, total):
-            if done - last[0] >= 50 or done == total:
+            if not as_json and (done - last[0] >= 50 or done == total):
                 last[0] = done
                 print("  %d/%d" % (done, total))
         res = health.sweep(svcs, workers=int(args.workers or 8), progress=prog)
         counts = health.summary(res)
+        if as_json:
+            print(json.dumps({"verdicts": counts, "results": res},
+                             ensure_ascii=False, indent=1))
+            return 0
         print("verdicts: " + (", ".join("%s=%d" % kv for kv in sorted(counts.items()))
                               or "none"))
         for r in sorted(res, key=lambda x: (x["verdict"] != "dead", x["verdict"] != "blocked")):
             if r["verdict"] in ("dead", "blocked"):
                 print("  %-8s %-12s %s" % (r["verdict"], r["id"], r.get("detail", "")[:60]))
+        return 0
+    if as_json:
+        rows = []
+        for s in sorted(svcs, key=lambda x: (x.regions[0] if x.regions else "", x.name.lower())):
+            rows.append({
+                "id": s.id, "name": s.name, "regions": list(s.regions),
+                "category": s.category, "access": s.access, "auth": s.auth,
+                "drm": s.drm, "status": s.status, "note": s.note,
+            })
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
         return 0
     for s in sorted(svcs, key=lambda x: (x.regions[0] if x.regions else "", x.name.lower())):
         st = " [%s]" % s.status if s.status else ""
@@ -370,8 +426,16 @@ def cmd_relay(args):
 def cmd_batch(args):
     """Download a list of URLs (file: one per line, # comments ok; or - for stdin)."""
     from pathlib import Path
+    import threading
     log = config.log("cli")
-    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    out_lock = threading.Lock()
+
+    def emit(line):
+        with out_lock:
+            print(line)
+
+    log.listeners.append(
+        lambda line: emit("  " + line.split("] ", 1)[-1]))
     src = args.file
     try:
         if src == "-":
@@ -396,18 +460,19 @@ def cmd_batch(args):
     arch = True if getattr(args, "archive", False) else None
     duration = int(getattr(args, "duration", 0) or 0)
     opts = _dl_opts(args)
-    for i, u in enumerate(urls, 1):
+
+    def run_one(idx, u, out):
         if u in done_urls:
-            print("[%d/%d] %s" % (i, len(urls), u[:110]))
-            print("  skipped (already downloaded, file exists)")
-            skipped += 1
-            continue
-        print("[%d/%d] %s" % (i, len(urls), u[:110]))
+            out("[%d/%d] %s" % (idx, len(urls), u[:110]))
+            out("  skipped (already downloaded, file exists)")
+            return 0, 0, 1
+        out("[%d/%d] %s" % (idx, len(urls), u[:110]))
+        okc = failc = 0
         try:
             plan = pipeline.resolve(u, log=log)
             eps = plan.extra.get("episodes") or []
             if eps and not plan.streams:
-                print("  (%d episodes - expanding)" % len(eps))
+                out("  (%d episodes - expanding)" % len(eps))
                 for j, ep in enumerate(eps, 1):
                     eu = ep.get("url") if isinstance(ep, dict) else ep
                     try:
@@ -416,22 +481,55 @@ def cmd_batch(args):
                                               progress=lambda *a: None, audio_only=audio,
                                               post_hook=hook, duration=duration,
                                               archive_mode=arch, **opts)
-                        print("  ep %d/%d -> %s" % (j, len(eps),
-                                                    ", ".join(r.get("files", [])) or "(nothing)"))
-                        ok += 1
+                        out("  ep %d/%d -> %s" % (
+                            j, len(eps), ", ".join(r.get("files", [])) or "(nothing)"))
+                        okc += 1
                     except Exception as ex:
-                        print("  ep %d ERROR: %s" % (j, ex))
-                        fail += 1
-                continue
+                        out("  ep %d ERROR: %s" % (j, ex))
+                        failc += 1
+                return okc, failc, 0
             res = pipeline.download(plan, outdir=args.out, log=log,
                                     progress=lambda *a: None, audio_only=audio,
                                     post_hook=hook, duration=duration,
                                     archive_mode=arch, **opts)
-            print("  saved:", ", ".join(res.get("files", [])) or "(nothing)")
-            ok += 1
+            out("  saved: " + (", ".join(res.get("files", [])) or "(nothing)"))
+            okc += 1
         except Exception as ex:
-            print("  ERROR:", ex)
-            fail += 1
+            out("  ERROR: %s" % ex)
+            failc += 1
+        return okc, failc, 0
+
+    try:
+        jobs = max(1, int(getattr(args, "jobs", 1) or 1))
+    except (TypeError, ValueError):
+        jobs = 1
+    if jobs <= 1 or len(urls) <= 1:
+        for i, u in enumerate(urls, 1):
+            a, b, c = run_one(i, u, emit)
+            ok += a
+            fail += b
+            skipped += c
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def parallel_one(item):
+            idx, u = item
+            buf = []
+            a, b, c = run_one(idx, u, buf.append)
+            with out_lock:
+                for line in buf:
+                    print(line)
+                try:
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+            return a, b, c
+
+        with ThreadPoolExecutor(max_workers=min(jobs, len(urls))) as pool:
+            for a, b, c in pool.map(parallel_one, enumerate(urls, 1)):
+                ok += a
+                fail += b
+                skipped += c
     print("batch done: %d ok, %d failed%s" % (
         ok, fail, ", %d skipped" % skipped if skipped else ""))
     return 0 if fail == 0 else 1
@@ -780,7 +878,16 @@ def cmd_history(args):
     import json
     from . import library
     query = " ".join(getattr(args, "query", None) or []).strip()
-    rows = library.search_history(query, limit=int(getattr(args, "limit", 0) or 0))
+    ok_filter = None
+    if getattr(args, "failed", False) and not getattr(args, "ok_only", False):
+        ok_filter = False
+    elif getattr(args, "ok_only", False) and not getattr(args, "failed", False):
+        ok_filter = True
+    elif getattr(args, "ok_only", False) and getattr(args, "failed", False):
+        print("history: choose either --ok or --failed, not both")
+        return 2
+    rows = library.search_history(query, limit=int(getattr(args, "limit", 0) or 0),
+                                  ok=ok_filter)
     if getattr(args, "json", False):
         print(json.dumps(rows, ensure_ascii=False, indent=1))
         return 0
@@ -830,7 +937,10 @@ def cmd_playlist(args):
     out = getattr(args, "out", None) or str(
         config.downloads_dir() / "fta-library.m3u8")
     try:
-        n = library.export_playlist(out, root=getattr(args, "root", None) or None)
+        n = library.export_playlist(
+            out, root=getattr(args, "root", None) or None,
+            query=getattr(args, "search", "") or "",
+            service=getattr(args, "service", "") or "")
     except OSError as ex:
         print("playlist export failed:", ex)
         return 1
@@ -840,67 +950,95 @@ def cmd_playlist(args):
 
 def cmd_verify(args):
     """Re-hash the library against the archive sidecars; flag missing/corrupt."""
+    import json
     from . import library
     root = getattr(args, "library", None) or None
     report = library.verify(root=root)
-    for r in report["rows"]:
-        if r["status"] == "missing":
-            print("missing: %s" % r["file"])
-        elif r["status"] == "corrupt":
-            print("corrupt: %s (sidecar sha256 mismatch)" % r["file"])
-    print("verified %d file(s): %d ok, %d missing, %d corrupt" % (
-        report["checked"], report["ok"], report["missing"], report["corrupt"]))
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=1))
+    else:
+        for r in report["rows"]:
+            if r["status"] == "missing":
+                print("missing: %s" % r["file"])
+            elif r["status"] == "corrupt":
+                print("corrupt: %s (sidecar sha256 mismatch)" % r["file"])
+        print("verified %d file(s): %d ok, %d missing, %d corrupt" % (
+            report["checked"], report["ok"], report["missing"], report["corrupt"]))
     return 0 if not (report["missing"] or report["corrupt"]) else 1
 
 
 def cmd_repair(args):
     """Re-download missing/corrupt library files from history."""
+    import json
     from . import library
+    as_json = bool(getattr(args, "json", False))
     log = config.log("repair")
-    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    if not as_json:
+        log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
     res = library.repair(root=getattr(args, "root", None) or None,
                          dry_run=bool(getattr(args, "dry_run", False)), log=log)
-    for row in res["rows"]:
-        if row["action"] == "skipped":
-            print("skipped: %s (%s)" % (row["file"], row.get("error", "")))
-        elif row["action"] == "failed":
-            print("failed: %s (%s)" % (row["file"], row.get("error", "")))
-        elif row["action"] == "would-repair":
-            print("would repair: %s (%s)" % (row["file"], row["status"]))
-        elif row["action"] == "repaired":
-            print("repaired: %s -> %s" % (row["file"], ", ".join(row.get("files") or [])))
-            if row.get("backup"):
-                print("  corrupt copy kept at %s" % row["backup"])
-    print("repair%s: %d planned, %d repaired, %d failed, %d skipped" % (
-        " (dry run)" if res["dry_run"] else "", res["planned"], res["repaired"],
-        res["failed"], res["skipped"]))
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        for row in res["rows"]:
+            if row["action"] == "skipped":
+                print("skipped: %s (%s)" % (row["file"], row.get("error", "")))
+            elif row["action"] == "failed":
+                print("failed: %s (%s)" % (row["file"], row.get("error", "")))
+            elif row["action"] == "would-repair":
+                print("would repair: %s (%s)" % (row["file"], row["status"]))
+            elif row["action"] == "repaired":
+                print("repaired: %s -> %s" % (row["file"], ", ".join(row.get("files") or [])))
+                if row.get("backup"):
+                    print("  corrupt copy kept at %s" % row["backup"])
+        print("repair%s: %d planned, %d repaired, %d failed, %d skipped" % (
+            " (dry run)" if res["dry_run"] else "", res["planned"], res["repaired"],
+            res["failed"], res["skipped"]))
     return 0 if not res["failed"] else 1
 
 
 def cmd_organize(args):
     """Move library files into the Show/Season folder layout."""
+    import json
     from . import library
     layout = getattr(args, "layout", None) or config.settings().get("library_layout") or "plex"
+    as_json = bool(getattr(args, "json", False))
+    log = config.log("organize")
+    if as_json:
+        log.listeners = []
     res = library.organize(layout=layout, root=getattr(args, "root", None) or None,
                            dry_run=bool(getattr(args, "dry_run", False)),
-                           log=config.log("organize"))
-    for row in res["planned"]:
-        print("would move: %s -> %s" % (row["file"], row["target"]))
-    for row in res["skipped"]:
-        print("skipped: %s (%s)" % (row["file"], row.get("reason", "target exists")))
-    for row in res["errors"]:
-        print("error: %s (%s)" % (row["file"], row.get("error", "")))
-    print("organize%s [%s]: %d moved, %d planned, %d skipped, %d errors" % (
-        " (dry run)" if res["dry_run"] else "", layout, res["moved"],
-        len(res["planned"]), len(res["skipped"]), len(res["errors"])))
+                           log=log)
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        for row in res["planned"]:
+            print("would move: %s -> %s" % (row["file"], row["target"]))
+        for row in res["skipped"]:
+            print("skipped: %s (%s)" % (row["file"], row.get("reason", "target exists")))
+        for row in res["errors"]:
+            print("error: %s (%s)" % (row["file"], row.get("error", "")))
+        print("organize%s [%s]: %d moved, %d planned, %d skipped, %d errors" % (
+            " (dry run)" if res["dry_run"] else "", layout, res["moved"],
+            len(res["planned"]), len(res["skipped"]), len(res["errors"])))
     return 0 if not res["errors"] else 1
 
 
 def cmd_dupes(args):
     """Find duplicate library files by SHA-256 (optionally remove extras)."""
+    import json
     from . import library
     root = getattr(args, "root", None) or None
     groups = library.find_duplicates(root=root)
+    as_json = bool(getattr(args, "json", False))
+    removed = None
+    if getattr(args, "delete", False):
+        removed = library.remove_duplicates(root=root, dry_run=False,
+                                            log=config.log("dupes"))
+    if as_json:
+        print(json.dumps({"groups": groups, "removed": removed},
+                         ensure_ascii=False, indent=1))
+        return 0
     if not groups:
         print("no duplicate files found")
         return 0
@@ -908,11 +1046,11 @@ def cmd_dupes(args):
         print("duplicate group %s:" % g["sha256"][:16])
         for f in g["files"]:
             print("  " + f)
-    if getattr(args, "delete", False):
-        res = library.remove_duplicates(root=root, dry_run=False, log=config.log("dupes"))
-        for f in res["removed"]:
+    if removed is not None:
+        for f in removed["removed"]:
             print("removed duplicate:", f)
-        print("removed %d duplicate file(s), kept %d" % (len(res["removed"]), len(res["kept"])))
+        print("removed %d duplicate file(s), kept %d" % (
+            len(removed["removed"]), len(removed["kept"])))
     else:
         print("%d duplicate group(s); re-run with --delete to remove the extra copies" % len(groups))
     return 0
@@ -1179,22 +1317,29 @@ def cmd_find(args):
 
 
 def cmd_doctor(args):
+    import json
     import platform
     from . import cookies, keys, licenses, relay, freeproxy, engines
-    print("FTA %s | Python %s | %s" % (VERSION, platform.python_version(), platform.system()))
-    print("home:", config.install_dir())
+    as_json = bool(getattr(args, "json", False))
+    info = {
+        "version": VERSION,
+        "python": platform.python_version(),
+        "system": platform.system(),
+        "home": str(config.install_dir()),
+        "tools": {},
+        "libraries": {},
+        "key_layer": {},
+        "relays": {},
+    }
     import importlib
     try:
         importlib.import_module("tkinter")
         tk = "ok"
     except Exception:
         tk = "missing"
-    print("tkinter:", tk)
-    tool_txt = []
+    info["tkinter"] = tk
     for t in ("yt-dlp", "ffmpeg", "ffprobe", "N_m3u8DL-RE"):
-        tool_txt.append("%s=%s" % (t, "ok" if engines.find_tool(t) else "MISSING"))
-    print("tools:", ", ".join(tool_txt))
-    libs = []
+        info["tools"][t] = "ok" if engines.find_tool(t) else "MISSING"
     try:
         libs_dir = config.libs_dir()
         if libs_dir.is_dir() and str(libs_dir) not in sys.path:
@@ -1204,26 +1349,47 @@ def cmd_doctor(args):
     for mod in ("requests", "socks", "Crypto", "pywidevine"):
         try:
             importlib.import_module(mod)
-            libs.append("%s=ok" % mod)
+            info["libraries"][mod] = "ok"
         except Exception:
-            libs.append("%s=missing" % mod)
-    print("libraries:", ", ".join(libs))
+            info["libraries"][mod] = "missing"
     try:
         kst = keys.status()
-        print("key layer:", "ready" if kst["ready"] else "waiting for a device file",
-              "| device:", kst["device"] or "not set")
+        info["key_layer"] = {
+            "ready": bool(kst["ready"]), "device": kst["device"] or "",
+            "state": "ready" if kst["ready"] else "waiting for a device file",
+        }
     except Exception as ex:
-        print("key layer: error (%s)" % ex)
+        info["key_layer"] = {"ready": False, "device": "",
+                             "state": "error (%s)" % ex}
     from . import registry as _reg
     drm_count = len(_reg.drm_services())
-    print("key layer coverage: %d of %d services declare protected streams"
-          % (drm_count, len(_reg.all_services())))
+    total_svcs = len(_reg.all_services())
+    info["key_layer_coverage"] = {"drm_services": drm_count, "services": total_svcs}
     cfg = config.settings()
+    info["relays"] = {
+        "user": len(relay.load_relays()),
+        "free_pools": sorted(freeproxy.load_cache().keys()),
+        "use_free_relays": bool(cfg.get("use_free_relays", False)),
+    }
+    info["cookies"] = len(cookies.status())
+    info["license_endpoints"] = len(licenses.load_map())
+    if as_json:
+        print(json.dumps(info, ensure_ascii=False, indent=1))
+        return 0
+    print("FTA %s | Python %s | %s" % (info["version"], info["python"], info["system"]))
+    print("home:", info["home"])
+    print("tkinter:", tk)
+    print("tools:", ", ".join("%s=%s" % kv for kv in info["tools"].items()))
+    print("libraries:", ", ".join("%s=%s" % kv for kv in info["libraries"].items()))
+    kl = info["key_layer"]
+    print("key layer:", kl.get("state", ""), "| device:", kl.get("device") or "not set")
+    print("key layer coverage: %d of %d services declare protected streams"
+          % (drm_count, total_svcs))
+    rel = info["relays"]
     print("relays: user=%d free_pools=%s use_free_relays=%s" % (
-        len(relay.load_relays()), ",".join(sorted(freeproxy.load_cache().keys())) or "none",
-        cfg.get("use_free_relays", False)))
-    print("cookies:", len(cookies.status()), "service session(s)")
-    print("license endpoints:", len(licenses.load_map()))
+        rel["user"], ",".join(rel["free_pools"]) or "none", rel["use_free_relays"]))
+    print("cookies:", info["cookies"], "service session(s)")
+    print("license endpoints:", info["license_endpoints"])
     return 0
 
 
@@ -1246,6 +1412,8 @@ def _main(argv=None):
                    help="print the resolved plan as JSON")
     g = sub.add_parser("get")
     g.add_argument("url")
+    g.add_argument("--json", action="store_true",
+                   help="print the download result as JSON (logs suppressed)")
     g.add_argument("--out", default=None)
     g.add_argument("--audio", action="store_true",
                    help="extract audio only (format from Settings > Audio)")
@@ -1267,6 +1435,8 @@ def _main(argv=None):
                    help="archive mode: save the source page snapshot + metadata hash")
     b.add_argument("--skip-existing", dest="skip_existing", action="store_true",
                    help="skip URLs already in history whose downloaded file still exists")
+    b.add_argument("--jobs", type=int, default=1,
+                   help="download up to N URLs in parallel (default 1)")
     _add_download_opts(b)
     w = sub.add_parser("watch")
     w.add_argument("action", nargs="?", default="list", choices=["add", "list", "remove", "check"])
@@ -1283,6 +1453,7 @@ def _main(argv=None):
     s.add_argument("--check", action="store_true",
                    help="live-check services (slow sweep, verdicts saved)")
     s.add_argument("--workers", type=int, default=8)
+    s.add_argument("--json", action="store_true", help="print services/report as JSON")
     r = sub.add_parser("relay")
     r.add_argument("action", choices=["add", "list", "check", "remove", "route", "free",
                                       "speed", "best"])
@@ -1313,7 +1484,8 @@ def _main(argv=None):
     kk.add_argument("action", nargs="?", default="list", choices=["list", "add", "remove", "fetch"])
     kk.add_argument("kid_key", nargs="?", default="")
     kk.add_argument("extra", nargs="?", default="")
-    sub.add_parser("doctor")
+    dc = sub.add_parser("doctor")
+    dc.add_argument("--json", action="store_true", help="print the report as JSON")
     u = sub.add_parser("update")
     u.add_argument("--force", action="store_true",
                    help="also reinstall ffmpeg/N_m3u8DL-RE from their latest builds")
@@ -1336,26 +1508,38 @@ def _main(argv=None):
     hs.add_argument("--csv", default="", help="export matching rows to a CSV file")
     hs.add_argument("--stats", action="store_true",
                     help="print summary counts (total, ok/failed, per-service)")
+    hs.add_argument("--ok", dest="ok_only", action="store_true",
+                    help="only show successful downloads")
+    hs.add_argument("--failed", action="store_true",
+                    help="only show failed downloads")
     pl = sub.add_parser("playlist",
                         help="export existing library media as an .m3u8 playlist")
     pl.add_argument("--out", default=None,
                     help="playlist path (default: downloads/fta-library.m3u8)")
     pl.add_argument("--root", default=None,
                     help="library folder to scan (default: settings/downloads)")
+    pl.add_argument("--search", default="",
+                    help="only include entries matching all words")
+    pl.add_argument("--service", default="",
+                    help="only include entries from this service id/name")
     vp = sub.add_parser("verify")
     vp.add_argument("--library", default=None,
                     help="verify a library folder (also scans its sidecars)")
+    vp.add_argument("--json", action="store_true", help="print the report as JSON")
     rp = sub.add_parser("repair")
     rp.add_argument("--root", default=None)
     rp.add_argument("--dry-run", dest="dry_run", action="store_true")
+    rp.add_argument("--json", action="store_true", help="print the report as JSON")
     og = sub.add_parser("organize")
     og.add_argument("--layout", default=None,
                     choices=["plex", "jellyfin", "kodi", "flat"])
     og.add_argument("--root", default=None)
     og.add_argument("--dry-run", dest="dry_run", action="store_true")
+    og.add_argument("--json", action="store_true", help="print the report as JSON")
     dp = sub.add_parser("dupes")
     dp.add_argument("--root", default=None)
     dp.add_argument("--delete", action="store_true")
+    dp.add_argument("--json", action="store_true", help="print the report as JSON")
     sb = sub.add_parser("sub")
     sb.add_argument("action", nargs="?", default="list",
                     choices=["add", "list", "remove", "check", "import"])

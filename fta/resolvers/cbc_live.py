@@ -25,7 +25,7 @@ from ..model import MediaPlan, StreamVariant, ResolveError
 
 VALIDATE_URL = "https://services.radio-canada.ca/media/validation/v2/"
 LIVE_RX = re.compile(
-    r"gem\.cbc\.ca/(?:live(?:-event)?|channel)/(\d+|[a-z0-9-]+)", re.I)
+    r"gem\.cbc\.ca/(?:live(?:-event)?|channel)/(live-event/\d+|\d+|[a-z0-9-]+)", re.I)
 BAD_FN = re.compile(r'[\\/:*?"<>|]+')
 
 
@@ -68,12 +68,13 @@ def _items(data: dict):
 
 def _match_item(data: dict, slug: str, num: str):
     for it in _items(data):
-        url = str(it.get("url") or "")
+        url = str(it.get("url") or "").strip("/")
         key = str(it.get("key") or "")
-        if slug and (url.rstrip("/").endswith("/" + slug) or key == slug):
+        if slug and (url == slug.strip("/")
+                     or url.endswith("/" + slug.strip("/")) or key == slug):
             return it
         if num and (key.partition("-")[0] == num
-                    or url.rstrip("/").rsplit("/", 1)[-1] == num
+                    or url.rsplit("/", 1)[-1] == num
                     or str(it.get("formattedIdMedia")) == num):
             return it
     return None

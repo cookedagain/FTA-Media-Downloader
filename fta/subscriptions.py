@@ -300,7 +300,7 @@ def _download_entry(url: str, audio_only: bool = False, log=None) -> dict:
     return res
 
 
-def _prune_files(item: dict, keep_latest: int, log=None) -> int:
+def _prune_files(item: dict, keep_latest: int, log=None, siblings=None) -> int:
     keep = int(keep_latest or 0)
     records = item.get("downloads") or []
     if keep <= 0 or len(records) <= keep:
@@ -311,6 +311,31 @@ def _prune_files(item: dict, keep_latest: int, log=None) -> int:
         return os.path.normcase(os.path.abspath(str(path)))
 
     kept_paths = {_norm(f) for rec in recent for f in (rec.get("files") or [])}
+    others = load() if siblings is None else siblings
+    my_id = item.get("id")
+    for other in others or []:
+        if not isinstance(other, dict):
+            continue
+        if other is item or (my_id and other.get("id") == my_id):
+            continue
+        for rec in (other.get("downloads") or []):
+            for f in (rec.get("files") or []):
+                kept_paths.add(_norm(f))
+    old_urls = {str(rec.get("url") or "").strip() for rec in old
+                if str(rec.get("url") or "").strip()}
+    candidate = {_norm(f) for rec in old for f in (rec.get("files") or [])}
+    from . import library
+    if candidate:
+        try:
+            for hrec in library.load_history_raw():
+                hurl = str(hrec.get("url") or "").strip()
+                if not hurl or hurl in old_urls:
+                    continue
+                for f in (hrec.get("files") or []):
+                    if _norm(f) in candidate:
+                        kept_paths.add(_norm(f))
+        except Exception:
+            pass
     removed = 0
     removed_paths = []
     for rec in old:
@@ -318,12 +343,7 @@ def _prune_files(item: dict, keep_latest: int, log=None) -> int:
             if _norm(f) in kept_paths:
                 continue  # the same file is still referenced by a kept record
             p = Path(str(f))
-            extras = [p, Path(str(p) + ".fta.json"), p.with_suffix(".fta.json"),
-                      Path(str(p) + ".source.html"), p.with_suffix(".nfo"),
-                      Path(str(p) + ".info.json"), p.with_suffix(".info.json")]
-            for sub in (".srt", ".vtt", ".ass", ".ssa"):
-                extras.append(Path(str(p) + sub))
-            for target in dict.fromkeys(extras):
+            for target in dict.fromkeys(library._related_paths(p)):
                 try:
                     if target.is_file():
                         target.unlink()
@@ -336,7 +356,6 @@ def _prune_files(item: dict, keep_latest: int, log=None) -> int:
             log.info("subscription retention: removed old item %s" % str(rec.get("title") or rec.get("url"))[:80])
     if removed_paths:
         try:
-            from . import library
             library.remove_history_paths(removed_paths)
         except Exception:
             pass
@@ -360,7 +379,8 @@ def record_download(sub_id: str, entry, files) -> int:
         item.setdefault("downloads", []).append({
             "url": url, "title": title or "",
             "files": files, "at": int(time.time())})
-        pruned = _prune_files(item, int(item.get("keep_latest") or 0))
+        pruned = _prune_files(item, int(item.get("keep_latest") or 0),
+                              siblings=items)
         save(items)
     return pruned
 
@@ -449,7 +469,9 @@ def _check_one(sub_id: str, queue=None, download=None, fetch=None, log=None) -> 
     elif selected and queue is not None:
         try:
             if hasattr(queue, "add_many_for_sub"):
-                queue.add_many_for_sub(sub_id, selected)
+                queue.add_many_for_sub(
+                    sub_id, selected,
+                    audio_only=bool(item.get("audio_only")))
             else:
                 queue.add_many(urls)
             delivered_keys.update(urls)

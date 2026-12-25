@@ -7,6 +7,7 @@ from __future__ import annotations
 import html
 import json
 import re
+from urllib.parse import urljoin
 
 from .. import config, net
 from ..model import MediaPlan, StreamVariant, ResolveError
@@ -19,7 +20,9 @@ THREENOW_EP_RX = re.compile(
     re.I)
 THREENOW_SHOW_RX = re.compile(r"threenow\.co\.nz/shows/([a-z0-9-]+)(?:/mac_sh_(\d+))?", re.I)
 THREENOW_OG_TITLE_RX = re.compile(r'property=["\']og:title["\']\s+content=["\']([^"\']*)')
-RSS_LINK_RX = re.compile(r'href=["\']([^"\']+\.rss)["\']|https?://[^"\'\s<>]+\.rss', re.I)
+RSS_LINK_RX = re.compile(
+    r'href=["\']([^"\']+\.rss(?:\?[^"\']*)?(?:#[^"\']*)?)["\']'
+    r'|https?://[^"\'\s<>]+\.rss(?:\?[^"\'\s<>]*)?', re.I)
 RSS_ITEM_RX = re.compile(r"<item>(.*?)</item>", re.S | re.I)
 RSS_TITLE_RX = re.compile(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", re.S | re.I)
 RSS_ENCL_RX = re.compile(r'<enclosure[^>]+url=["\']([^"\']+)["\']', re.I)
@@ -160,7 +163,7 @@ def threenow(url, log=None):
 
 def _rss_feed_url(url):
     """The RSS feed an RNZ program page advertises (or the URL itself if it's a feed)."""
-    if url.lower().endswith(".rss"):
+    if url.lower().split("?", 1)[0].split("#", 1)[0].endswith(".rss"):
         return url
     try:
         text = net.fetch_text(url, timeout=30)
@@ -168,7 +171,8 @@ def _rss_feed_url(url):
         raise ResolveError("couldn't read the RNZ page: %s" % e)
     m = RSS_LINK_RX.search(text)
     if m:
-        return m.group(1) if m.group(1) else m.group(0)
+        href = m.group(1) if m.group(1) else m.group(0)
+        return urljoin(url, html.unescape(href))
     if re.search(r"rnz\.co\.nz/(?:national/)?programmes/([a-z0-9-]+)", url, re.I):
         slug = re.search(r"programmes/([a-z0-9-]+)", url, re.I).group(1)
         return "https://www.rnz.co.nz/podcasts/%s.rss" % slug

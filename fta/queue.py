@@ -12,7 +12,7 @@ from .model import FtaError, DownloadCanceled
 
 class QueueItem:
     def __init__(self, url: str, service: str = "", service_name: str = "",
-                 duration: int = 0, job_id: str = ""):
+                 duration: int = 0, job_id: str = "", audio_only: bool = False):
         self.id = uuid.uuid4().hex[:10]
         self.url = url
         self.title = ""
@@ -27,6 +27,7 @@ class QueueItem:
         self.job_id = job_id
         self.sub_id = ""
         self.sub_entry = None
+        self.audio_only = bool(audio_only)
         self.speed = ""
         self.eta = ""
         self.created = time.time()
@@ -42,6 +43,7 @@ class QueueItem:
             "files": self.files, "created": self.created, "started": self.started,
             "finished": self.finished, "duration": self.duration,
             "job_id": self.job_id, "sub_id": self.sub_id,
+            "audio_only": self.audio_only,
             "speed": self.speed, "eta": self.eta,
         }
 
@@ -83,7 +85,7 @@ class DownloadQueue:
 
     # ---- public api ----
     def add(self, url: str, duration: int = 0, job_id: str = "",
-            sub_id: str = "", sub_entry=None) -> QueueItem:
+            sub_id: str = "", sub_entry=None, audio_only: bool = False) -> QueueItem:
         url = (url or "").strip()
         with self._lock:
             for it in self.items:
@@ -98,10 +100,13 @@ class DownloadQueue:
                         it.job_id = job_id
                     if duration and not it.duration:
                         it.duration = int(duration)
+                    if audio_only:
+                        it.audio_only = True
                     return it  # already active - never queue the same link twice
             svc = registry.match(url)
             item = QueueItem(url, svc.id if svc else "", svc.name if svc else "",
-                             duration=duration, job_id=job_id)
+                             duration=duration, job_id=job_id,
+                             audio_only=audio_only)
             item.sub_id = sub_id or ""
             item.sub_entry = sub_entry
             self.items.append(item)
@@ -113,14 +118,16 @@ class DownloadQueue:
     def add_many(self, urls):
         return [self.add(u) for u in urls if u and str(u).strip()]
 
-    def add_many_for_sub(self, sub_id: str, entries: list):
+    def add_many_for_sub(self, sub_id: str, entries: list,
+                         audio_only: bool = False):
         """Queue subscription entries with provenance so downloads can be
         recorded against the subscription (retention/pruning)."""
         out = []
         for e in entries or []:
             u = e.get("url") if isinstance(e, dict) else str(e)
             if u:
-                out.append(self.add(u, sub_id=sub_id, sub_entry=e))
+                out.append(self.add(u, sub_id=sub_id, sub_entry=e,
+                                    audio_only=audio_only))
         return out
 
     def get(self, item_id):
@@ -322,7 +329,8 @@ class DownloadQueue:
                         if u and u not in existing:
                             existing.add(u)
                             entry = ep if isinstance(ep, dict) else item.sub_entry
-                            self.add(u, sub_id=item.sub_id, sub_entry=entry)
+                            self.add(u, sub_id=item.sub_id, sub_entry=entry,
+                                     audio_only=item.audio_only)
                             added += 1
                     item.title = "%s (%d episodes queued)" % (plan.title or item.title, added)
                     item.progress = 100.0
@@ -356,6 +364,8 @@ class DownloadQueue:
                          "cancel_event": item.cancel_event}
                 if item.duration:
                     dl_kw["duration"] = int(item.duration)
+                if getattr(item, "audio_only", False):
+                    dl_kw["audio_only"] = True
                 res = pipeline.download(plan, **dl_kw)
                 if item.cancel_event.is_set():
                     raise DownloadCanceled("download canceled")

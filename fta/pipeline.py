@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shlex
 import time
 import urllib.parse
 from pathlib import Path
@@ -18,6 +20,24 @@ from . import resolvers
 PLAYLIST_RX = re.compile(
     r"(youtube\.com/playlist\?|youtube\.com/[^\s]*[?&]list=|youtube\.com/(?:channel|c|user|@)[^/?#]+"
     r"|soundcloud\.com/[^/]+/sets/|/playlist/|/playlists/|/sets/)", re.I)
+
+
+def _hook_safe_text(value):
+    # values are interpolated into a cmd shell command: neutralise cmd
+    # metacharacters/quotes so a title or path can't break or inject
+    s = str(value or "").replace('"', "'").replace("\r", " ").replace("\n", " ")
+    for ch in "&|<>^%!\t":
+        s = s.replace(ch, " ")
+    return s
+
+
+def _hook_quote(value, windows=None):
+    s = str(value or "").replace("\r", " ").replace("\n", " ")
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        return '"%s"' % _hook_safe_text(s)
+    return shlex.quote(s)
 
 
 def cookie_file_for(svc) -> str:
@@ -524,8 +544,7 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
             raise DownloadError("nothing to download for audio extraction")
         stem = name or plan.extra.get("download_name") or layout_base or (plan.title or "audio")
         stem = stem.rsplit(".%(ext)s", 1)[0]
-        if stem.lower().endswith(".mp4"):
-            stem = stem[:-4]
+        stem = engines.safe_stem(stem).replace("%", "%%")
         cookie = plan_cookie
         args = ["-x", "--audio-format", audio_fmt]
         if duration:
@@ -606,6 +625,7 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
                     files = engines.ytdlp_download(
                         v.url, outdir, name=n,
                         headers=v.headers or None, write_subs=write_subs,
+                        cookie_file=plan_cookie or None,
                         progress=progress, log=log, proxy=proxy,
                         archive_metadata=archive_metadata, duration=duration or None,
                         sub_langs=sub_langs, fmt=ytdlp_format_for(q_cap),
@@ -618,7 +638,9 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
             if n.endswith(".mp4") and "%(" not in n:
                 n = n[:-4] + ".%(ext)s"
             files = engines.ytdlp_download(v.url, outdir, name=n, headers=v.headers or None,
-                                           write_subs=write_subs, progress=progress, log=log,
+                                           write_subs=write_subs,
+                                           cookie_file=plan_cookie or None,
+                                           progress=progress, log=log,
                                            proxy=proxy,
                                            archive_metadata=archive_metadata,
                                            duration=duration or None,
@@ -667,21 +689,14 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
     if hook and result.get("files"):
         import subprocess
 
-        def _hook_safe(value):
-            # values are interpolated into a shell command: neutralise cmd
-            # metacharacters/quotes so a title or path can't break or inject
-            s = str(value or "").replace('"', "'").replace("\r", " ").replace("\n", " ")
-            for ch in "&|<>^%!\t":
-                s = s.replace(ch, " ")
-            return s
-
         values = {
-            "file": '"%s"' % _hook_safe(result["files"][0]),
-            "title": '"%s"' % _hook_safe(plan.title or ""),
-            "service": _hook_safe(plan.service or ""),
+            "file": _hook_quote(result["files"][0]),
+            "title": _hook_quote(plan.title or ""),
+            "service": (_hook_safe_text(plan.service or "") if os.name == "nt"
+                        else shlex.quote(plan.service or "")),
         }
         for f in result["files"]:
-            values["file"] = '"%s"' % _hook_safe(f)
+            values["file"] = _hook_quote(f)
             cmd = re.sub(r"\{(file|title|service)\}",
                          lambda m: values.get(m.group(1), m.group(0)),
                          str(hook))

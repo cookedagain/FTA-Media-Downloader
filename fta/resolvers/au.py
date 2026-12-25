@@ -15,6 +15,7 @@ import urllib.parse
 
 from .. import config, net
 from ..model import MediaPlan, StreamVariant, ResolveError
+from .previews import _meta_content
 
 OG_TITLE_RX = re.compile(r'property=["\']og:title["\']\s+content=["\']([^"\']+)')
 IVIEW_VIDEO_RX = re.compile(r"iview\.abc\.net\.au/(?:show/[a-z0-9-]+/(?:series/\d+/)?)?video/([A-Za-z0-9]+)", re.I)
@@ -68,10 +69,10 @@ SBS_PLAYBACK_BODY = {
 
 
 def _title_of(text, fallback=""):
-    m = OG_TITLE_RX.search(text)
-    if m:
-        return html.unescape(m.group(1)).strip()
-    m = re.search(r"<title>([^<]+)</title>", text, re.I)
+    og = _meta_content(text, ("og:title",))
+    if og:
+        return html.unescape(og).strip()
+    m = re.search(r"<title[^>]*>([^<]+)</title>", text, re.I)
     if m:
         return html.unescape(m.group(1)).strip()
     return fallback
@@ -491,20 +492,44 @@ def sbs(url, log=None):
                 j = json.loads(block)
             except ValueError:
                 continue
-            me = j.get("mainEntity") or {}
-            seasons = me.get("containsSeason") if isinstance(me, dict) else None
-            branches = seasons if isinstance(seasons, list) and seasons else [me]
-            for season in branches:
-                if not isinstance(season, dict):
-                    continue
-                for ep in season.get("episode") or []:
-                    if not isinstance(ep, dict):
+            stack = [j]
+            objects = []
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, list):
+                    stack.extend(cur)
+                elif isinstance(cur, dict):
+                    objects.append(cur)
+                    stack.extend(v for v in cur.values()
+                                 if isinstance(v, (dict, list)))
+            for obj in objects:
+                me = obj.get("mainEntity") or {}
+                if isinstance(me, list):
+                    branches = me
+                elif isinstance(me, dict):
+                    seasons = me.get("containsSeason")
+                    if isinstance(seasons, dict):
+                        branches = [seasons]
+                    elif isinstance(seasons, list) and seasons:
+                        branches = seasons
+                    else:
+                        branches = [me]
+                else:
+                    branches = [obj]
+                for season in branches:
+                    if not isinstance(season, dict):
                         continue
-                    u = ep.get("url") or ep.get("@id") or ""
-                    if u and u not in seen:
-                        seen.add(u)
-                        eps.append({"title": str(ep.get("name") or u.rsplit("/", 1)[-1]).strip(),
-                                    "url": u})
+                    episode_list = season.get("episode") or []
+                    if isinstance(episode_list, dict):
+                        episode_list = [episode_list]
+                    for ep in episode_list:
+                        if not isinstance(ep, dict):
+                            continue
+                        u = ep.get("url") or ep.get("@id") or ""
+                        if u and u not in seen:
+                            seen.add(u)
+                            eps.append({"title": str(ep.get("name") or u.rsplit("/", 1)[-1]).strip(),
+                                        "url": u})
         if not eps:
             # season page: episode links in the markup
             for mm in re.finditer(r'(/ondemand/[a-z-]+/[^"\']+/\d{10,14})', text):
@@ -515,7 +540,9 @@ def sbs(url, log=None):
                                 "url": "https://www.sbs.com.au" + p})
         if not eps:
             raise ResolveError("SBS listed no episodes on that page")
-        stitle = re.sub(r"^Watch\s+", "", _title_of(text, "SBS On Demand")).strip()
+        stitle = _title_of(text, "SBS On Demand")
+        stitle = re.sub(r"\s*\|\s*Stream free on SBS On Demand\s*$", "", stitle, flags=re.I)
+        stitle = re.sub(r"^Watch\s+", "", stitle).strip()
         return _episodes_plan("sbs-ondemand", "SBS On Demand", stitle, url, eps, log)
     return None
 

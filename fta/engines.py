@@ -18,14 +18,25 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _BAD_STEM = re.compile(r'[\\/:*?"<>|]+')
 MEDIA_EXTS = (".mp4", ".mkv", ".webm", ".m4a", ".mp3", ".mov", ".ts")
+_WIN_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(("COM%d" % i) for i in range(1, 10)),
+    *(("LPT%d" % i) for i in range(1, 10)),
+}
 
 
 def safe_stem(text: str) -> str:
     s = _BAD_STEM.sub(" ", (text or "").strip())
     s = re.sub(r"\s+", " ", s).strip(" .")
-    if s.lower().endswith(".mp4"):
-        s = s[:-4].strip()
-    return s[:120] or "video"
+    low = s.lower()
+    for ext in sorted(MEDIA_EXTS, key=len, reverse=True):
+        if low.endswith(ext):
+            s = s[:-len(ext)].strip(" .")
+            break
+    if s and s.split(".", 1)[0].strip().upper() in _WIN_RESERVED:
+        s = s + "_"
+    s = s[:120].strip(" .")
+    return s or "video"
 
 
 def find_tool(name: str):
@@ -328,6 +339,8 @@ def ytdlp_playlist_entries(url: str, cookie_file=None, proxy=None, timeout=90,
     exe = ytdlp_path()
     if not exe:
         raise ResolveError("yt-dlp is not installed (run the Setup wizard or FTA.bat again)")
+    if proxy is None:
+        proxy = _relay_proxy(url)
     cookie_file, _ = _safe_engine_creds(proxy, cookie_file, None, log)
     cmd = [exe, "--ignore-config", "--no-warnings", "--yes-playlist", "--flat-playlist",
            "--dump-single-json", "--skip-download", "--socket-timeout", "20", "--retries", "1"]

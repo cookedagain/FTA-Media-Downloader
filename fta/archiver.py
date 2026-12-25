@@ -65,6 +65,14 @@ def capture_page(plan, result: dict, log=None, outdir=None) -> dict:
         final, status, raw = net.request_bytes(
             page_url, headers=SOURCE_HEADERS,
             cookie_file=cookie or None, timeout=30)
+    except net.HttpError as ex:
+        record["status"] = int(ex.status or 0)
+        record["final_url"] = ex.url or page_url
+        record["error"] = "HTTP %s" % ex.status
+        if log:
+            log.warn("archive snapshot failed for %s: HTTP %s"
+                     % (page_url[:80], ex.status))
+        return record
     except Exception as ex:
         record["error"] = str(ex)[:200]
         if log:

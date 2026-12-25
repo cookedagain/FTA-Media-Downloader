@@ -110,14 +110,14 @@ def xumo(url: str, log=None):
     if not m:
         return None  # VOD pages go through yt-dlp/generic
     cid = m.group(1)
+    title = ""
     try:
-        title = ""
         for ch in live_channels():
             if ch["id"] == cid:
                 title = ch["title"]
                 break
-    except Exception as e:
-        raise ResolveError("couldn't read Xumo's channel list: %s" % e)
+    except Exception:
+        title = ""  # lineup only supplies a nicer title; keep resolving
     try:
         onnow = json.loads(net.fetch_text(XUMO_ONNOW.format(cid=cid), timeout=25))
         guid = str(onnow.get("id") or "")

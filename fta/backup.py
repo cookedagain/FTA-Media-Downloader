@@ -84,6 +84,7 @@ def restore_backup(path, dry_run: bool = False) -> dict:
         with config.STATE_LOCK:
             with zf as z:
                 pending = []
+                seen_dest = set()
                 for name in z.namelist():
                     if name == "manifest.json":
                         continue
@@ -97,10 +98,21 @@ def restore_backup(path, dry_run: bool = False) -> dict:
                         continue
                     dest = (config.config_dir() if parts[0] == "config"
                             else config.data_dir()) / parts[1]
+                    key = str(dest)
                     if dry_run:
-                        out["restored"].append(str(dest))
+                        if key not in seen_dest:
+                            seen_dest.add(key)
+                            out["restored"].append(key)
                         continue
-                    pending.append((dest, z.read(name)))
+                    data = z.read(name)
+                    if key in seen_dest:
+                        for i, (d, _old) in enumerate(pending):
+                            if d == dest:
+                                pending[i] = (dest, data)
+                                break
+                    else:
+                        seen_dest.add(key)
+                        pending.append((dest, data))
                 if not dry_run:
                     prepared = []
                     try:

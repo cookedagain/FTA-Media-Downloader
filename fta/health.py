@@ -27,7 +27,12 @@ def probe_url_for(svc) -> str:
     if not host:
         return ""
     if host.startswith("api.") or host.startswith("cdn."):
-        host = svc.home.split("/")[2] if svc.home.startswith("http") else host
+        home = str(getattr(svc, "home", "") or "")
+        if home.lower().startswith("http"):
+            from urllib.parse import urlsplit
+            home_host = urlsplit(home).hostname
+            if home_host:
+                host = home_host
     return "https://%s/" % host
 
 

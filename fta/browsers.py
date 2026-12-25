@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from . import cookies
@@ -119,6 +120,7 @@ def read_firefox_hosts(hosts, db_path=None) -> list:
     else:
         dbs = _firefox_dbs()
     rows = []
+    now = time.time()
     tmp = Path(tempfile.mkdtemp(prefix="fta-ff-"))
     try:
         for _browser, db in dbs:
@@ -130,8 +132,11 @@ def read_firefox_hosts(hosts, db_path=None) -> list:
                 for host, name, value, path, expiry, secure, httponly in cur.fetchall():
                     if hosts and not cookies._domain_matches(host, hosts):
                         continue
+                    expiry = int(expiry or 0)
+                    if expiry and expiry < now:
+                        continue
                     rows.append((host, name, value or "", path or "/", bool(secure),
-                                 int(expiry or 0)))
+                                 expiry))
                 con.close()
             except (OSError, sqlite3.Error):
                 continue
@@ -241,6 +246,7 @@ def read_chromium_hosts(hosts, db_path=None, root_dir=None, key=None,
     else:
         dbs = _chromium_dbs()
     rows = []
+    now = time.time()
     tmp = Path(tempfile.mkdtemp(prefix="fta-cr-"))
     try:
         for browser, _prof, db, root in dbs:
@@ -261,6 +267,9 @@ def read_chromium_hosts(hosts, db_path=None, root_dir=None, key=None,
                     for host, name, value, enc, path, expires, secure in cur.fetchall():
                         if hosts and not cookies._domain_matches(host, hosts):
                             continue
+                        exp = _chromium_expires(expires)
+                        if exp and exp < now:
+                            continue
                         plain = value or ""
                         if not plain and enc:
                             encb = bytes(enc)
@@ -276,7 +285,7 @@ def read_chromium_hosts(hosts, db_path=None, root_dir=None, key=None,
                         if not plain:
                             continue
                         rows.append((host, name, plain, path or "/", bool(secure),
-                                     _chromium_expires(expires)))
+                                     exp))
                 finally:
                     con.close()
             except (OSError, sqlite3.Error):
@@ -308,8 +317,15 @@ def collect_for_service(service_id: str, browsers=None) -> dict:
 
     def add(browser, new_rows):
         n = 0
+        now = time.time()
         for r in new_rows:
-            key = (r[0], r[1])
+            expires = r[5] if len(r) > 5 else 0
+            try:
+                if expires and int(expires) < now:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            key = (str(r[0]).lower(), r[1], r[3] or "/")
             if key in seen:
                 continue
             seen.add(key)
@@ -336,7 +352,7 @@ def collect_for_service(service_id: str, browsers=None) -> dict:
             if stats.get("in_use") and browser not in busy:
                 busy.append(browser)
             if stats.get("v20"):
-                locked[browser] = stats.get("v20", 0)
+                locked[browser] = locked.get(browser, 0) + stats.get("v20", 0)
     return {"rows": rows, "by_browser": by, "hosts": hosts,
             "locked": locked, "busy": busy}
 

@@ -71,7 +71,8 @@ def learn(service_id: str, url: str, note: str = ""):
         return False
     with config.STATE_LOCK:
         data = _load(user_file())
-        if data.get(service_id, {}).get("url"):
+        cur = data.get(service_id)
+        if isinstance(cur, dict) and cur.get("url"):
             return False
         set_entry(service_id, url, note=note or "learned from manifest")
     return True
@@ -79,6 +80,9 @@ def learn(service_id: str, url: str, note: str = ""):
 
 def for_plan(plan) -> dict | None:
     """{url, headers} for a plan without an explicit license_url, else None."""
+    extra = getattr(plan, "extra", {}) or {}
+    if extra.get("license_url"):
+        return None
     sid = getattr(plan, "service", "") or ""
     if not sid:
         return None
@@ -86,7 +90,6 @@ def for_plan(plan) -> dict | None:
     if not isinstance(entry, dict) or not entry.get("url"):
         return None
     cid = ""
-    extra = getattr(plan, "extra", {}) or {}
     cid = str(extra.get("content_id") or extra.get("video_id") or "")
     url = str(entry["url"]).replace("{content_id}", cid)
     headers = entry.get("headers") if isinstance(entry.get("headers"), dict) else {}

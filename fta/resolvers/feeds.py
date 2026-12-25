@@ -36,21 +36,26 @@ def _clean(s: str) -> str:
 
 
 def find_feed_url(text: str, base: str):
-    """A page's feed URL from its <link> tags, or an explicit .rss href."""
+    """A page's feed URL from its <link> tags, or an explicit feed href."""
     from urllib.parse import urljoin
     if not text:
         return ""
     for tag in LINK_TAG_RX.findall(text):
         low = tag.lower()
-        if ("rss" in low or "atom" in low or "xml" in low) and "alternate" not in low and "feed" not in low:
+        if not any(s in low for s in (
+                "application/rss", "application/atom", "application/feed",
+                "rss+xml", "atom+xml")):
             continue
-        if "application/rss" in low or "application/atom" in low:
-            m = HREF_RX.search(tag)
-            if m:
-                return urljoin(base, html.unescape(m.group(1)))
+        m = HREF_RX.search(tag)
+        if m:
+            return urljoin(base, html.unescape(m.group(1)))
     for m in re.finditer(r'href=["\']([^"\']+)["\']', text, re.I):
         h = html.unescape(m.group(1))
-        if h.lower().endswith((".rss", ".xml")) or re.search(r"(\.rss|/rss/|/feed/?$|/feed\.xml|feeds\.)", h, re.I):
+        hlow = h.lower().split("?", 1)[0].split("#", 1)[0]
+        if re.search(r"(\.rss$|/rss/?$|/feed/?$|/feed\.xml$|feeds\.|"
+                     r"(?:^|[/_.-])(?:rss|feed|atom|podcast)[^/]*\.xml$)", hlow):
+            return urljoin(base, h)
+        if hlow.endswith(".xml") and "sitemap" not in hlow:
             return urljoin(base, h)
     return ""
 

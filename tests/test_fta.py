@@ -6344,7 +6344,8 @@ class FeatureBatchTests(TempHome):
         library.save_history_raw([
             {"title": "Show S01E01", "url": "https://x/1", "service": "abc",
              "service_name": "ABC", "files": [str(a)], "ok": True},
-            {"title": "Song", "url": "https://x/m", "files": [str(b)], "ok": True},
+            {"title": "Song", "url": "https://x/m", "service": "spotify",
+             "files": [str(b)], "ok": True},
             {"title": "Gone", "url": "https://x/2", "files": [str(root / "gone.mp4")],
              "ok": True},
             {"title": "Notes", "url": "https://x/3", "files": [str(txt)], "ok": True},
@@ -6363,6 +6364,19 @@ class FeatureBatchTests(TempHome):
         self.assertNotIn("notes.txt", text)
         self.assertNotIn("gone.mp4", text)
         self.assertEqual(orphan.name, "Orphan Film.mp4")
+        filtered = root / "only.m3u8"
+        self.assertEqual(library.export_playlist(filtered, root=root,
+                                                 service="spotify"), 1)
+        ftext = filtered.read_text(encoding="utf-8")
+        self.assertIn("Song.mp3", ftext)
+        self.assertNotIn("Show S01E01.mp4", ftext)
+        self.assertNotIn("Orphan Film.mp4", ftext)
+        self.assertEqual(library.export_playlist(filtered, root=root,
+                                                 query="orphan"), 1)
+        self.assertNotIn("Song.mp3", filtered.read_text(encoding="utf-8"))
+        self.assertIn("Orphan Film.mp4", filtered.read_text(encoding="utf-8"))
+        self.assertEqual(library.export_playlist(filtered, root=root, query="zzz"), 0)
+        self.assertEqual(filtered.read_text(encoding="utf-8"), "#EXTM3U\n")
 
     def test_library_history_search_stats_and_downloaded_urls(self):
         from fta import library
@@ -6391,6 +6405,9 @@ class FeatureBatchTests(TempHome):
         self.assertEqual(st["last"], "2026-12-24 12:00")
         self.assertEqual(library.downloaded_urls(True), {"https://x/1"})
         self.assertEqual(library.downloaded_urls(False), {"https://x/1", "https://x/3"})
+        self.assertEqual([r["title"] for r in library.search_history(ok=False)],
+                         ["Red Film"])
+        self.assertEqual(len(library.search_history(ok=True)), 2)
 
     def test_cli_history_playlist_and_stats_outputs(self):
         import contextlib
@@ -6428,6 +6445,22 @@ class FeatureBatchTests(TempHome):
         self.assertIn("history: 2 download(s), 1 ok, 1 failed, 2 file(s)", out)
         self.assertIn("ABC", out)
         self.assertIn("Netflix", out)
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--failed"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Red Film", buf.getvalue())
+        self.assertNotIn("Blue Show", buf.getvalue())
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--ok"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Blue Show", buf.getvalue())
+        self.assertNotIn("Red Film", buf.getvalue())
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--ok", "--failed"])
+        self.assertEqual(rc, 2)
         csv_path = Path(self.tmp.name) / "filtered.csv"
         buf = _io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -6526,6 +6559,137 @@ class FeatureBatchTests(TempHome):
         self.assertEqual(rc, 0)
         self.assertEqual(dl2.call_count, 0)
         self.assertIn("batch done: 0 ok, 0 failed, 1 skipped", buf.getvalue())
+
+    def test_cli_json_reports_and_parallel_batch(self):
+        import contextlib
+        import io as _io
+        from fta import cli as fcli, library
+        dl = config.downloads_dir()
+        dl.mkdir(parents=True, exist_ok=True)
+        a = dl / "one.mp4"
+        a.write_bytes(b"same")
+        b = dl / "two.mp4"
+        b.write_bytes(b"same")
+        h = hashlib.sha256(b"same").hexdigest()
+        for p in (a, b):
+            (Path(str(p) + ".fta.json")).write_text(
+                json.dumps({"files": [{"file": p.name, "sha256": h}]}),
+                encoding="utf-8")
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["verify", "--library", str(dl), "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["ok"], 2)
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["dupes", "--root", str(dl), "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(len(data["groups"]), 1)
+        self.assertIsNone(data["removed"])
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["organize", "--layout", "plex", "--root", str(dl),
+                            "--dry-run", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["dry_run"])
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["repair", "--root", str(dl), "--dry-run", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["dry_run"])
+        # parallel batch: two URLs finish and report 2 ok
+        lst = Path(self.tmp.name) / "two-urls.txt"
+        lst.write_text("https://x.test/p1\nhttps://x.test/p2\n", encoding="utf-8")
+
+        def fake_resolve(url, log=None):
+            return MediaPlan(title=url, page_url=url,
+                             streams=[StreamVariant(url, kind="mp4")])
+
+        def fake_dl(plan, **kw):
+            return {"ok": True, "files": [str(Path(self.tmp.name) / "o.mp4")]}
+
+        buf = _io.StringIO()
+        with mock.patch.object(pipeline, "resolve", side_effect=fake_resolve), \
+                mock.patch.object(pipeline, "download", side_effect=fake_dl) as dd, \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["batch", str(lst), "--out", self.tmp.name, "--jobs", "2"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(dd.call_count, 2)
+        self.assertIn("batch done: 2 ok, 0 failed", buf.getvalue())
+        self.assertTrue(library.downloaded_urls(False) == set())
+
+    def test_cli_get_services_doctor_json_outputs(self):
+        import contextlib
+        import io as _io
+        from fta import cli as fcli
+        url = "https://www.netflix.com/title/1"
+        plan = MediaPlan(title="Get Show", engine="yt-dlp",
+                         service="netflix", page_url=url,
+                         streams=[StreamVariant("https://cdn/a.mp4", kind="mp4")])
+        out_file = str(Path(self.tmp.name) / "got.mp4")
+
+        def fake_dl(p, **kw):
+            return {"ok": True, "files": [out_file]}
+
+        buf = _io.StringIO()
+        with mock.patch.object(pipeline, "resolve", return_value=plan), \
+                mock.patch.object(pipeline, "download", side_effect=fake_dl), \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["get", url, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["files"], [out_file])
+        self.assertEqual(data["title"], "Get Show")
+        self.assertEqual(data["service"], "netflix")
+        buf = _io.StringIO()
+        with mock.patch.object(pipeline, "resolve",
+                               side_effect=ResolveError("nope")), \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["get", url, "--json"])
+        self.assertEqual(rc, 2)
+        data = json.loads(buf.getvalue())
+        self.assertFalse(data["ok"])
+        self.assertIn("nope", data["error"])
+        # episode list JSON
+        show = MediaPlan(title="Show", engine="yt-dlp", page_url=url, streams=[],
+                         extra={"episodes": [{"title": "E1", "url": url + "?e=1"},
+                                             {"title": "E2", "url": url + "?e=2"}]})
+
+        def fake_dl_ep(p, **kw):
+            return {"ok": True, "files": [out_file + str(p.page_url[-1])]}
+
+        buf = _io.StringIO()
+        with mock.patch.object(pipeline, "resolve", return_value=show), \
+                mock.patch.object(pipeline, "download", side_effect=fake_dl_ep), \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["get", url, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["episodes"]), 2)
+        self.assertEqual(data["failed"], 0)
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["services", "--json", "--region", "AU"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data)
+        self.assertTrue(all("AU" in row["regions"] for row in data))
+        self.assertIn("id", data[0])
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["doctor", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertIn("tools", data)
+        self.assertIn("libraries", data)
+        self.assertIn("key_layer", data)
+        self.assertIn("cookies", data)
 
     def test_dropped_playlist_expands_to_urls_and_completion_lists_new_commands(self):
         import contextlib
@@ -7193,6 +7357,671 @@ class SimpleModeTests(TempHome):
             res = notify.notify_done(object())
         self.assertEqual(res, {"sound": True, "flash": True})
         self.assertFalse(notify.flash_window(None, force=True))
+
+
+class HardeningBatchThreeTests(TempHome):
+    """Resolver, network, browser, metadata and discovery fixes from the third audit."""
+
+    def test_generic_and_au_meta_titles_and_entities(self):
+        from fta.resolvers import au, generic
+        self.assertEqual(
+            generic._page_title(
+                '<meta content="Schitt\'s Creek &amp; Co" property="og:title">'),
+            "Schitt's Creek & Co")
+        self.assertEqual(
+            au._title_of('<meta content="Bob\'s Burgers" property="og:title">'),
+            "Bob's Burgers")
+        self.assertEqual(au._title_of('<title data-rh="true">Hello</title>',
+                                      "fallback"), "Hello")
+        page = ('<meta content="Schitt\'s Creek &amp; Co" property="og:title">'
+                '<meta property="og:video" content="https://cdn/x.mp4?a=1&amp;b=2">')
+        with MockNet({"example.com": page}):
+            plan = generic.resolve_generic("https://example.com/watch")
+        self.assertEqual(plan.title, "Schitt's Creek & Co")
+        self.assertEqual(plan.streams[0].url, "https://cdn/x.mp4?a=1&b=2")
+        page2 = '<script>var s="https://cdn/y.m3u8?a=1&amp;b=2";</script>'
+        with MockNet({"example.com": page2}):
+            plan2 = generic.resolve_generic("https://example.com/watch2")
+        self.assertEqual(plan2.streams[0].url, "https://cdn/y.m3u8?a=1&b=2")
+
+    def test_sbs_show_jsonld_array_and_clean_title(self):
+        from fta.resolvers import au
+        ld = json.dumps([{"@type": "TVSeries", "mainEntity": {
+            "@type": "TVSeries", "containsSeason": {"episode": [
+                {"@id": "https://www.sbs.com.au/ondemand/tv-series/foo/season-1/ep1/1",
+                 "name": "Episode 1"}]}}}])
+        page = ('<meta property="og:title" content="Watch Foo\'s Show | '
+                'Stream free on SBS On Demand" />'
+                '<script type="application/ld+json">%s</script>' % ld)
+        with MockNet({"sbs.com.au": page}):
+            plan = au.sbs("https://www.sbs.com.au/ondemand/tv-series/foo")
+        self.assertEqual(plan.title, "Foo's Show")
+        self.assertEqual(len(plan.extra["episodes"]), 1)
+        self.assertEqual(plan.extra["episodes"][0]["title"], "Episode 1")
+
+    def test_rnz_relative_feed_href_resolves(self):
+        from fta.resolvers import nz
+        page = '<a href="/podcasts/the-detail.rss?src=web">RSS</a>'
+        feed = ('<rss><channel><item><title>Ep 1</title>'
+                '<enclosure url="https://cdn/ep1.mp3"/></item></channel></rss>')
+        with MockNet({"programmes/the-detail": page,
+                      "podcasts/the-detail.rss": feed}):
+            plan = nz.rnz("https://www.rnz.co.nz/programmes/the-detail")
+        self.assertEqual(plan.extra["feed"],
+                         "https://www.rnz.co.nz/podcasts/the-detail.rss?src=web")
+        self.assertEqual(plan.streams[0].url, "https://cdn/ep1.mp3")
+
+    def test_find_feed_url_autodiscovery_and_sitemap(self):
+        from fta.resolvers import feeds
+        self.assertEqual(feeds.find_feed_url(
+            '<link type="application/rss+xml" href="/rss">',
+            "https://x.test/page"), "https://x.test/rss")
+        self.assertEqual(feeds.find_feed_url(
+            '<link rel="alternate" type="application/atom+xml" href="/atom.xml">',
+            "https://x.test/page"), "https://x.test/atom.xml")
+        self.assertEqual(feeds.find_feed_url(
+            '<a href="/sitemap.xml">map</a>', "https://x.test/page"), "")
+
+    def test_pluto_exact_match_and_stitch_query_pairs(self):
+        import urllib.parse
+        from fta.resolvers import pluto
+        chans = json.dumps([
+            {"slug": "live", "name": "Live Channel", "stitched": {"urls": [
+                {"type": "hls", "url": "https://cdn/live.m3u8"}]}},
+            {"slug": "news-au", "name": "News AU", "stitched": {"urls": [
+                {"type": "hls", "url": "https://cdn/news-au.m3u8"}]}},
+            {"slug": "news", "name": "News", "stitched": {"urls": [
+                {"type": "hls", "url": "https://cdn/news.m3u8"}]}},
+        ])
+        with MockNet({"api.pluto.tv": chans}):
+            plan = pluto.pluto("https://pluto.tv/en/live-tv/news")
+        self.assertEqual(plan.title, "News (live)")
+        with MockNet({"api.pluto.tv": chans}):
+            with self.assertRaises(ResolveError):
+                pluto.pluto("https://pluto.tv/en/live-tv/does-not-exist")
+        stitched = pluto._stitch_url(
+            "https://cdn/x.m3u8?foo=1&foo=2&deviceType=")
+        pairs = urllib.parse.parse_qsl(
+            urllib.parse.urlsplit(stitched).query, keep_blank_values=True)
+        self.assertEqual([v for k, v in pairs if k == "foo"], ["1", "2"])
+        self.assertEqual(dict(pairs)["deviceType"], "web")
+
+    def test_archive_percent_encoded_identifier_not_double_encoded(self):
+        from fta.resolvers import archive
+        meta = {"metadata": {"title": "My Item"}, "files": [
+            {"name": "a.mp4", "format": "MPEG4", "size": "100"}]}
+        with MockNet({"archive.org/metadata/My%20Item": json.dumps(meta)}):
+            plan = archive.archive("https://archive.org/details/My%20Item")
+        self.assertEqual(plan.streams[0].url,
+                         "https://archive.org/download/My%20Item/a.mp4")
+
+    def test_xumo_lineup_failure_is_best_effort(self):
+        from fta import net as fnet
+        from fta.resolvers import fast
+        onnow = json.dumps({"id": "XM0ABC123XYZ", "channelId": 123})
+        detail = json.dumps({"providers": [{"title": "FilmRise", "sources": [
+            {"uri": "https://live-content.xumo.com/260/content/"
+                    "XM0ABC123XYZ/22126011/master.m3u8", "width": 576}]}]})
+
+        def fake_fetch(url, timeout=25, **kw):
+            if "onnow.json" in url:
+                return onnow
+            if "/asset/XM0ABC123XYZ.json" in url:
+                return detail
+            raise OSError("no fixture " + url)
+
+        with mock.patch.object(fast, "live_channels",
+                               side_effect=OSError("lineup down")), \
+                mock.patch.object(fnet, "fetch_text", side_effect=fake_fetch):
+            plan = fast.xumo("https://www.xumo.tv/live/123")
+        self.assertEqual(plan.title, "Xumo channel 123 (live)")
+        self.assertIn("master.m3u8", plan.streams[0].url)
+
+    def test_cbc_live_event_channel_url_roundtrip(self):
+        from fta.resolvers import cbc_live
+        data = {"props": {"pageProps": {"data": {"lineups": {"results": [
+            {"items": [{"key": "41318", "url": "live-event/41318",
+                        "title": "Information Morning",
+                        "formattedIdMedia": "15625", "type": "Live"}]}]}}}}}
+        with mock.patch.object(cbc_live, "_next_data", return_value=data), \
+                mock.patch.object(cbc_live, "_media_url",
+                                  return_value="https://cdn/x.m3u8"), \
+                mock.patch.object(cbc_live, "_check_stream"):
+            chans = cbc_live.live_channels()
+            self.assertEqual(chans[0]["slug"], "live-event/41318")
+            plan = cbc_live.cbc_live(
+                "https://gem.cbc.ca/live/" + chans[0]["slug"])
+        self.assertEqual(plan.title, "Information Morning (live)")
+
+    def test_stan_bare_single_quoted_trailer_embed(self):
+        page = ('<meta property="og:title" content="Watch Bump TV Show | Every '
+                'Episode | Stan Originals" />'
+                "<a href='https://www.youtube.com/embed/AbC123'>Season 5 - Trailer</a>")
+        with MockNet({"stan.com.au": page}):
+            plan = previews.stan_preview("https://www.stan.com.au/watch/bump")
+        self.assertEqual(plan.title, "Bump - Season 5 - Trailer")
+        self.assertEqual(plan.streams[0].url,
+                         "https://www.youtube.com/watch?v=AbC123")
+
+    def test_direct_redirect_strips_all_credential_headers(self):
+        import urllib.request
+        from fta import net
+        h = net._SafeRedirectHandler()
+        req = urllib.request.Request(
+            "https://a.example/x",
+            headers={"Cookie": "sid=secret", "X-Api-Key": "secret",
+                     "X-Session": "s", "X-Keep": "1"})
+        new = h.redirect_request(req, None, 302, "Found",
+                                 {"location": "https://b.example/x"},
+                                 "https://b.example/x")
+        keys = ({k.lower() for k in new.headers}
+                | {k.lower() for k in new.unredirected_hdrs})
+        self.assertNotIn("cookie", keys)
+        self.assertNotIn("x-api-key", keys)
+        self.assertNotIn("x-session", keys)
+        self.assertIn("x-keep", keys)
+
+    def test_freeproxy_stale_entries_cleared_and_socks_failure_normalized(self):
+        from fta import freeproxy
+        freeproxy.save_cache({"GB": {
+            "checked": time.time() - 9999,
+            "proxies": [{"url": "http://dead:80", "country": "GB"}]}})
+        with mock.patch.object(freeproxy, "collect_candidates",
+                               return_value=["http://dead:80"]), \
+                mock.patch.object(freeproxy, "_test_proxy", return_value=None):
+            found = freeproxy.discover(["GB"])
+        self.assertEqual(found, {"GB": []})
+        self.assertEqual(freeproxy.pool("GB"), [])
+        freeproxy.save_cache({"GB": {
+            "checked": time.time(),
+            "proxies": [{"url": "socks5://198.51.100.10:1080"}]}})
+        freeproxy.report_failure("socks5h://198.51.100.10:1080")
+        self.assertEqual(freeproxy.pool("GB"), [])
+
+    def test_relay_aliases_dead_relays_and_stale_free_fallback(self):
+        from fta import freeproxy, relay
+        config.save_settings({"use_free_relays": False})
+        relay.save_relays([{"id": "gb1", "region": "GB",
+                            "url": "http://gb.example:8080"}])
+        self.assertEqual(relay.route_proxy("bbc-iplayer").url,
+                         "http://gb.example:8080")
+        with mock.patch.object(relay, "benchmark_relay", return_value={
+                "ok": True, "latency": 0.2, "country": "GB", "ip": ""}):
+            rows = relay.benchmark_relays(region="UK")
+            best = relay.pick_fastest("UK")
+        self.assertEqual(rows[0]["id"], "gb1")
+        self.assertEqual(best["id"], "gb1")
+        relay.save_relays([{"id": "uk1", "region": "UK",
+                            "url": "http://dead.example:8080", "healthy": False}])
+        self.assertEqual(relay.healthy_relays(), [])
+        self.assertEqual(relay.route_proxy("bbc-iplayer").url, "")
+        freeproxy.save_cache({"GB": {
+            "checked": time.time() - freeproxy.TTL - 100,
+            "proxies": [{"url": "http://stale.example:1", "latency": 1.0}]}})
+        self.assertIsNone(relay.pick_fastest("UK"))
+
+    def test_read_body_malformed_and_incomplete_compressed(self):
+        import gzip
+        import http.client
+        from fta import net
+
+        class Resp:
+            def __init__(self, chunks, headers):
+                self.chunks = list(chunks)
+                self.headers = headers
+
+            def read(self, n=-1):
+                if not self.chunks:
+                    return b""
+                item = self.chunks.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        self.assertEqual(
+            net._read_body(
+                Resp([b"not gzip data"], {"Content-Encoding": "gzip"}), 100),
+            b"not gzip data")
+        prefix = b"prefix-" * 10
+        first = gzip.compress(prefix)
+        raw = net._read_body(Resp(
+            [first, http.client.IncompleteRead(b"")],
+            {"Content-Encoding": "gzip"}), 500)
+        self.assertEqual(raw, prefix)
+
+    def test_trusted_relay_rebuilds_path_cookie_on_same_origin_redirect(self):
+        from fta import net, relay
+        cookie = Path(self.tmp.name) / "cookies.txt"
+        cookie.write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".example.com\tTRUE\t/admin\tFALSE\t0\tsid\tsecret\n",
+            encoding="utf-8")
+        calls = []
+
+        class Resp:
+            def __init__(self, status, url, headers=None, body=b""):
+                self.status_code = status
+                self.url = url
+                self.headers = headers or {}
+                self.content = body
+
+            def iter_content(self, chunk_size=65536):
+                if self.content:
+                    yield self.content
+
+            def close(self):
+                pass
+
+        class FakeRequests:
+            @staticmethod
+            def request(method, url, **kw):
+                calls.append((url, {k.lower(): v
+                                    for k, v in (kw.get("headers") or {}).items()}))
+                if len(calls) == 1:
+                    return Resp(302, url, {"Location": "/public"})
+                return Resp(200, url, {}, b"OK")
+
+        route = relay.ProxyRoute("http://u:p@192.0.2.10:8899", "user",
+                                 trusted=True)
+        with mock.patch.object(net, "_proxy_libs", return_value=FakeRequests):
+            raw = net.fetch_bytes("https://www.example.com/admin/x",
+                                  route=route, cookie_file=str(cookie))
+        self.assertEqual(raw, b"OK")
+        self.assertEqual(calls[0][1].get("cookie"), "sid=secret")
+        self.assertNotIn("cookie", calls[1][1])
+
+    def test_browser_cookie_expiry_path_and_opera_locked_accumulate(self):
+        import sqlite3
+        from fta import browsers
+        db = Path(self.tmp.name) / "cookies.sqlite"
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE moz_cookies (host TEXT, name TEXT, value TEXT, "
+                    "path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER)")
+        now = int(time.time())
+        for row in [
+            (".netflix.com", "sid", "old", "/", now - 100, 0, 0),
+            (".netflix.com", "sid", "root", "/", now + 1000, 1, 0),
+            (".netflix.com", "sid", "portal", "/portal", now + 1000, 1, 0),
+        ]:
+            con.execute("INSERT INTO moz_cookies VALUES (?,?,?,?,?,?,?)", row)
+        con.commit()
+        con.close()
+        rows = browsers.read_firefox_hosts(["netflix.com"], db_path=db)
+        self.assertEqual([(r[2], r[3]) for r in rows],
+                         [("root", "/"), ("portal", "/portal")])
+        ff_rows = [(".netflix.com", "sid", "old", "/", True, now - 10),
+                   (".netflix.com", "sid", "root", "/", True, 0),
+                   (".netflix.com", "sid", "portal", "/portal", True, 0)]
+        with mock.patch.object(browsers, "_firefox_dbs",
+                               return_value=[("firefox", Path("x"))]), \
+                mock.patch.object(browsers, "read_firefox_hosts",
+                                  return_value=ff_rows):
+            got = browsers.collect_for_service("netflix",
+                                               browsers=["firefox"])
+        self.assertEqual([(r[2], r[3]) for r in got["rows"]],
+                         [("root", "/"), ("portal", "/portal")])
+        root1 = Path(self.tmp.name) / "Opera Stable"
+        root2 = Path(self.tmp.name) / "Opera GX Stable"
+        root1.mkdir()
+        root2.mkdir()
+        seq = iter([2, 3])
+
+        def fake_read(hosts, **kw):
+            stats = kw.get("stats")
+            if stats is not None:
+                stats["v20"] = next(seq)
+            return []
+
+        with mock.patch.object(browsers, "_firefox_dbs", return_value=[]), \
+                mock.patch.object(browsers, "_CHROMIUM_ROOTS",
+                                  [("opera", root1), ("opera", root2)]), \
+                mock.patch.object(browsers, "_chromium_dbs", return_value=[
+                    ("opera", "Opera Stable", Path("db1"), root1),
+                    ("opera", "Opera GX Stable", Path("db2"), root2)]), \
+                mock.patch.object(browsers, "_chromium_master_key",
+                                  return_value=None), \
+                mock.patch.object(browsers, "read_chromium_hosts",
+                                  side_effect=fake_read):
+            got = browsers.collect_for_service("netflix",
+                                               browsers=["opera"])
+        self.assertEqual(got["locked"], {"opera": 5})
+
+    def test_keyserver_empty_cache_entry_still_fetches(self):
+        from fta import keys as keymod, keyserver
+        keymod.put_cached_keys([], pssh="P1")
+        with mock.patch.object(keyserver, "generate",
+                               return_value=("S1", b"chal")) as gen, \
+                mock.patch("fta.net.request_bytes",
+                           return_value=("https://lic/x", 200, b"LIC")), \
+                mock.patch.object(keyserver, "extract", return_value=[
+                    {"kid": "aa", "key": "bb", "type": "CONTENT"}]) as ext:
+            got = keyserver.fetch_keys_remote("P1", "https://lic/x")
+        self.assertTrue(gen.called)
+        self.assertTrue(ext.called)
+        self.assertEqual(got, [{"kid": "aa", "key": "bb", "type": "CONTENT"}])
+
+    def test_metadata_separators_years_and_episode_nfo_from_filename(self):
+        from fta import metadata
+        s = metadata.split_series_title("Show_S01E02_Title")
+        self.assertEqual((s["show"], s["season"], s["episode"], s["after"]),
+                         ("Show", 1, 2, "Title"))
+        for title in ("Show.S01E02.Title", "Show (S01E02) Title"):
+            s = metadata.split_series_title(title)
+            self.assertEqual((s["show"], s["season"], s["episode"], s["after"]),
+                             ("Show", 1, 2, "Title"))
+        self.assertEqual(
+            metadata.library_target_parts("Show (S01E02) Title", "plex"),
+            (["Show", "Season 01"], "Show S01E02 - Title"))
+        for title, expected in (("2001: A Space Odyssey", "2001 A Space Odyssey"),
+                                ("Blade Runner 2049", "Blade Runner 2049")):
+            s = metadata.split_series_title(title)
+            self.assertEqual(s["show"], expected)
+            self.assertIsNone(s["year"])
+        s = metadata.split_series_title("Some Film (2020)")
+        self.assertEqual((s["show"], s["year"]), ("Some Film", 2020))
+        plan = MediaPlan(service="svc", service_name="Service",
+                         title="My Show", page_url="https://x/w")
+        f = Path(self.tmp.name) / "My Show S01E02 - Pilot.mp4"
+        f.write_bytes(b"x")
+        nfo = metadata.write_library_nfos([str(f)], plan)
+        xml = Path(nfo[0]).read_text(encoding="utf-8")
+        self.assertIn("<showtitle>My Show</showtitle>", xml)
+        self.assertIn("<title>Pilot</title>", xml)
+        self.assertIn("<season>1</season>", xml)
+        self.assertIn("<episode>2</episode>", xml)
+
+    def test_discovery_networks_search_encoding_and_duplicate_files(self):
+        from fta import discovery, library
+        self.assertEqual(discovery.search_url_for("tubi", "AC/DC"),
+                         "https://tubitv.com/search/AC%2FDC")
+        cases = [("Seven Network", "AU", "7plus"),
+                 ("Nine Network", "AU", "9now"),
+                 ("Network Ten", "AU", "10play"),
+                 ("Channel 5", "UK", "my5")]
+        for network, region, want in cases:
+            ids = [s["id"] for s in discovery.match_services(
+                {"network": network}, region=region)]
+            self.assertIn(want, ids)
+            self.assertEqual(len(ids), 1, (network, ids))
+        library.save_history_raw([
+            {"title": "Show A", "url": "u1", "files": ["a-old.mp4"]},
+            {"title": "Show B", "url": "u2"},
+            {"title": "Show A", "url": "u1", "files": ["a-new.mp4"]},
+        ])
+        by_title = {m["title"]: m for m in discovery.local_matches("show")}
+        self.assertEqual(by_title["Show A"].get("files"), ["a-new.mp4"])
+        self.assertNotIn("files", by_title["Show B"])
+
+    def test_engines_playlist_route_safe_stem_and_archiver_http_error(self):
+        from fta import archiver, engines, net
+        captured = []
+
+        class FakeProc:
+            returncode = 0
+
+            def __init__(self, cmd):
+                captured.append(cmd)
+
+            def communicate(self, timeout=None):
+                return '{"title":"P","entries":[]}', ""
+
+            def kill(self):
+                pass
+
+        with mock.patch.object(engines, "ytdlp_path", return_value="yt-dlp"), \
+                mock.patch.object(engines, "_relay_proxy",
+                                  return_value="http://127.0.0.1:8080"), \
+                mock.patch.object(engines, "_run",
+                                  side_effect=lambda cmd, **k: FakeProc(cmd)):
+            engines.ytdlp_playlist_entries(
+                "https://www.bbc.co.uk/iplayer/episodes/x")
+        self.assertIn("--proxy", captured[0])
+        self.assertIn("http://127.0.0.1:8080", captured[0])
+        self.assertEqual(engines.safe_stem("CON"), "CON_")
+        self.assertEqual(engines.safe_stem("a" * 119 + ".x"), "a" * 119)
+        self.assertEqual(engines.safe_stem("clip.mp4"), "clip")
+        outdir = Path(self.tmp.name) / "arc2"
+        outdir.mkdir()
+        plan = MediaPlan(service="x", service_name="X", title="T",
+                         page_url="https://x.test/page")
+        with mock.patch.object(
+                net, "request_bytes",
+                side_effect=net.HttpError(404, "https://x.test/page", b"no")):
+            rec = archiver.capture_page(plan, {"files": ["out.mp4"]},
+                                        outdir=outdir)
+        self.assertFalse(rec["ok"])
+        self.assertEqual(rec["status"], 404)
+        self.assertEqual(rec["error"], "HTTP 404")
+
+    def test_health_probe_and_license_edges(self):
+        from types import SimpleNamespace
+        from fta import health, licenses
+        svc = SimpleNamespace(id="x", hosts=["api.example.com"],
+                              home="https:/example.com")
+        self.assertEqual(health.probe_url_for(svc),
+                         "https://api.example.com/")
+        svc2 = SimpleNamespace(id="x", hosts=["api.example.com"],
+                               home="https://www.example.com/path")
+        self.assertEqual(health.probe_url_for(svc2),
+                         "https://www.example.com/")
+        user = licenses.user_file()
+        user.parent.mkdir(parents=True, exist_ok=True)
+        user.write_text(json.dumps({"svc": "oops"}), encoding="utf-8")
+        self.assertTrue(licenses.learn("svc", "https://lic.example/w"))
+        self.assertEqual(licenses.load_map()["svc"]["url"],
+                         "https://lic.example/w")
+        licenses.set_entry("svc-a", "https://map.example/{content_id}")
+        plan = MediaPlan(service="svc-a", extra={
+            "license_url": "https://explicit.example/lic",
+            "content_id": "C1"})
+        self.assertIsNone(licenses.for_plan(plan))
+
+    def test_pipeline_branches_cookies_audio_stem_and_hook_quote(self):
+        from fta import engines, pipeline
+        outdir = Path(self.tmp.name) / "out"
+        outdir.mkdir()
+        cookie = str(Path(self.tmp.name) / "site.txt")
+
+        def fake_ytdlp(url, od, **kw):
+            p = Path(od) / "v.mp4"
+            p.write_bytes(b"v")
+            return [str(p)]
+
+        plan = MediaPlan(title="Direct", streams=[
+            StreamVariant("https://cdn/x.mp4", kind="mp4")],
+            extra={"cookie_file": cookie, "proxy": ""})
+        with mock.patch.object(engines, "ytdlp_download",
+                               side_effect=fake_ytdlp) as dl:
+            pipeline.download(plan, outdir=str(outdir), log=mock.Mock())
+        self.assertEqual(dl.call_args.kwargs.get("cookie_file"), cookie)
+        hls = MediaPlan(title="HLS", streams=[
+            StreamVariant("https://cdn/x.m3u8", kind="hls")],
+            extra={"cookie_file": cookie, "proxy": ""})
+        with mock.patch.object(engines, "find_tool", return_value=None), \
+                mock.patch.object(engines, "ytdlp_download",
+                                  side_effect=fake_ytdlp) as dl2:
+            pipeline.download(hls, outdir=str(outdir), log=mock.Mock())
+        self.assertEqual(dl2.call_args.kwargs.get("cookie_file"), cookie)
+        audio = MediaPlan(title="../../outside %(title)s",
+                          page_url="https://x/w",
+                          streams=[StreamVariant("https://cdn/a.mp4", kind="mp4")],
+                          extra={"proxy": ""})
+        with mock.patch.object(engines, "ytdlp_download",
+                               side_effect=fake_ytdlp) as dl3:
+            pipeline.download(audio, outdir=str(outdir), log=mock.Mock(),
+                              audio_only=True)
+        name = dl3.call_args.kwargs.get("name")
+        self.assertNotIn("/", name)
+        self.assertNotIn("..", name)
+        self.assertIn("%%(title)s", name)
+        self.assertTrue(name.endswith(" [audio].%(ext)s"))
+        self.assertEqual(
+            pipeline._hook_quote("$(touch /tmp/pwned)", windows=False),
+            "'$(touch /tmp/pwned)'")
+        self.assertIn("'Title'",
+                      pipeline._hook_quote('Evil "Title" & more', windows=True))
+
+    def test_cookie_import_filtered_headers_and_safe_path(self):
+        from fta import cookies
+        first = cookies.import_text(
+            "netflix", "Set-Cookie: session=abc; Domain=.netflix.com")
+        self.assertTrue(first["ok"])
+        path = Path(first["path"])
+        before = path.read_text(encoding="utf-8")
+        bad = cookies.import_text(
+            "netflix", "Set-Cookie: other=1; Domain=.evil.com")
+        self.assertFalse(bad["ok"])
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        parsed = cookies.parse_set_cookie_lines(
+            "Cookie: session=abc\n"
+            "Set-Cookie: token=1; Domain=.netflix.com")
+        self.assertEqual([p[0] for p in parsed], ["token"])
+        settings = config.config_dir() / "settings.txt"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text("keep", encoding="utf-8")
+        self.assertFalse(cookies.remove("../settings"))
+        self.assertEqual(settings.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(cookies.cookie_path("../settings").parent,
+                         cookies.cookies_dir())
+
+    def test_queue_preserves_audio_only_from_subscription(self):
+        from fta import subscriptions
+        q = DownloadQueue(max_workers=1, outdir=self.tmp.name,
+                          log=mock.Mock())
+        captured = {}
+
+        def fake_resolve(url, log=None):
+            return MediaPlan(title="Song", page_url=url,
+                             streams=[StreamVariant(url, kind="mp4")])
+
+        def fake_dl(plan, **kw):
+            captured.update(kw)
+            p = Path(self.tmp.name) / "song.mp3"
+            p.write_bytes(b"a")
+            return {"ok": True, "files": [str(p)]}
+
+        try:
+            with mock.patch.object(pipeline, "resolve",
+                                   side_effect=fake_resolve), \
+                    mock.patch.object(pipeline, "download",
+                                      side_effect=fake_dl):
+                it = q.add("https://cdn/song", audio_only=True)
+                t0 = time.time()
+                while (time.time() - t0 < 5
+                       and it.status not in ("done", "error")):
+                    time.sleep(0.02)
+        finally:
+            q.stop()
+        self.assertEqual(it.status, "done")
+        self.assertTrue(captured.get("audio_only"))
+        sub = subscriptions.add("https://feed.test/music", fetch=False,
+                                limit=1, audio_only=True)
+
+        class FakeQ:
+            def __init__(self):
+                self.seen = None
+
+            def add_many_for_sub(self, sub_id, entries, audio_only=False):
+                self.seen = (sub_id, [e["url"] for e in entries], audio_only)
+
+        fq = FakeQ()
+        subscriptions.check(
+            sub["id"], queue=fq,
+            fetch=lambda url, log=None: {"items": [
+                {"title": "A", "url": "https://cdn/a.mp3"}]})
+        self.assertEqual(fq.seen,
+                         (sub["id"], ["https://cdn/a.mp3"], True))
+
+    def test_subscription_prune_protects_refs_and_removes_sidecars(self):
+        from fta import library, subscriptions
+        d = Path(self.tmp.name) / "dl"
+        d.mkdir()
+
+        def mk(name):
+            p = d / name
+            p.write_bytes(b"x")
+            return p
+
+        shared, new1 = mk("shared.mp4"), mk("new1.mp4")
+        item1 = {"id": "s1", "downloads": [
+            {"url": "https://cdn/shared", "files": [str(shared)]},
+            {"url": "https://cdn/new1", "files": [str(new1)]}]}
+        item2 = {"id": "s2", "downloads": [
+            {"url": "https://cdn/shared", "files": [str(shared)]}]}
+        self.assertEqual(
+            subscriptions._prune_files(item1, 1, siblings=[item1, item2]), 0)
+        self.assertTrue(shared.exists())
+        old, recent = mk("old.mp4"), mk("recent.mp4")
+        side = [d / "old.srt", d / "old.en.srt", d / "old.vtt",
+                d / "old.jpg", d / "old.webp", d / "old.png"]
+        for i, p in enumerate(side):
+            p.write_text("s%d" % i, encoding="utf-8")
+        item3 = {"id": "s3", "downloads": [
+            {"url": "https://cdn/old", "files": [str(old)]},
+            {"url": "https://cdn/recent", "files": [str(recent)]}]}
+        self.assertEqual(
+            subscriptions._prune_files(item3, 1, siblings=[item3]), 1)
+        self.assertFalse(old.exists())
+        for p in side:
+            self.assertFalse(p.exists(), p)
+        keep = mk("keep.mp4")
+        recent2 = mk("recent2.mp4")
+        library.save_history_raw([{
+            "title": "Manual", "url": "https://manual/x",
+            "files": [str(keep)]}])
+        item4 = {"id": "s4", "downloads": [
+            {"url": "https://cdn/keep", "files": [str(keep)]},
+            {"url": "https://cdn/recent2", "files": [str(recent2)]}]}
+        self.assertEqual(
+            subscriptions._prune_files(item4, 1, siblings=[item4]), 0)
+        self.assertTrue(keep.exists())
+
+    def test_tail_lines_unicode_separator_and_settings_lock(self):
+        from fta import pipeline
+        hist = config.data_dir() / "history.jsonl"
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        title = "A\u2028B"
+        hist.write_text(json.dumps({"title": title}, ensure_ascii=False) + "\n",
+                        encoding="utf-8")
+        self.assertEqual(config.tail_lines(hist),
+                         [json.dumps({"title": title}, ensure_ascii=False)])
+        rows = pipeline.read_history()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], title)
+        from fta import library
+        self.assertEqual(library.load_history_raw()[0]["title"], title)
+
+        class Tracker:
+            def __init__(self):
+                self.entered = 0
+
+            def __enter__(self):
+                self.entered += 1
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        tr = Tracker()
+        with mock.patch.object(config, "STATE_LOCK", tr):
+            config.save_settings({"theme": "light"})
+        self.assertEqual(tr.entered, 1)
+        self.assertEqual(config.settings().get("theme"), "light")
+
+    def test_backup_restore_duplicate_entries_last_wins(self):
+        import zipfile
+        from fta import backup
+        zpath = Path(self.tmp.name) / "dup.zip"
+        with zipfile.ZipFile(zpath, "w") as z:
+            z.writestr("config/settings.json", '{"theme": "dark"}')
+            z.writestr("config/settings.json", '{"theme": "light"}')
+            z.writestr("manifest.json", "{}")
+        res = backup.restore_backup(zpath)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["restored"]), 1)
+        self.assertEqual(
+            (config.config_dir() / "settings.json").read_text(encoding="utf-8"),
+            '{"theme": "light"}')
 
 
 class ThemeTests(unittest.TestCase):

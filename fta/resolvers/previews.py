@@ -56,7 +56,8 @@ PLEX_TRAILER_ENC_RX = re.compile(
     r"%2Fextras%2F([a-f0-9]+)", re.I)
 
 STAN_TRAILER_RX = re.compile(
-    r'href="https://www\.youtube\.com/embed/([A-Za-z0-9_-]+)\?[^"]*"[^>]*>([^<]*[Tt]railer[^<]*)</a>')
+    r'href=["\'](?:https?:)?//(?:www\.)?youtube\.com/embed/([A-Za-z0-9_-]+)'
+    r'(?:\?[^"\']*)?["\'][^>]*>([^<]*[Tt]railer[^<]*)</a>', re.I)
 
 EP_RE = re.compile(r"(.+?)\s*(?:-|–)\s*(.+?)\s*\(Season\s+(\d+),\s+Episode\s+(\d+)\)$", re.I)
 PPLUS_EP_RE = re.compile(r"(.+)\s+Season\s+(\d+)\s+Episode\s+(\d+):\s*(.+)$", re.I)

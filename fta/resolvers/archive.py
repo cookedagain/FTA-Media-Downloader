@@ -89,9 +89,10 @@ def archive(url: str, log=None):
     m = DETAILS_RX.search(url)
     if not m:
         return None
-    ident = m.group(1)
+    ident = urllib.parse.unquote(m.group(1))
     try:
-        data = json.loads(net.fetch_text("https://archive.org/metadata/%s" % ident, timeout=25))
+        data = json.loads(net.fetch_text(
+            "https://archive.org/metadata/%s" % quote(ident, safe=""), timeout=25))
     except Exception as e:
         raise ResolveError("couldn't read that Internet Archive item: %s" % e)
     if not isinstance(data, dict):
@@ -145,7 +146,7 @@ def archive(url: str, log=None):
         else:
             kind = "mp4"  # direct audio file; yt-dlp takes the extension from the URL
         streams.append(StreamVariant(
-            url="https://archive.org/download/%s/%s" % (quote(ident), quote(name)),
+            url="https://archive.org/download/%s/%s" % (quote(ident, safe=""), quote(name)),
             kind=kind, quality=fmt or "", source="archive.org", note=name))
     creator = _text(meta.get("creator"))
     date = _text(meta.get("date"))

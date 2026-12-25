@@ -26,7 +26,8 @@ def history_path() -> Path:
 def load_history_raw() -> list:
     rows = []
     try:
-        for line in history_path().read_text(encoding="utf-8").splitlines():
+        text = history_path().read_text(encoding="utf-8").replace("\r\n", "\n")
+        for line in text.split("\n"):
             line = line.strip()
             if not line:
                 continue
@@ -532,25 +533,35 @@ def export_history_csv(out_path, rows=None) -> int:
     return len(rows)
 
 
-def export_playlist(out_path, root=None) -> int:
+def export_playlist(out_path, root=None, query: str = "", service: str = "") -> int:
     """Write existing library media as an extended M3U8 playlist.
 
     Relative references are used when the media sits under the playlist's
     folder (portable library); other files are written as absolute paths.
     Files are deduplicated and missing/non-media entries are skipped.
-    Returns the number of entries written."""
+    Optional query/service filters keep entries whose title, URL, service
+    or path match all words / the service name or id. Returns the number of
+    entries written."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out_dir = out.parent.resolve()
     seen = set()
     entries = []
-    for p, title, _url, _service in _library_entries(root):
+    terms = [t.lower() for t in str(query or "").split() if t.strip()]
+    svc_want = str(service or "").strip().casefold()
+    for p, title, url, svc in _library_entries(root):
         try:
             if not p.is_file() or p.suffix.lower() not in MEDIA_EXTS:
                 continue
             key = _norm(p)
             if key in seen:
                 continue
+            if terms or svc_want:
+                hay = " ".join((title, url, svc, p.as_posix())).lower()
+                if terms and not all(t in hay for t in terms):
+                    continue
+                if svc_want and svc_want not in str(svc).casefold():
+                    continue
             seen.add(key)
             resolved = p.resolve()
         except OSError:
@@ -569,13 +580,16 @@ def export_playlist(out_path, root=None) -> int:
     return len(entries)
 
 
-def search_history(query: str = "", limit: int = 0) -> list:
+def search_history(query: str = "", limit: int = 0, ok=None) -> list:
     """Newest-first history rows matching all whitespace-separated query terms.
-    Searches title, service, URL and file paths. limit 0 = all matches."""
+    Searches title, service, URL and file paths. limit 0 = all matches.
+    ok True keeps only successful downloads, False only failures, None all."""
     terms = [t.lower() for t in str(query or "").split() if t.strip()]
     rows = []
     max_rows = max(0, int(limit or 0))
     for rec in reversed(load_history_raw()):
+        if ok is not None and bool(rec.get("ok", True)) != bool(ok):
+            continue
         if terms:
             hay = " ".join((
                 str(rec.get("title") or ""),

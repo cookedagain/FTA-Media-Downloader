@@ -177,7 +177,8 @@ window unless noted.
   lists/searches history with `--json`, `--csv` and `--stats` output.
 - **M3U8 playlists**: export the existing library files as an extended M3U8
   playlist for VLC, Kodi or other players (`Export playlist...` in the Library
-  tab, or `fta playlist`).
+  tab, or `fta playlist` with optional `--search`/`--service` filters; the
+  Library tab export honors the active filter box).
 - **Provenance sidecar** `<file>.fta.json` records title, service, source page,
   UTC timestamp, stream choices, file sizes, SHA-256 and a canonical
   `metadata_sha256`.
@@ -284,20 +285,20 @@ option.
 
 ```
 probe <url> [--json]                show service, streams and notes for a link
-get <url> [--out DIR] [--audio] [--duration N] [--archive] [--hook CMD]
+get <url> [--json] [--out DIR] [--audio] [--duration N] [--archive] [--hook CMD]
     [--quality best|2160p|1080p|720p|480p] [--container auto|mp4|mkv]
     [--audio-format mp3|m4a|flac|opus|vorbis|wav]
     [--audio-codec auto|ec-3|ac-3|aac|opus] [--audio-lang LANG]
     [--subs embed|srt|none] [--sub-langs LANGS] [--threads N] [--rate-limit KBPS]
-batch <file> [same download flags as get] [--skip-existing]
-services [--region R] [--status S] [--check]
+batch <file> [same download flags as get] [--skip-existing] [--jobs N]
+services [--region R] [--status S] [--check] [--json]
 find <title> [--region R] [--json]
-history [query] [--limit N] [--json] [--csv FILE] [--stats]
-playlist [--out FILE] [--root DIR]
-verify [--library DIR]
-repair [--root DIR] [--dry-run]
-organize [--layout plex|jellyfin|kodi|flat] [--root DIR] [--dry-run]
-dupes [--root DIR] [--delete]
+history [query] [--limit N] [--json] [--csv FILE] [--stats] [--ok | --failed]
+playlist [--out FILE] [--root DIR] [--search TEXT] [--service SVC]
+verify [--library DIR] [--json]
+repair [--root DIR] [--dry-run] [--json]
+organize [--layout plex|jellyfin|kodi|flat] [--root DIR] [--dry-run] [--json]
+dupes [--root DIR] [--delete] [--json]
 sub add <url> [--limit N] [--keep-latest N] [--audio] [--backlog]
 sub list | remove <id> | check [id] | import <file.opml>
 watch add <url> [--backlog] | list | remove <id> | check
@@ -313,14 +314,17 @@ relay add|list|check|remove|route|free|speed|best ...
 backup [--out FILE] | restore <file> [--dry-run]
 log export [FILE]
 update [--force] [--check]
-doctor
+doctor [--json]
 completion bash
 ```
 
 `get` and `batch` accept the same quality, container, audio track/language,
 subtitle, thread and rate-limit flags as Settings; flags you omit keep the
-saved settings. `fta completion bash` prints a bash completion script to
-source in your profile.
+saved settings. `get --json`, `probe --json`, `find --json`, `history --json`,
+`services --json`, `doctor --json` and `--json` on the library maintenance
+commands print machine-readable output for scripts. `batch --jobs N` downloads
+up to N URLs in parallel. `fta completion bash` prints a bash completion
+script to source in your profile.
 
 ## Files and configuration
 
