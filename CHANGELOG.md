@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.1.3 - 2026-12-25
+
+Library and CLI additions plus a broad hardening pass.
 
 - **Library playlists and history tools**: export existing library media as an
   extended `.m3u8` playlist (`Export playlist...` honoring the Library filter,

@@ -419,10 +419,9 @@ package. Tests, docs, tools, internal notes and runtime state are not part of
 the zip. The release build extracts the zip and imports FTA from it as a
 verification step. `python tools/smoke_release.py` additionally checks the
 `SHA256SUMS.txt` hash and runs the CLI and headless GUI smoke against the
-extracted release. A ready-to-use CI workflow lives in
-`docs/ci-workflow.yml`; copy it to `.github/workflows/ci.yml` to run pyflakes,
-the unit suite, the GUI smoke and the release build on Python 3.12 and 3.14
-for every push and pull request.
+extracted release. The CI workflow in `.github/workflows/ci.yml` (copy kept
+in `docs/ci-workflow.yml`) runs pyflakes, the unit suite, the GUI smoke and
+the release build on Python 3.12 and 3.14 for every push and pull request.
 
 Versioning increments the patch number per release (`1.1.0` -> `1.1.1`),
 rolling over at `.9` (`1.1.9` -> `1.2.0`).
@@ -467,6 +466,22 @@ tools/                   build, smoke test and relay server scripts
 docs/SERVICES.md         full service catalog
 SECURITY.md              security and privacy notes
 ```
+
+## Disclaimer and limitations
+
+FTA is a personal-use downloader for media you are entitled to access. It is
+provided as-is under GPL-3.0-or-later, without warranty; streaming services
+and their formats can change at any time, so individual resolvers may stop
+working until updated. Protected-stream support depends on your own device
+file, keys or an opt-in third-party hosted CDM and is not guaranteed for every
+title. Downloading may be subject to each service's terms and local copyright
+law; respect them.
+
+Known gaps in this release: CBC, Tubi, live relay routing and account-only
+services have not been end-to-end verified by the maintainer; automatic in-app
+update installation and system-tray mode are not built in yet; and Windows may
+show an unknown-publisher warning because the launcher scripts are not
+code-signed.
 
 ## License
 
