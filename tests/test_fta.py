@@ -8121,12 +8121,20 @@ class HardeningBatchThreeTests(TempHome):
             {"id": "bad-recur", "url": "https://x.test/live", "recur": "yearly",
              "start_at": int(now) - 100, "duration": 10, "status": "scheduled",
              "enabled": True},
+            {"id": "bad-nums", "url": "https://x.test/live", "recur": "",
+             "start_at": "not-a-number", "duration": "bad", "status": "running",
+             "runs": "bad"},
         ]), encoding="utf-8")
         rows = dvr.load()
-        self.assertEqual([r["id"] for r in rows], ["bad-recur"])
+        self.assertEqual([r["id"] for r in rows], ["bad-recur", "bad-nums"])
         self.assertEqual(rows[0]["recur"], "")
-        self.assertIn("bad-recur", dvr.tick(now=now, queue=type(
-            "Q", (), {"add": lambda self, *a, **k: None})())["missed"])
+        res = dvr.tick(now=now, queue=type(
+            "Q", (), {"add": lambda self, *a, **k: None})())
+        self.assertIn("bad-recur", res["missed"])
+        self.assertIn("bad-nums", res["missed"])
+        self.assertEqual(
+            [j for j in dvr.load() if j["id"] == "bad-nums"][0]["status"],
+            "failed")
 
         friday = time.mktime(time.strptime("2026-12-25 10:00:00",
                                            "%Y-%m-%d %H:%M:%S"))
@@ -8241,6 +8249,17 @@ class HardeningBatchThreeTests(TempHome):
             self.assertEqual(bootstrap._gh_latest("x/y"), [])
         with mock.patch.object(bootstrap, "_get", return_value=b"[]"):
             self.assertEqual(bootstrap._gh_latest("x/y"), [])
+
+    def test_cookies_import_file_handles_utf8_bom(self):
+        from fta import cookies
+        f = Path(self.tmp.name) / "bom-cookies.txt"
+        f.write_bytes(b"\xef\xbb\xbf.netflix.com\tTRUE\t/\tTRUE\t0\tNetflixId\tq\n")
+        res = cookies.import_file("netflix", f)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["written"], 1)
+        rows = cookies.parse_netscape_rows(
+            Path(res["path"]).read_text(encoding="utf-8"))
+        self.assertEqual({r[5]: r[6] for r in rows}, {"NetflixId": "q"})
 
     def test_subscriptions_malformed_state_skips_bad_entries(self):
         from fta import subscriptions

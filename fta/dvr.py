@@ -118,13 +118,20 @@ def next_occurrence(start_at: int, recur: str) -> int:
     return int(time.mktime(base.timetuple()))
 
 
+def _as_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _window_end(job: dict) -> int:
-    return int(job.get("start_at") or 0) + int(job.get("duration") or 0) + \
-        int(job.get("pad_end") or 0)
+    return _as_int(job.get("start_at")) + _as_int(job.get("duration")) + \
+        _as_int(job.get("pad_end"))
 
 
 def _record_start(job: dict) -> int:
-    return int(job.get("record_start") or job.get("start_at") or 0)
+    return _as_int(job.get("record_start") or job.get("start_at"))
 
 
 def add(url: str, at: str, duration=3600, pad_start: int = 0, pad_end: int = 0,
@@ -214,7 +221,7 @@ def cancel(job_id: str) -> bool:
 
 
 def _advance_missed(job: dict, now: float) -> None:
-    cur = int(job.get("start_at") or 0)
+    cur = _as_int(job.get("start_at"))
     for _ in range(5000):
         cur = next_occurrence(cur, job.get("recur") or "")
         if not cur:
@@ -222,7 +229,7 @@ def _advance_missed(job: dict, now: float) -> None:
         job["start_at"] = cur
         if _window_end(job) > now:
             break
-    job["record_start"] = int(job.get("start_at") or 0) - int(job.get("pad_start") or 0)
+    job["record_start"] = _as_int(job.get("start_at")) - _as_int(job.get("pad_start"))
 
 
 def due_jobs(now=None) -> list:
@@ -237,13 +244,13 @@ def due_jobs(now=None) -> list:
 
 
 def _reschedule(job: dict, now: float):
-    nxt = int(job.get("start_at") or 0)
+    nxt = _as_int(job.get("start_at"))
     for _ in range(5000):
         nxt = next_occurrence(nxt, job.get("recur") or "")
         if not nxt or nxt > now:
             break
-    job["start_at"] = int(nxt)
-    job["record_start"] = max(0, int(nxt) - int(job.get("pad_start") or 0))
+    job["start_at"] = _as_int(nxt)
+    job["record_start"] = max(0, _as_int(nxt) - _as_int(job.get("pad_start")))
     job["status"] = "scheduled"
     job["enabled"] = True
 
@@ -268,7 +275,8 @@ def _recover_stale_running(items: list, now: float, grace: int = 120,
         if job.get("id") in active_jobs:
             continue
         job["last_error"] = "recording never reported completion"
-        runs = list(job.get("runs") or [])
+        raw_runs = job.get("runs")
+        runs = list(raw_runs) if isinstance(raw_runs, list) else []
         runs.append({"at": int(now), "ok": False, "error": job["last_error"]})
         job["runs"] = runs[-20:]
         job["last_run"] = int(now)
@@ -304,47 +312,51 @@ def tick(now=None, queue=None, download=None, log=None) -> dict:
             if now < rs:
                 continue
             remaining = max(1, int(end - now))
+            job_id = job.get("id") or ""
+            job_url = job.get("url") or ""
             job["status"] = "running"
             job["actual_start"] = int(now)
             job["actual_duration"] = remaining
             job["last_error"] = ""
             actions.append(job)
-            started.append({"id": job["id"], "url": job["url"],
-                            "title": job.get("title") or job["url"],
+            started.append({"id": job_id, "url": job_url,
+                            "title": job.get("title") or job_url,
                             "duration": remaining})
         if actions or missed:
             save(items)
     for job, entry in zip(actions, started):
         remaining = entry["duration"]
+        job_id = job.get("id") or ""
+        job_url = job.get("url") or ""
         if queue is not None:
             try:
-                queue.add(job["url"], duration=remaining, job_id=job["id"])
+                queue.add(job_url, duration=remaining, job_id=job_id)
                 entry["queued"] = True
             except Exception as ex:
                 entry["queued"] = False
                 entry["error"] = str(ex)[:160]
-                mark_finished(job["id"], ok=False, error=str(ex)[:160], now=now)
+                mark_finished(job_id, ok=False, error=str(ex)[:160], now=now)
         elif download is not None:
             try:
-                res = download(job["url"], duration=remaining, job_id=job["id"])
+                res = download(job_url, duration=remaining, job_id=job_id)
                 ok = bool((res or {}).get("files")) if isinstance(res, dict) else bool(res)
                 err = "" if ok else "recording produced no file"
-                mark_finished(job["id"], ok=ok, error=err, now=now)
+                mark_finished(job_id, ok=ok, error=err, now=now)
                 entry["ok"] = ok
                 if err:
                     entry["error"] = err
             except Exception as ex:
-                mark_finished(job["id"], ok=False, error=str(ex)[:160], now=now)
+                mark_finished(job_id, ok=False, error=str(ex)[:160], now=now)
                 entry["ok"] = False
                 entry["error"] = str(ex)[:160]
             if log:
-                log.info("DVR %s: %s" % (job.get("title") or job["url"],
+                log.info("DVR %s: %s" % (job.get("title") or job_url,
                                          "ok" if entry.get("ok") else entry.get("error", "failed")))
         else:
             entry["queued"] = False
             entry["ok"] = False
             entry["error"] = "no delivery target"
-            mark_finished(job["id"], ok=False, error="no delivery target", now=now)
+            mark_finished(job_id, ok=False, error="no delivery target", now=now)
     if log:
         for jid in missed:
             log.warn("DVR missed scheduled window: %s" % jid)
@@ -363,17 +375,18 @@ def mark_finished(job_id: str, ok: bool = True, error: str = "", now=None) -> bo
             return False
         job["last_run"] = int(now)
         job["last_error"] = error or ""
-        runs = list(job.get("runs") or [])
+        raw_runs = job.get("runs")
+        runs = list(raw_runs) if isinstance(raw_runs, list) else []
         runs.append({"at": int(now), "ok": bool(ok), "error": error or ""})
         job["runs"] = runs[-20:]
         if job.get("recur"):
-            nxt = int(job.get("start_at") or 0)
+            nxt = _as_int(job.get("start_at"))
             for _ in range(5000):
                 nxt = next_occurrence(nxt, job.get("recur") or "")
                 if not nxt or nxt > now:
                     break
-            job["start_at"] = int(nxt)
-            job["record_start"] = max(0, int(nxt) - int(job.get("pad_start") or 0))
+            job["start_at"] = _as_int(nxt)
+            job["record_start"] = max(0, _as_int(nxt) - _as_int(job.get("pad_start")))
             job["status"] = "scheduled"
             # a completed/aborted recording no longer counts as running
             job["enabled"] = True
@@ -396,9 +409,11 @@ def channels(service: str = "", log=None) -> list:
         try:
             from .resolvers import cbc_live
             for ch in cbc_live.live_channels():
+                if not isinstance(ch, dict):
+                    continue
                 slug = str(ch.get("slug") or ch.get("id_media") or "")
                 out.append({"service": "cbcgem", "service_name": "CBC Gem",
-                            "title": ch.get("title") or slug,
+                            "title": str(ch.get("title") or slug),
                             "id": slug, "url": "https://gem.cbc.ca/live/" + slug})
         except Exception as ex:
             if log:
@@ -407,9 +422,11 @@ def channels(service: str = "", log=None) -> list:
         try:
             from .resolvers import fast
             for ch in fast.live_channels():
+                if not isinstance(ch, dict):
+                    continue
                 cid = str(ch.get("id") or "")
                 out.append({"service": "xumo", "service_name": "Xumo Play",
-                            "title": ch.get("title") or ("Channel " + cid),
+                            "title": str(ch.get("title") or ("Channel " + cid)),
                             "id": cid, "url": "https://www.xumo.tv/live/" + cid})
         except Exception as ex:
             if log:
@@ -418,11 +435,13 @@ def channels(service: str = "", log=None) -> list:
         try:
             from .resolvers import pluto
             for ch in pluto._channels():
+                if not isinstance(ch, dict):
+                    continue
                 slug = str(ch.get("slug") or "")
                 if not slug:
                     continue
                 out.append({"service": "plutotv", "service_name": "Pluto TV",
-                            "title": ch.get("name") or slug,
+                            "title": str(ch.get("name") or slug),
                             "id": slug,
                             "url": "https://pluto.tv/en/live-tv/" + slug})
         except Exception as ex:
@@ -432,11 +451,14 @@ def channels(service: str = "", log=None) -> list:
         try:
             from .resolvers import au
             for ch in au.sbs_live_channels():
+                if not isinstance(ch, dict):
+                    continue
+                slug = str(ch.get("slug") or "")
                 out.append({"service": "sbs-ondemand", "service_name": "SBS On Demand",
-                            "title": ch.get("title") or ch.get("slug"),
+                            "title": str(ch.get("title") or slug),
                             "id": ch.get("slug") or ch.get("mpx_id"),
-                            "url": ch.get("url") or (
-                                "https://www.sbs.com.au/ondemand/live/" + ch.get("slug", ""))})
+                            "url": str(ch.get("url") or (
+                                "https://www.sbs.com.au/ondemand/live/" + slug))})
         except Exception as ex:
             if log:
                 log.warn("DVR channels: SBS live guide failed: %s" % ex)

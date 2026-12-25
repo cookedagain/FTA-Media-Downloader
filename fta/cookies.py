@@ -191,7 +191,7 @@ def import_text(service_id: str, text: str, domain: str = "") -> dict:
 
 def import_file(service_id: str, path, domain: str = "") -> dict:
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
     except OSError as ex:
         return {"ok": False, "error": "couldn't read %s (%s)" % (path, ex)}
     return import_text(service_id, text, domain=domain)
