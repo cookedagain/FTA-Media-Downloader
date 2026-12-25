@@ -9435,6 +9435,32 @@ class TrayTests(TempHome):
         fake2.q.stop.assert_called_once()
         fake2.root.destroy.assert_called_once()
 
+    def test_tray_balloon_on_hidden_completion(self):
+        from fta.gui import app as app_mod
+
+        class FakeQ:
+            def active_count(self):
+                return 0
+
+        fake = type("FakeApp", (), {})()
+        fake._sound_last = 0.0
+        fake.q = FakeQ()
+        fake.root = mock.MagicMock()
+        fake.root.state.return_value = "withdrawn"
+        notes = []
+        fake._tray = type("Tray", (), {
+            "notify": lambda self, title, msg: notes.append((title, msg))})()
+        with mock.patch("fta.notify.notify_done"):
+            app_mod.FtaApp._notify_done(fake)
+        self.assertEqual(notes[0][0], "Download finished")
+        self.assertIn("Double-click", notes[0][1])
+        notes.clear()
+        fake.root.state.return_value = "normal"
+        fake._sound_last = 0.0
+        with mock.patch("fta.notify.notify_done"):
+            app_mod.FtaApp._notify_done(fake)
+        self.assertEqual(notes, [])
+
     def test_apply_tray_mode_toggles_icon(self):
         from fta.gui import app as app_mod
 

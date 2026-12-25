@@ -147,7 +147,8 @@ window unless noted.
 - **Quality-of-life**: drag links or files (`.url` shortcuts, text link lists,
   `.m3u`/`.m3u8` playlists) onto the window, taskbar flash when downloads
   finish, start minimized, optional **system-tray mode** (closing the window
-  hides FTA while downloads continue), and text-size scaling (85%-150%).
+  hides FTA while downloads continue; a tray notification appears when the
+  queue finishes), and text-size scaling (85%-150%).
 
 ### Downloads
 

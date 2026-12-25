@@ -15,7 +15,9 @@
   right-click for Open FTA, Check for updates and Quit FTA. The tooltip shows
   active downloads, start-minimized hides straight to the tray, and
   Tools > Exit FTA / Ctrl+Q still quit fully (asking first if downloads are
-  active). Uses only the Windows API already in the Python standard library.
+  active). A tray notification announces when the queue finishes while the
+  window is hidden. Uses only the Windows API already in the Python standard
+  library.
 
 ## 1.1.3 - 2026-12-25
 

@@ -1948,6 +1948,16 @@ class FtaApp:
             notify.notify_done(self.root)
         except Exception:
             pass
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            try:
+                if self.root.state() == "withdrawn":
+                    tray.notify(
+                        "Download finished",
+                        "FTA finished downloading. Double-click the tray icon "
+                        "to open the library.")
+            except Exception:
+                pass
 
     def _fill_library(self):
         for iid in self.lib.get_children():
