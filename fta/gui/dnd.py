@@ -149,13 +149,14 @@ def enable_drag_drop(root, callback) -> bool:
         proc = WNDPROC(wndproc)
         old_proc = SetWindowLongPtrW(
             hwnd, -4, ctypes.cast(proc, ctypes.c_void_p).value)
-        if not old_proc:
-            return False
-        DragAcceptFiles(hwnd, True)
-        # keep references alive for the lifetime of the window
+        # keep references alive even if the previous proc was NULL (the hook
+        # is installed and the thunk must not be collected)
         root._fta_dnd_proc = proc
         root._fta_dnd_old_proc = old_proc
         root._fta_dnd_hwnd = hwnd
+        if not old_proc:
+            return False
+        DragAcceptFiles(hwnd, True)
         return True
     except Exception:
         return False

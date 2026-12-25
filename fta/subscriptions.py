@@ -43,7 +43,7 @@ def store_path():
 def load() -> list:
     try:
         raw = json.loads(store_path().read_text(encoding="utf-8"))
-        return raw if isinstance(raw, list) else []
+        return [it for it in raw if isinstance(it, dict)] if isinstance(raw, list) else []
     except (OSError, ValueError):
         return []
 
@@ -511,5 +511,11 @@ def _check_one(sub_id: str, queue=None, download=None, fetch=None, log=None) -> 
 
 
 def check_all(queue=None, download=None, fetch=None, log=None) -> list:
-    return [check(i["id"], queue=queue, download=download, fetch=fetch, log=log)
-            for i in list(load())]
+    out = []
+    for item in list(load()):
+        sid = item.get("id")
+        if not sid:
+            continue
+        out.append(check(sid, queue=queue, download=download, fetch=fetch,
+                         log=log))
+    return out

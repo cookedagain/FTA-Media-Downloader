@@ -27,7 +27,11 @@
   checks, resolver metadata/feed/channel fixes, queue
   restart/worker-size/dedupe handling, preview metadata parsing, registry
   status overlay and updater metadata robustness, wider log path redaction,
-  and GUI dialog/onboarding/sweep/export edge cases.
+  MPD per-ContentProtection key/licence parsing, base64 CDM device precedence,
+  DVR weekday/paused-queue recovery, watchlist concurrent-check guarding,
+  malformed subscription state handling, UTF-16 dropped shortcut support,
+  midnight schedule handling, and GUI dialog/onboarding/sweep/export edge
+  cases plus a more resilient UI event pump.
 - **Protected streams**: restored the Widevine key layer. Protected titles
   crack their content keys with a user-supplied `.wvd`/base64 device file,
   cached or manual `KID:KEY` entries, learned/configured license endpoints, or

@@ -8185,6 +8185,22 @@ class HardeningBatchThreeTests(TempHome):
         self.assertFalse(dup["ok"])
         self.assertIn("already", dup["error"])
 
+    def test_subscriptions_malformed_state_skips_bad_entries(self):
+        from fta import subscriptions
+        item = subscriptions.add("https://x.test/feed", fetch=lambda u, log=None: {
+            "title": "Feed", "items": []})
+        subscriptions.store_path().write_text(json.dumps([
+            1, None,
+            {"url": "https://x.test/no-id"},
+            {"id": item["id"], "url": "https://x.test/feed", "title": "Feed"},
+        ]), encoding="utf-8")
+        self.assertEqual([r.get("id") for r in subscriptions.load()],
+                         [None, item["id"]])
+        res = subscriptions.check_all(fetch=lambda u, log=None: {
+            "title": "Feed", "items": []})
+        self.assertEqual(len(res), 1)
+        self.assertTrue(res[0]["ok"])
+
     def test_keys_multi_drm_scope_and_unescaped_license_url(self):
         from fta import keys
         pr_pssh = PlayReadyTests._pr_pssh_b64()
