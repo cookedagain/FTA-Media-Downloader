@@ -173,9 +173,10 @@ window unless noted.
 
 - **History** records every finished download (`data/history.jsonl`) and is
   shown in the Library tab with a filter box, sortable columns, play in the
-  default player, and CSV export (`Export list...`). The `fta history` command
-  lists/searches history with `--json`, `--csv` and `--stats` output, plus
-`--ok`/`--failed` and `--service` filters (`--stats --json` for scripts).
+  default player, and CSV export (`Export list...`, honoring the active filter).
+  The `fta history` command lists/searches history with `--json`, `--csv` and
+  `--stats` output, plus `--ok`/`--failed`, `--service`, `--since` and `--days`
+  filters (`--stats --json` for scripts).
 - **M3U8 playlists**: export the existing library files as an extended M3U8
   playlist for VLC, Kodi or other players (`Export playlist...` in the Library
   tab, or `fta playlist` with optional `--search`/`--service` filters; the
@@ -291,11 +292,11 @@ get <url> [--json] [--out DIR] [--audio] [--duration N] [--archive] [--hook CMD]
     [--audio-format mp3|m4a|flac|opus|vorbis|wav]
     [--audio-codec auto|ec-3|ac-3|aac|opus] [--audio-lang LANG]
     [--subs embed|srt|none] [--sub-langs LANGS] [--threads N] [--rate-limit KBPS]
-batch <file> [same download flags as get] [--skip-existing] [--jobs N]
-services [--region R] [--status S] [--check] [--json]
+batch <file> [same download flags as get] [--skip-existing] [--dry-run] [--jobs N]
+services [--region R] [--status S] [--search TEXT] [--check] [--json]
 find <title> [--region R] [--json]
 history [query] [--limit N] [--json] [--csv FILE] [--stats] [--ok | --failed]
-    [--service SVC]
+    [--service SVC] [--since WHEN] [--days N]
 playlist [--out FILE] [--root DIR] [--search TEXT] [--service SVC]
 verify [--library DIR] [--json]
 repair [--root DIR] [--dry-run] [--json]
@@ -303,7 +304,7 @@ organize [--layout plex|jellyfin|kodi|flat] [--root DIR] [--dry-run] [--json]
 dupes [--root DIR] [--delete] [--json]
 sub add <url> [--limit N] [--keep-latest N] [--audio] [--backlog]
 sub list | remove <id> | check [id] | import <file.opml>
-watch add <url> [--backlog] | list | remove <id> | check
+watch add <url> [--backlog] | list | remove <id> | check [id]
 dvr add <url> --at WHEN [--duration D] [--recur daily|weekly|weekdays]
 dvr list | remove <id> | cancel <id> | channels [service] | tick | run
 archive search <query> [--rows N] [--mediatype T]
@@ -314,10 +315,11 @@ key list | add KID:KEY | remove KID | fetch <pssh|url> [license-url]
 license list | set <service> <url> [--header K=V] | remove <service>
 relay add|list|check|remove|route|free|speed|best ...
 backup [--out FILE] | restore <file> [--dry-run]
-log export [FILE]
+log export [FILE] | tail [-n N] [--redact]
+settings list [--json] | get KEY | set KEY VALUE
 update [--force] [--check]
 doctor [--json]
-completion bash
+completion bash | powershell
 ```
 
 `get` and `batch` accept the same quality, container, audio track/language,
@@ -325,8 +327,13 @@ subtitle, thread and rate-limit flags as Settings; flags you omit keep the
 saved settings. `get --json`, `probe --json`, `find --json`, `history --json` (or
 `--stats --json`), `services --json`, `doctor --json` and `--json` on the library maintenance
 commands print machine-readable output for scripts. `batch --jobs N` downloads
-up to N URLs in parallel. `fta completion bash` prints a bash completion
-script to source in your profile.
+up to N URLs in parallel; `batch --dry-run` previews a list and what
+`--skip-existing` would skip. `services --search TEXT` filters the registry
+by name, id, host, category or access. `fta completion bash` and
+`fta completion powershell` print completion scripts to load in your profile;
+`fta log tail` shows the end of the app log (`--redact` masks tokens and
+usernames). `fta settings list|get|set` reads or updates saved settings from
+the command line.
 
 ## Files and configuration
 

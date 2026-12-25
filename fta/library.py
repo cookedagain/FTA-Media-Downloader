@@ -580,19 +580,34 @@ def export_playlist(out_path, root=None, query: str = "", service: str = "") -> 
     return len(entries)
 
 
+def _history_at(rec) -> str:
+    """Normalize a history timestamp for lexicographic cutoff comparisons."""
+    s = str((rec or {}).get("at") or "").strip().replace("T", " ")
+    if len(s) == 16 and s[13] == ":":
+        s += ":00"
+    return s[:19]
+
+
 def search_history(query: str = "", limit: int = 0, ok=None,
-                   service: str = "") -> list:
+                   service: str = "", since: str = "") -> list:
     """Newest-first history rows matching all whitespace-separated query terms.
     Searches title, service, URL and file paths. limit 0 = all matches.
     ok True keeps only successful downloads, False only failures, None all.
     service, when given, keeps rows whose service id or name matches it
-    (case-insensitive)."""
+    (case-insensitive). since, when given, keeps rows at/after that time
+    ('YYYY-MM-DD HH:MM:SS')."""
     terms = [t.lower() for t in str(query or "").split() if t.strip()]
     want_service = str(service or "").strip().casefold()
+    cutoff = str(since or "").strip().replace("T", " ")
+    if len(cutoff) == 16 and cutoff[13] == ":":
+        cutoff += ":00"
+    cutoff = cutoff[:19]
     rows = []
     max_rows = max(0, int(limit or 0))
     for rec in reversed(load_history_raw()):
         if ok is not None and bool(rec.get("ok", True)) != bool(ok):
+            continue
+        if cutoff and _history_at(rec) < cutoff:
             continue
         if want_service:
             names = (str(rec.get("service") or "").strip().casefold(),

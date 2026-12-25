@@ -17,6 +17,10 @@
   Dropping an `.m3u`/`.m3u8` playlist onto the window queues its links.
   Library history filters no longer rebuild the Recent list unless history
   changed.
+- **More CLI conveniences**: `fta history --since`/`--days` time filters,
+  `fta services --search`, `fta batch --dry-run`, single-item
+  `fta watch check ID`, `fta log tail [-n N] [--redact]`,
+  `fta settings list|get|set`, and PowerShell shell completion.
 - **Hardening pass**: fixed PlayReady system ID, manifest/HLS key detection,
   cookie domain/redirect/check-url/import edge cases and path-safe cookie
   files, per-hop relay cookie rebuilds, malformed redirect and compressed
@@ -31,6 +35,7 @@
   MPD per-ContentProtection key/licence parsing, base64 CDM device precedence,
   DVR weekday/paused-queue recovery, watchlist concurrent-check guarding,
   malformed subscription/relay/archive/metadata/key-service responses,
+  UTF-8 BOM cookie exports, malformed DVR numeric fields,
   UTF-16 dropped shortcut support,
   midnight schedule handling, and GUI dialog/onboarding/sweep/export edge
   cases plus a more resilient UI event pump.

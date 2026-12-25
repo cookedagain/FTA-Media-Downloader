@@ -6740,6 +6740,261 @@ class FeatureBatchTests(TempHome):
         self.assertIn("--skip-existing", out)
         self.assertIn("--json", out)
 
+    def test_cli_settings_commands(self):
+        import contextlib
+        import io as _io
+        from fta import cli as fcli, config as cfg
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["settings", "list", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["max_concurrent"], cfg.DEFAULTS["max_concurrent"])
+
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["settings", "set", "max_concurrent", "3"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(cfg.settings()["max_concurrent"], 3)
+        self.assertIsInstance(cfg.settings()["max_concurrent"], int)
+        self.assertIn("max_concurrent = 3", buf.getvalue())
+
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["settings", "set", "simple_mode", "off"])
+        self.assertEqual(rc, 0)
+        self.assertIs(cfg.settings()["simple_mode"], False)
+        with contextlib.redirect_stdout(_io.StringIO()):
+            rc = fcli.main(["settings", "set", "download_dir", "C:/tmp/fta"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(cfg.settings()["download_dir"], "C:/tmp/fta")
+
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["settings", "get", "max_concurrent"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "3")
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["settings", "get", "simple_mode"])
+        self.assertEqual((rc, buf.getvalue().strip()), (0, "false"))
+
+        with contextlib.redirect_stdout(_io.StringIO()):
+            self.assertEqual(fcli.main(["settings", "get", "nope"]), 2)
+            self.assertEqual(fcli.main(["settings", "set", "simple_mode", "maybe"]), 2)
+        self.assertIs(cfg.settings()["simple_mode"], False)
+
+    def test_cli_history_since_days_and_stats_filters(self):
+        import contextlib
+        import io as _io
+        from datetime import datetime, timedelta
+        from fta import cli as fcli, library
+        now = datetime.now()
+        recent = (now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        old = (now - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
+        library.save_history_raw([
+            {"at": "2026-12-24 10:00", "service": "abc", "title": "Old Blue",
+             "url": "https://x/1", "files": ["C:/a.mp4"], "ok": True},
+            {"at": "2026-12-24 11:00", "service": "abc", "title": "Mid Red",
+             "url": "https://x/2", "files": [], "ok": False, "error": "boom"},
+            {"at": "2026-12-24 12:00", "service": "netflix", "title": "New Blue",
+             "url": "https://x/3", "files": ["C:/n.mp4"], "ok": True},
+            {"at": recent, "service": "abc", "title": "Recent",
+             "url": "https://x/4", "files": ["C:/r.mp4"], "ok": True},
+            {"at": old, "service": "abc", "title": "Ancient",
+             "url": "https://x/5", "files": ["C:/o.mp4"], "ok": True},
+        ])
+        names = [r["title"] for r in library.search_history(
+            since="2026-12-24 11:30")]
+        self.assertEqual(names, ["Recent", "New Blue"])
+        self.assertEqual(
+            [r["title"] for r in library.search_history(since="2026-12-25")],
+            ["Recent"])
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--since", "2026-12-24 12:00", "--json"])
+        self.assertEqual(rc, 0)
+        got = {r["title"] for r in json.loads(buf.getvalue())}
+        self.assertEqual(got, {"Recent", "New Blue"})
+
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--since", "2026-12-24 12:00",
+                            "--stats", "--json"])
+        self.assertEqual(rc, 0)
+        stj = json.loads(buf.getvalue())
+        self.assertEqual(stj["total"], 2)
+
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--days", "1", "--json"])
+        self.assertEqual(rc, 0)
+        recent_titles = [r["title"] for r in json.loads(buf.getvalue())]
+        self.assertIn("Recent", recent_titles)
+        self.assertNotIn("Ancient", recent_titles)
+
+        with contextlib.redirect_stdout(_io.StringIO()):
+            self.assertEqual(fcli.main(["history", "--since", "not-a-date"]), 2)
+            self.assertEqual(fcli.main(["history", "--days", "-1"]), 2)
+
+    def test_cli_log_tail_limits_redacts_and_missing(self):
+        import contextlib
+        import io as _io
+        from fta import cli as fcli, config as cfg
+        logs = cfg.logs_dir()
+        logs.mkdir(parents=True, exist_ok=True)
+        logp = logs / "fta.log"
+        lines = ["line %d" % i for i in range(1, 7)] + [
+            "token=topsecret123", "other token=alsosecret end"]
+        logp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["log", "tail", "-n", "3"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertNotIn("line 5", out)
+        self.assertIn("line 6", out)
+        self.assertIn("token=topsecret123", out)
+
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["log", "tail", "-n", "2", "--redact"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertNotIn("topsecret123", out)
+        self.assertNotIn("alsosecret", out)
+        self.assertIn("token=***", out)
+
+        logp.unlink()
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["log", "tail"])
+        self.assertEqual(rc, 0)
+        self.assertIn("no log entries yet", buf.getvalue())
+
+    def test_cli_services_search_and_watch_check_target(self):
+        import contextlib
+        import io as _io
+        from fta import cli as fcli, watch
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["services", "--search", "netflix", "--json"])
+        self.assertEqual(rc, 0)
+        rows = json.loads(buf.getvalue())
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertIn("netflix", json.dumps(row).lower())
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["services", "--search", "no-such-service-zzz"])
+        self.assertEqual(rc, 0)
+        self.assertIn("0 services", buf.getvalue())
+
+        buf = _io.StringIO()
+        with mock.patch.object(watch, "check", return_value={
+                "ok": True, "item": "Show", "new": 0}) as chk, \
+                mock.patch.object(watch, "check_all") as chk_all, \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["watch", "check", "abc123"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(chk.call_args[0][0], "abc123")
+        chk_all.assert_not_called()
+        self.assertIn("checked 1 watch item(s)", buf.getvalue())
+
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["watch", "check", "missing-id"])
+        self.assertEqual(rc, 1)
+        self.assertIn("no watch item missing-id", buf.getvalue())
+
+    def test_cli_batch_dry_run_and_powershell_completion(self):
+        import contextlib
+        import io as _io
+        from fta import cli as fcli, library
+        root = Path(self.tmp.name) / "libdry"
+        root.mkdir()
+        have = self._media(root, "have.mp4")
+        library.save_history_raw([
+            {"title": "One", "url": "https://x.test/one", "files": [str(have)],
+             "ok": True},
+        ])
+        pl = Path(self.tmp.name) / "dry.m3u8"
+        pl.write_text("#EXTM3U\nhttps://x.test/one\nhttps://x.test/two\n",
+                      encoding="utf-8")
+        buf = _io.StringIO()
+        with mock.patch.object(pipeline, "resolve",
+                               side_effect=AssertionError("resolved")), \
+                mock.patch.object(pipeline, "download",
+                                  side_effect=AssertionError("downloaded")), \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["batch", str(pl), "--dry-run", "--skip-existing"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("batch dry run: 2 URL(s), 1 would skip", out)
+        self.assertIn("already downloaded, would skip", out)
+
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["completion", "powershell"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Register-ArgumentCompleter -Native -CommandName fta", out)
+        self.assertIn("--skip-existing", out)
+        self.assertIn("--dry-run", out)
+        self.assertIn("settings", out)
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["completion", "bash"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        for flag in ("--search", "--since", "--days", "--dry-run"):
+            self.assertIn(flag, out)
+
+    def test_gui_export_list_uses_only_visible_rows(self):
+        import csv
+        import contextlib
+        import io as _io
+        from types import SimpleNamespace
+        from fta.gui import app as appmod
+
+        class FakeLabel:
+            def __init__(self):
+                self.text = ""
+            def configure(self, **kw):
+                self.text = kw.get("text", self.text)
+
+        class FakeTree:
+            def get_children(self):
+                return ("r0", "r1")
+
+        recs = {
+            "r0": {"at": "2026-12-24 10:00", "service": "abc",
+                   "service_name": "ABC", "title": "Shown One",
+                   "url": "https://x/1", "files": ["C:/a.mp4"], "ok": True},
+            "r1": {"at": "2026-12-24 11:00", "service": "abc",
+                   "service_name": "ABC", "title": "Shown Two",
+                   "url": "https://x/2", "files": ["C:/b.mp4"], "ok": True},
+            "r2": {"at": "2026-12-24 12:00", "service": "abc",
+                   "service_name": "ABC", "title": "Hidden Row",
+                   "url": "https://x/3", "files": ["C:/c.mp4"], "ok": True},
+        }
+        fake = SimpleNamespace(
+            root=object(), lib=FakeTree(), _lib_rows=recs,
+            status_lbl=FakeLabel())
+        out = Path(self.tmp.name) / "visible.csv"
+        buf = _io.StringIO()
+        with mock.patch.object(appmod.filedialog, "asksaveasfilename",
+                               return_value=str(out)), \
+                mock.patch("tkinter.messagebox.askyesno", return_value=True), \
+                contextlib.redirect_stdout(buf):
+            appmod.FtaApp.on_lib_export(fake)
+        with open(out, encoding="utf-8-sig", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual([r["title"] for r in rows], ["Shown One", "Shown Two"])
+        self.assertNotIn("Hidden Row", out.read_text(encoding="utf-8-sig"))
+        self.assertEqual(fake.status_lbl.text,
+                         "exported 2 history row(s) to visible.csv")
+
 
 class RelayPrivacyTests(TempHome):
     """Relay request tracing: no cookies/auth headers to free relays, TLS on."""

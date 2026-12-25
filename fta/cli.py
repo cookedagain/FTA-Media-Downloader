@@ -16,9 +16,10 @@ Commands:
   cookies ...                per-service browser session cookies
   cdm | license | key ...    key layer, license endpoints and saved keys
   relay ...                  region relays and routing
-  backup | restore | log     settings backup, restore and log export
+  backup | restore | log     settings backup, restore and log export/tail
+  settings ...               read or change saved settings
   update | doctor            engine updates, release check and diagnostics
-  completion SHELL           print a bash completion script
+  completion SHELL           print a bash or PowerShell completion script
 """
 from __future__ import annotations
 
@@ -159,20 +160,60 @@ def cmd_completion(args):
         print("    batch) COMPREPLY=( $(compgen -W \"--out --audio --duration "
               "--quality --container --audio-format --audio-codec --audio-lang "
               "--subs --sub-langs --threads --rate-limit --hook --archive "
-              "--skip-existing --jobs\" -- \"$cur\") ) ;;")
+              "--skip-existing --jobs --dry-run\" -- \"$cur\") ) ;;")
         print("    get) COMPREPLY=( $(compgen -W \"--json --out --audio --duration "
               "--quality --container --audio-format --audio-codec --audio-lang "
               "--subs --sub-langs --threads --rate-limit --hook --archive\" -- \"$cur\") ) ;;")
         print("    services) COMPREPLY=( $(compgen -W \"--json --region --status "
-              "--check --workers\" -- \"$cur\") ) ;;")
+              "--search --check --workers\" -- \"$cur\") ) ;;")
         print("    doctor) COMPREPLY=( $(compgen -W \"--json\" -- \"$cur\") ) ;;")
-        print("    history) COMPREPLY=( $(compgen -W \"--limit --json --csv --stats --ok --failed --service\" -- \"$cur\") ) ;;")
+        print("    history) COMPREPLY=( $(compgen -W \"--limit --json --csv --stats --ok --failed --service --since --days\" -- \"$cur\") ) ;;")
         print("    playlist) COMPREPLY=( $(compgen -W \"--out --root --search --service\" -- \"$cur\") ) ;;")
         print("    verify|repair|organize|dupes) COMPREPLY=( $(compgen -W \"--json --root "
               "--library --dry-run --delete --layout plex jellyfin kodi flat\" -- \"$cur\") ) ;;")
+        print("    log) COMPREPLY=( $(compgen -W \"export tail --lines --redact\" -- \"$cur\") ) ;;")
+        print("    settings) COMPREPLY=( $(compgen -W \"list get set --json\" -- \"$cur\") ) ;;")
         print("  esac")
         print("}")
         print("complete -F _fta_complete fta")
+        return 0
+    if shell == "powershell":
+        print("# fta PowerShell completion: add this to $PROFILE then start a new shell")
+        print("Register-ArgumentCompleter -Native -CommandName fta -ScriptBlock {")
+        print("    param($wordToComplete, $commandAst, $cursorPosition)")
+        print("    $tokens = $commandAst.CommandElements")
+        print("    $words = @()")
+        print("    if ($tokens.Count -le 1) {")
+        print("        $words = \"%s\".Split(\" \")" % commands)
+        print("    } else {")
+        print("        $cmd = $tokens[1].Extent.Text")
+        print("        $map = @{")
+        print("            'probe' = '--json'")
+        print("            'get' = '--json --out --audio --duration --quality --container "
+              "--audio-format --audio-codec --audio-lang --subs --sub-langs "
+              "--threads --rate-limit --hook --archive'")
+        print("            'batch' = '--out --audio --duration --quality --container "
+              "--audio-format --audio-codec --audio-lang --subs --sub-langs "
+              "--threads --rate-limit --hook --archive --skip-existing --jobs --dry-run'")
+        print("            'services' = '--json --region --status --search --check --workers'")
+        print("            'history' = '--limit --json --csv --stats --ok --failed "
+              "--service --since --days'")
+        print("            'playlist' = '--out --root --search --service'")
+        print("            'log' = 'export tail --lines --redact'")
+        print("            'settings' = 'list get set --json'")
+        print("            'doctor' = '--json'")
+        print("            'verify' = '--json --library'")
+        print("            'repair' = '--json --root --dry-run'")
+        print("            'organize' = '--json --root --dry-run --layout plex jellyfin kodi flat'")
+        print("            'dupes' = '--json --root --delete'")
+        print("        }")
+        print("        if ($map.ContainsKey($cmd)) { $words = $map[$cmd].Split(\" \") }")
+        print("    }")
+        print("    $words | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {")
+        print("        [System.Management.Automation.CompletionResult]::new($_, $_, "
+              "'ParameterValue', $_)")
+        print("    }")
+        print("}")
         return 0
     return 1
 
@@ -264,6 +305,19 @@ def cmd_services(args):
     import json
     as_json = bool(getattr(args, "json", False))
     svcs = registry.all_services()
+    search = (getattr(args, "search", "") or "").strip().lower()
+    if search:
+        def _svc_matches(s):
+            hay = " ".join((
+                str(getattr(s, "name", "") or ""),
+                str(getattr(s, "id", "") or ""),
+                str(getattr(s, "category", "") or ""),
+                str(getattr(s, "access", "") or ""),
+                str(getattr(s, "auth", "") or ""),
+                " ".join(str(h) for h in (getattr(s, "hosts", None) or [])),
+            )).lower()
+            return search in hay
+        svcs = [s for s in svcs if _svc_matches(s)]
     if args.region:
         svcs = [s for s in svcs if args.region.lower() in [r.lower() for r in s.regions]]
     if args.status:
@@ -455,6 +509,16 @@ def cmd_batch(args):
     if getattr(args, "skip_existing", False):
         from . import library
         done_urls = library.downloaded_urls(require_files=True)
+    if getattr(args, "dry_run", False):
+        would_skip = 0
+        for i, u in enumerate(urls, 1):
+            skip = u in done_urls
+            would_skip += 1 if skip else 0
+            print("[%d/%d] %s%s" % (
+                i, len(urls), u[:110],
+                " (already downloaded, would skip)" if skip else ""))
+        print("batch dry run: %d URL(s), %d would skip" % (len(urls), would_skip))
+        return 0
     audio = True if args.audio else None
     hook = args.hook or None
     arch = True if getattr(args, "archive", False) else None
@@ -744,7 +808,14 @@ def cmd_watch(args):
             plan = pipeline.resolve(url, log=wlog)
             return pipeline.download(plan, log=wlog)
 
-        res = watch.check_all(download=wdl, log=wlog)
+        target = (getattr(args, "target", "") or "").strip()
+        if target:
+            res = [watch.check(target, download=wdl, log=wlog)]
+            if not res[0].get("ok") and res[0].get("error") == "no such watch item":
+                print("no watch item " + target)
+                return 1
+        else:
+            res = watch.check_all(download=wdl, log=wlog)
         new = sum(r.get("new", 0) for r in res if r.get("ok"))
         fails = sum(1 for r in res if not r.get("ok"))
         for r in res:
@@ -801,8 +872,24 @@ def cmd_restore(args):
 def cmd_log(args):
     from . import diagnostics
     action = getattr(args, "action", "export") or "export"
+    if action == "tail":
+        try:
+            n = max(1, int(getattr(args, "lines", 50) or 50))
+        except (TypeError, ValueError):
+            print("log: --lines must be a positive number")
+            return 2
+        path = config.logs_dir() / "fta.log"
+        lines = config.tail_lines(path, limit=n)
+        if not lines:
+            print("no log entries yet (%s)" % path)
+            return 0
+        text = "\n".join(lines)
+        if getattr(args, "redact", False):
+            text = diagnostics.redact_text(text)
+        print(text)
+        return 0
     if action != "export":
-        print("usage: fta log export [FILE]")
+        print("usage: fta log export [FILE] | fta log tail [-n N] [--redact]")
         return 1
     try:
         res = diagnostics.export_logs(args.target or None)
@@ -812,6 +899,72 @@ def cmd_log(args):
     print("redacted log saved: %s (%d lines, %d bytes)" % (
         res["path"], res["lines"], res["bytes"]))
     return 0
+
+
+def cmd_settings(args):
+    """Read or change saved settings (list, get KEY, set KEY VALUE)."""
+    import json
+    action = getattr(args, "action", "list") or "list"
+    key = getattr(args, "key", "") or ""
+    defaults = config.DEFAULTS
+    if action == "list":
+        vals = config.settings()
+        if getattr(args, "json", False):
+            print(json.dumps(vals, ensure_ascii=False, indent=1))
+            return 0
+        for k in sorted(vals):
+            v = vals[k]
+            if isinstance(v, bool):
+                shown = "true" if v else "false"
+            else:
+                shown = str(v)
+            print("%-26s %s" % (k, shown))
+        return 0
+    if not key:
+        print("usage: fta settings get KEY | fta settings set KEY VALUE")
+        return 2
+    if key not in defaults:
+        print("unknown setting: %s" % key)
+        return 2
+    if action == "get":
+        v = config.settings().get(key, defaults[key])
+        if getattr(args, "json", False):
+            print(json.dumps(v, ensure_ascii=False))
+        elif isinstance(v, bool):
+            print("true" if v else "false")
+        else:
+            print(v)
+        return 0
+    if action == "set":
+        raw_value = getattr(args, "value", None)
+        if raw_value is None:
+            print("usage: fta settings set KEY VALUE")
+            return 2
+        default = defaults[key]
+        raw = str(raw_value)
+        try:
+            if isinstance(default, bool):
+                low = raw.strip().lower()
+                if low in ("1", "true", "yes", "on"):
+                    value = True
+                elif low in ("0", "false", "no", "off"):
+                    value = False
+                else:
+                    raise ValueError("expected true/false")
+            elif isinstance(default, int):
+                value = int(raw.strip())
+            elif isinstance(default, float):
+                value = float(raw.strip())
+            else:
+                value = raw
+        except ValueError as ex:
+            print("invalid value for %s: %s" % (key, ex))
+            return 2
+        config.save_settings({key: value})
+        print("%s = %s" % (key, json.dumps(value, ensure_ascii=False)))
+        return 0
+    print("usage: fta settings list | get KEY | set KEY VALUE")
+    return 1
 
 
 def cmd_update(args):
@@ -886,9 +1039,38 @@ def cmd_history(args):
     elif getattr(args, "ok_only", False) and getattr(args, "failed", False):
         print("history: choose either --ok or --failed, not both")
         return 2
+    cutoff = ""
+    since = (getattr(args, "since", "") or "").strip()
+    try:
+        days = int(getattr(args, "days", 0) or 0)
+    except (TypeError, ValueError):
+        print("history: --days must be a positive number")
+        return 2
+    if since or days:
+        import datetime as _dt
+        import time as _time
+        if since:
+            parsed = None
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    parsed = _dt.datetime.strptime(since.replace("T", " "), fmt)
+                    break
+                except ValueError:
+                    continue
+            if parsed is None:
+                print("history: invalid --since (use YYYY-MM-DD or 'YYYY-MM-DD HH:MM')")
+                return 2
+            cutoff = parsed.strftime("%Y-%m-%d %H:%M:%S")
+        if days:
+            if days < 1:
+                print("history: --days must be 1 or more")
+                return 2
+            dcut = _dt.datetime.fromtimestamp(
+                _time.time() - days * 86400).strftime("%Y-%m-%d %H:%M:%S")
+            cutoff = max(cutoff, dcut) if cutoff else dcut
     rows = library.search_history(
         query, limit=int(getattr(args, "limit", 0) or 0), ok=ok_filter,
-        service=getattr(args, "service", "") or "")
+        service=getattr(args, "service", "") or "", since=cutoff)
     if getattr(args, "json", False) and getattr(args, "stats", False):
         print(json.dumps(library.history_stats(rows), ensure_ascii=False,
                          indent=1))
@@ -1440,21 +1622,25 @@ def _main(argv=None):
                    help="archive mode: save the source page snapshot + metadata hash")
     b.add_argument("--skip-existing", dest="skip_existing", action="store_true",
                    help="skip URLs already in history whose downloaded file still exists")
+    b.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="list the URLs and what --skip-existing would skip, without downloading")
     b.add_argument("--jobs", type=int, default=1,
                    help="download up to N URLs in parallel (default 1)")
     _add_download_opts(b)
     w = sub.add_parser("watch")
     w.add_argument("action", nargs="?", default="list", choices=["add", "list", "remove", "check"])
     w.add_argument("target", nargs="?", default="",
-                   help="show URL for add / watch id for remove")
+                   help="show URL for add / watch id for remove or check")
     w.add_argument("--backlog", action="store_true",
                    help="also queue everything already listed")
-    cp = sub.add_parser("completion", help="print a bash completion script")
+    cp = sub.add_parser("completion", help="print a bash or PowerShell completion script")
     cp.add_argument("shell", nargs="?", default="bash",
-                    choices=["bash"])
+                    choices=["bash", "powershell"])
     s = sub.add_parser("services")
     s.add_argument("--region", default=None)
     s.add_argument("--status", default="", help="filter: ok|blocked|dead")
+    s.add_argument("--search", default="", metavar="TEXT",
+                   help="only show services matching name/id/host/category/access")
     s.add_argument("--check", action="store_true",
                    help="live-check services (slow sweep, verdicts saved)")
     s.add_argument("--workers", type=int, default=8)
@@ -1502,8 +1688,19 @@ def _main(argv=None):
     rs.add_argument("file")
     rs.add_argument("--dry-run", dest="dry_run", action="store_true")
     lg = sub.add_parser("log")
-    lg.add_argument("action", nargs="?", default="export", choices=["export"])
+    lg.add_argument("action", nargs="?", default="export", choices=["export", "tail"])
     lg.add_argument("target", nargs="?", default="")
+    lg.add_argument("-n", "--lines", type=int, default=50,
+                    help="number of lines to show with 'log tail' (default 50)")
+    lg.add_argument("--redact", action="store_true",
+                    help="mask tokens and usernames in 'log tail' output")
+    st = sub.add_parser("settings", help="read or change saved settings")
+    st.add_argument("action", nargs="?", default="list",
+                    choices=["list", "get", "set"])
+    st.add_argument("key", nargs="?", default="")
+    st.add_argument("value", nargs="?", default=None)
+    st.add_argument("--json", action="store_true",
+                    help="print settings/values as JSON")
     hs = sub.add_parser("history",
                         help="list/search download history; JSON, CSV and stats output")
     hs.add_argument("query", nargs="*", help="optional words to filter on")
@@ -1519,6 +1716,10 @@ def _main(argv=None):
                     help="only show failed downloads")
     hs.add_argument("--service", default="", metavar="SVC",
                     help="only show entries for this service id or name")
+    hs.add_argument("--since", default="", metavar="WHEN",
+                    help="only show entries at/after WHEN (YYYY-MM-DD or 'YYYY-MM-DD HH:MM')")
+    hs.add_argument("--days", type=int, default=0, metavar="N",
+                    help="only show entries from the last N days")
     pl = sub.add_parser("playlist",
                         help="export existing library media as an .m3u8 playlist")
     pl.add_argument("--out", default=None,
@@ -1629,6 +1830,8 @@ def _main(argv=None):
         return cmd_restore(a)
     if a.cmd == "log":
         return cmd_log(a)
+    if a.cmd == "settings":
+        return cmd_settings(a)
     if a.cmd == "history":
         return cmd_history(a)
     if a.cmd == "playlist":

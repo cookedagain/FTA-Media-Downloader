@@ -1749,8 +1749,17 @@ class FtaApp:
                 "history. Continue?",
                 parent=self.root):
             return
+        rows = None
         try:
-            n = library.export_history_csv(path)
+            tree = getattr(self, "lib", None)
+            mapping = getattr(self, "_lib_rows", {}) or {}
+            if tree is not None and hasattr(tree, "get_children"):
+                rows = [mapping[iid] for iid in tree.get_children()
+                        if iid in mapping]
+        except Exception:
+            rows = None
+        try:
+            n = library.export_history_csv(path, rows=rows)
         except OSError as ex:
             messagebox.showerror("FTA", "Export failed: %s" % ex, parent=self.root)
             return
