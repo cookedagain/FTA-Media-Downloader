@@ -545,6 +545,15 @@ def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None, keys=None,
         cmd += ["-H", "%s: %s" % (k, v)]
     for k in (keys or []):
         cmd += ["--key", k]
+    if keys:
+        # N_m3u8DL-RE defaults to Bento4's mp4decrypt (not bundled). FTA ships
+        # ffmpeg, so use its decryption engine unless mp4decrypt is present or
+        # the caller already picked one.
+        extra = list(extra_args or [])
+        picked = any(a == "--decryption-engine" or a.startswith("--decryption-engine=")
+                     for a in extra)
+        if not picked and not find_tool("mp4decrypt"):
+            cmd += ["--decryption-engine", "FFMPEG"]
     if extra_args:
         cmd += list(extra_args)
     if cancel_event is not None and cancel_event.is_set():

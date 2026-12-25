@@ -2258,6 +2258,71 @@ class EngineDurationTests(TempHome):
         self.assertIn("--live-record-limit", calls[0])
         self.assertIn("00:00:15", calls[0])
 
+    def test_nm3u8dl_keyed_download_falls_back_to_ffmpeg_engine(self):
+        from fta import engines
+        outdir = Path(self.tmp.name)
+        (outdir / "test.mp4").write_bytes(b"x")
+        calls = []
+
+        class P:
+            stdout = iter([])
+            returncode = 0
+
+            def wait(self, timeout=None):
+                pass
+
+        def fake_run(cmd, timeout=None, env=None):
+            calls.append(list(cmd))
+            return P()
+
+        def tools(name):
+            return "N.exe" if name == "N_m3u8DL-RE" else None
+
+        with mock.patch.object(engines, "find_tool", side_effect=tools), \
+                mock.patch.object(engines, "_run", side_effect=fake_run):
+            engines.nm3u8dl_download("https://example.invalid/x.mpd",
+                                     outdir, "test", keys=["aa:bb"],
+                                     extra_args=["--custom-range", "0-5"])
+        cmd = calls[0]
+        self.assertIn("--key", cmd)
+        self.assertIn("aa:bb", cmd)
+        self.assertEqual(cmd[cmd.index("--decryption-engine") + 1], "FFMPEG")
+        self.assertIn("--custom-range", cmd)
+
+    def test_nm3u8dl_keyed_download_respects_mp4decrypt_or_explicit_engine(self):
+        from fta import engines
+        outdir = Path(self.tmp.name)
+        (outdir / "test.mp4").write_bytes(b"x")
+        calls = []
+
+        class P:
+            stdout = iter([])
+            returncode = 0
+
+            def wait(self, timeout=None):
+                pass
+
+        def fake_run(cmd, timeout=None, env=None):
+            calls.append(list(cmd))
+            return P()
+
+        def tools(name):
+            return "tool.exe"
+
+        with mock.patch.object(engines, "find_tool", side_effect=tools), \
+                mock.patch.object(engines, "_run", side_effect=fake_run):
+            engines.nm3u8dl_download("https://example.invalid/x.mpd",
+                                     outdir, "test", keys=["aa:bb"])
+        self.assertNotIn("--decryption-engine", calls[0])
+        with mock.patch.object(engines, "find_tool", side_effect=tools), \
+                mock.patch.object(engines, "_run", side_effect=fake_run):
+            engines.nm3u8dl_download("https://example.invalid/x.mpd", outdir, "test",
+                                     keys=["aa:bb"],
+                                     extra_args=["--decryption-engine", "MP4DECRYPT"])
+        cmd = calls[1]
+        self.assertEqual(cmd.count("--decryption-engine"), 1)
+        self.assertEqual(cmd[cmd.index("--decryption-engine") + 1], "MP4DECRYPT")
+
 
 
 

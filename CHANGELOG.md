@@ -6,7 +6,10 @@
   crack their content keys with a user-supplied `.wvd`/base64 device file,
   cached or manual `KID:KEY` entries, learned/configured license endpoints, or
   an opt-in third-party hosted CDM fallback when no device file is installed.
-  First-run setup installs `pywidevine` alongside the other runtime libraries.
+  Keyed DASH/HLS downloads now decrypt with the bundled ffmpeg when Bento4
+  `mp4decrypt` is not installed (the old default made every protected download
+  fail after the keys were already obtained). First-run setup installs
+  `pywidevine` alongside the other runtime libraries.
 - **Simple mode polish**: simpler top bar (Paste, Audio only and Watch
   clipboard stay in Advanced mode; Watch clipboard moves to compact Settings),
   context-only Follow/Subscribe/Schedule strip, hidden-tab shortcuts ignored
