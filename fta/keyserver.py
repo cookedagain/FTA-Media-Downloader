@@ -46,9 +46,10 @@ def _call(path: str, payload: dict, timeout: int = 30) -> dict:
     if st != 200:
         raise keys.KeyError_("key service answered HTTP %s" % st)
     try:
-        return json.loads(body.decode("utf-8", "replace"))
+        out = json.loads(body.decode("utf-8", "replace"))
     except ValueError:
         raise keys.KeyError_("key service returned an unreadable response")
+    return out if isinstance(out, dict) else {}
 
 
 def generate(pssh_b64: str, timeout: int = 30) -> tuple:
@@ -71,7 +72,10 @@ def extract(session_id: str, license_bytes: bytes, timeout: int = 30) -> list:
                  "response": base64.b64encode(license_bytes or b"").decode()},
                 timeout=timeout)
     got = []
-    for k in out.get("keys") or []:
+    raw_keys = out.get("keys")
+    for k in (raw_keys if isinstance(raw_keys, list) else []):
+        if not isinstance(k, dict):
+            continue
         if k.get("type") != "CONTENT" or not k.get("kid") or not k.get("key"):
             continue
         got.append({"kid": str(k["kid"]).replace("-", "").lower(),

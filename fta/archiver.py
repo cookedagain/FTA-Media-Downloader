@@ -131,7 +131,10 @@ def archive_search(query: str, rows: int = 20, mediatype: str = "",
         data = json.loads(raw)
     except Exception as ex:
         raise Exception("Internet Archive search failed: %s" % ex) from None
-    docs = ((data or {}).get("response") or {}).get("docs") or []
+    if not isinstance(data, dict):
+        data = {}
+    resp = data.get("response") if isinstance(data.get("response"), dict) else {}
+    docs = resp.get("docs") if isinstance(resp.get("docs"), list) else []
     out = []
     for d in docs:
         if not isinstance(d, dict):
@@ -169,7 +172,10 @@ def wayback_lookup(url: str, timestamp: str = "", timeout: int = 15) -> dict:
         data = json.loads(net.fetch_text(api, timeout=timeout))
     except Exception as ex:
         raise ResolveError("couldn't reach the Wayback Machine: %s" % ex)
-    closest = ((data or {}).get("archived_snapshots") or {}).get("closest") or {}
+    if not isinstance(data, dict):
+        data = {}
+    snaps = data.get("archived_snapshots") if isinstance(data.get("archived_snapshots"), dict) else {}
+    closest = snaps.get("closest") if isinstance(snaps.get("closest"), dict) else {}
     if not closest.get("available") or not closest.get("url"):
         return {}
     snap = str(closest.get("url") or "")

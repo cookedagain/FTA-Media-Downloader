@@ -94,6 +94,8 @@ def load_relays() -> list:
         return [dict(r) for r in _RELAYS_CACHE["rows"]]
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            raw = []
         rows = [r for r in raw if isinstance(r, dict) and r.get("url")]
     except (OSError, ValueError):
         return []

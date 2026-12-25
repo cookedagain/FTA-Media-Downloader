@@ -8185,6 +8185,42 @@ class HardeningBatchThreeTests(TempHome):
         self.assertFalse(dup["ok"])
         self.assertIn("already", dup["error"])
 
+    def test_relay_and_archive_malformed_json_tolerated(self):
+        from fta import relay, archiver, net
+        p = relay.relays_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("5", encoding="utf-8")
+        self.assertEqual(relay.load_relays(), [])
+        p.write_text(json.dumps({"not": "a list"}), encoding="utf-8")
+        self.assertEqual(relay.load_relays(), [])
+        with mock.patch.object(net, "fetch_text", return_value="[]"):
+            self.assertEqual(archiver.archive_search("q"), [])
+            self.assertEqual(archiver.wayback_lookup("https://x.test"), {})
+        with mock.patch.object(net, "fetch_text",
+                               return_value=json.dumps({"archived_snapshots": "bad"})):
+            self.assertEqual(archiver.wayback_lookup("https://x.test"), {})
+
+    def test_metadata_and_keyserver_malformed_responses(self):
+        from fta import metadata, keyserver, keys, net
+        body = json.dumps([{"show": {"name": "X", "premiered": "notayear",
+                                     "network": "bad", "genres": "bad"}}]).encode()
+        with mock.patch.object(net, "request_bytes", return_value=(None, 200, body)):
+            got = metadata.tvmaze_lookup("zz malformed show xyz")
+        self.assertEqual(got["name"], "X")
+        self.assertIsNone(got["year"])
+        self.assertEqual(got["network"], "")
+        self.assertEqual(got["genres"], [])
+        with mock.patch.object(net, "request_bytes", return_value=(None, 200, b"[1]")):
+            self.assertEqual(metadata.tvmaze_lookup("zz another malformed show"), {})
+        with mock.patch.object(net, "request_bytes", return_value=(None, 200, b"[]")):
+            with self.assertRaises(keys.KeyError_):
+                keyserver.generate("P")
+        good = json.dumps({"keys": [
+            1, {"type": "CONTENT", "kid": "AA", "key": "BB"}]}).encode()
+        with mock.patch.object(net, "request_bytes", return_value=(None, 200, good)):
+            self.assertEqual(keyserver.extract("s", b"lic"), [
+                {"kid": "aa", "key": "BB", "type": "CONTENT"}])
+
     def test_subscriptions_malformed_state_skips_bad_entries(self):
         from fta import subscriptions
         item = subscriptions.add("https://x.test/feed", fetch=lambda u, log=None: {

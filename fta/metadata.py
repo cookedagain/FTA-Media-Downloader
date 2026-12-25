@@ -124,18 +124,28 @@ def tvmaze_lookup(title: str, timeout: int = 15) -> dict:
     if not isinstance(rows, list) or not rows:
         out = {}
     else:
-        show = (rows[0] or {}).get("show") or {}
-        out = {
-            "tvmaze_id": show.get("id"),
-            "name": show.get("name") or "",
-            "premiered": show.get("premiered") or "",
-            "year": int(str(show.get("premiered") or "0")[:4] or 0) or None,
-            "network": ((show.get("network") or {}).get("name")
-                        or ((show.get("webChannel") or {}).get("name") or "")),
-            "genres": list((show.get("genres") or [])),
-            "summary": re.sub(r"<[^>]+>", "", str(show.get("summary") or "")).strip()[:1200],
-            "url": show.get("url") or "",
-        }
+        first = rows[0] if isinstance(rows[0], dict) else {}
+        show = first.get("show") if isinstance(first.get("show"), dict) else {}
+        if not show:
+            out = {}
+        else:
+            try:
+                year = int(str(show.get("premiered") or "0")[:4] or 0) or None
+            except (TypeError, ValueError):
+                year = None
+            net_obj = show.get("network") if isinstance(show.get("network"), dict) else {}
+            web_obj = show.get("webChannel") if isinstance(show.get("webChannel"), dict) else {}
+            genres = show.get("genres") if isinstance(show.get("genres"), list) else []
+            out = {
+                "tvmaze_id": show.get("id"),
+                "name": show.get("name") or "",
+                "premiered": show.get("premiered") or "",
+                "year": year,
+                "network": net_obj.get("name") or web_obj.get("name") or "",
+                "genres": list(genres),
+                "summary": re.sub(r"<[^>]+>", "", str(show.get("summary") or "")).strip()[:1200],
+                "url": show.get("url") or "",
+            }
     # re-read under the lock so concurrent lookups don't overwrite each other
     with config.STATE_LOCK:
         cache = _load_cache()

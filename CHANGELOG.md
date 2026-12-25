@@ -29,7 +29,8 @@
   status overlay and updater metadata robustness, wider log path redaction,
   MPD per-ContentProtection key/licence parsing, base64 CDM device precedence,
   DVR weekday/paused-queue recovery, watchlist concurrent-check guarding,
-  malformed subscription state handling, UTF-16 dropped shortcut support,
+  malformed subscription/relay/archive/metadata/key-service responses,
+  UTF-16 dropped shortcut support,
   midnight schedule handling, and GUI dialog/onboarding/sweep/export edge
   cases plus a more resilient UI event pump.
 - **Protected streams**: restored the Widevine key layer. Protected titles
