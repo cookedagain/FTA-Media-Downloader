@@ -90,6 +90,7 @@ DEFAULTS = {
     "onboarded": False,             # first-run wizard has been completed
     "simple_mode": True,            # default simple UI; False = advanced mode
     "start_minimized": False,
+    "tray_mode": False,             # keep FTA in the system tray; close hides it
     "ui_scale": 1.0,                # 0.75 .. 2.0 font scale
     "theme": "dark",                # dark | light | system
     "use_free_relays": False,       # third-party public proxies: opt-in only

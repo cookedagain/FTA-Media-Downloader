@@ -69,6 +69,9 @@ class FtaApp:
         self._last_url = ""
         self._recent_rows = {}
         self._last_error_item = None
+        self._tray = None
+        self._tray_hint_shown = False
+        self._quitting = False
         self._apply_palette(theme.set_theme(config.settings().get("theme") or "dark"))
         self.root.title("FTA - Media Downloader %s" % VERSION)
         root.geometry(config.settings().get("window_geometry") or self._default_geometry())
@@ -100,6 +103,7 @@ class FtaApp:
         self._scheduled_day = None
         root.after(60000, self._on_minute_tick)
         self.log = config.log("app")
+        self._apply_tray_mode()
         self._setup_drag_drop()
         if not self.smoke:
             root.after(350, self._maybe_onboard)
@@ -149,6 +153,12 @@ class FtaApp:
                 VERSION, ("  -  %d active" % n) if n else ""))
         except Exception:
             pass
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            try:
+                tray.set_tooltip(self._tray_tip())
+            except Exception:
+                pass
 
     # ---------- omnibox placeholder ----------
     _OMNI_HINT = "Paste a video link or playlist, or type a title and press Enter..."
@@ -270,7 +280,7 @@ class FtaApp:
         r.bind("<F5>", lambda e: (self._fill_library(), self._fill_services()))
         r.bind("<F1>", lambda e: self.on_shortcuts())
         r.bind("<Control-comma>", lambda e: self.on_settings())
-        r.bind("<Control-q>", lambda e: self._close())
+        r.bind("<Control-q>", lambda e: self._quit())
         r.bind("<Control-o>", lambda e: self.on_open_dl())
         r.bind("<Control-f>", lambda e: self._focus_filter())
         r.bind("<Control-1>", lambda e: self._show_tab(0))
@@ -834,7 +844,10 @@ class FtaApp:
                                           on_done=self._after_onboarding)
             elif cfg.get("start_minimized"):
                 try:
-                    self.root.iconify()
+                    if getattr(self, "_tray", None) is not None:
+                        self.root.withdraw()
+                    else:
+                        self.root.iconify()
                 except Exception:
                     pass
         except Exception:
@@ -1188,6 +1201,9 @@ class FtaApp:
             adv = tk.Menu(tools, tearoff=0)
             add_advanced_items(adv)
             tools.add_cascade(label="Advanced tools", menu=adv)
+            tools.add_separator()
+            tools.add_command(label="Exit FTA", accelerator="Ctrl+Q",
+                              command=self._quit)
         else:
             tools.add_command(label="Settings...", command=self.on_settings)
             tools.add_command(label="Setup wizard...", command=self.on_setup_wizard)
@@ -1198,6 +1214,9 @@ class FtaApp:
             tools.add_command(label="Choose download folder...", command=self.on_pick_dir)
             tools.add_command(label="Open downloads folder", command=self.on_open_dl)
             tools.add_command(label="Create desktop shortcut...", command=self.on_create_shortcut)
+            tools.add_separator()
+            tools.add_command(label="Exit FTA", accelerator="Ctrl+Q",
+                              command=self._quit)
         menubar.add_cascade(label="Tools", menu=tools)
         helpm = tk.Menu(menubar, tearoff=0)
         helpm.add_command(label="App checkup", command=self.on_checkup)
@@ -1308,6 +1327,7 @@ class FtaApp:
             pass
         self._refresh_tiles()
         self._fill_recent()
+        self._apply_tray_mode(cfg)
         self.status_lbl.configure(text="settings saved")
 
     def on_cookies(self):
@@ -2075,7 +2095,88 @@ class FtaApp:
             finally:
                 menu.grab_release()
 
+    # ---------- system tray ----------
+    def _tray_tip(self) -> str:
+        try:
+            n = self.q.active_count()
+        except Exception:
+            n = 0
+        tip = "FTA - Media Downloader %s" % VERSION
+        if n:
+            tip += " - %d active" % n
+        return tip
+
+    def _start_tray(self):
+        if os.name != "nt" or getattr(self, "_tray", None) is not None:
+            return
+        try:
+            from .. import tray as tray_mod
+            t = tray_mod.TrayIcon(
+                callbacks={
+                    "show": lambda: self._ui_call(self._show_from_tray),
+                    "check_updates": lambda: self._ui_call(self.on_check_updates),
+                    "quit": lambda: self._ui_call(self._quit),
+                },
+                tooltip=self._tray_tip(),
+                png_base64=_ICON_B64,
+                log=getattr(self, "log", None))
+            if t.start():
+                self._tray = t
+            else:
+                t.stop()
+                self._tray = None
+        except Exception:
+            self._tray = None
+
+    def _apply_tray_mode(self, cfg=None):
+        cfg = cfg if cfg is not None else config.settings()
+        want = bool(cfg.get("tray_mode", False))
+        if want:
+            self._start_tray()
+        elif getattr(self, "_tray", None) is not None:
+            try:
+                self._tray.stop()
+            except Exception:
+                pass
+            self._tray = None
+
+    def _show_from_tray(self):
+        try:
+            self.root.deiconify()
+            try:
+                self.root.state("normal")
+            except Exception:
+                pass
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _hide_to_tray(self):
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        tray = getattr(self, "_tray", None)
+        if tray is not None and not getattr(self, "_tray_hint_shown", False):
+            self._tray_hint_shown = True
+            try:
+                tray.notify(
+                    "FTA is still running",
+                    "Downloads continue in the notification area. "
+                    "Double-click the tray icon to reopen, or right-click it to quit.")
+            except Exception:
+                pass
+
     def _shutdown(self):
+        self._quitting = True
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+            self._tray = None
         try:
             config.save_settings({"window_geometry": self.root.geometry()})
         except Exception:
@@ -2095,15 +2196,23 @@ class FtaApp:
         """Close quietly after the update helper has been started."""
         self._shutdown()
 
-    def _close(self):
+    def _quit(self):
         active = self.q.active_count()
         if active and not getattr(self, "smoke", False):
+            if getattr(self, "_tray", None) is not None:
+                self._show_from_tray()
             from tkinter import messagebox
             if not messagebox.askyesno(
                     "FTA", "%d download(s) still running.\nQuit anyway? Running "
                            "downloads will be canceled." % active, parent=self.root):
                 return
         self._shutdown()
+
+    def _close(self):
+        if getattr(self, "_tray", None) is not None and not getattr(self, "smoke", False):
+            self._hide_to_tray()
+            return
+        self._quit()
 
 
 def _enable_dpi_awareness():

@@ -9300,6 +9300,177 @@ class UpdateInstallTests(TempHome):
         self.assertIn("portable zip", info.call_args.args[1])
 
 
+class TrayTests(TempHome):
+    """Optional Windows notification-area icon and app tray-mode wiring."""
+
+    def test_ico_from_png_and_defaults(self):
+        import base64
+        import struct
+        from fta import tray
+        from fta.gui import app as app_mod
+        self.assertFalse(config.DEFAULTS.get("tray_mode"))
+        png = base64.b64decode(app_mod._ICON_B64)
+        ico = tray.ico_from_png(png)
+        self.assertEqual(ico[:6], struct.pack("<HHH", 0, 1, 1))
+        self.assertEqual(ico[6], 64)
+        self.assertEqual(ico[7], 64)
+        self.assertEqual(ico[22:], png)
+        with self.assertRaises(ValueError):
+            tray.ico_from_png(b"not a png")
+        with self.assertRaises(ValueError):
+            tray.ico_from_png(b"\x89PNG\r\n\x1a\n" + b"\x00" * 10)
+
+    @unittest.skipUnless(os.name == "nt", "Windows tray icon")
+    def test_tray_icon_lifecycle_and_click(self):
+        from fta import tray
+        from fta.gui import app as app_mod
+        seen = []
+        t = tray.TrayIcon(
+            callbacks={"show": lambda: seen.append("show")},
+            tooltip="x" * 300, png_base64=app_mod._ICON_B64)
+        self.assertTrue(t.start())
+        try:
+            self.assertTrue(t.active)
+            self.assertLessEqual(len(t._tooltip), 127)
+            t.set_tooltip("FTA test")
+            t.notify("FTA", "still running")
+            u = tray._user32()
+            self.assertTrue(u.PostMessageW(t._hwnd, t._cb_msg, 0, 0x0202))
+            deadline = time.time() + 2
+            while not seen and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(seen, ["show"])
+        finally:
+            t.stop()
+        self.assertFalse(t.active)
+        # a bad/missing PNG falls back to the stock application icon
+        t2 = tray.TrayIcon(png_base64="not base64!!")
+        self.assertTrue(t2.start())
+        t2.stop()
+        self.assertFalse(t2.active)
+
+    def test_app_tray_close_show_quit_and_tooltip(self):
+        from fta.gui import app as app_mod
+
+        class FakeRoot:
+            def __init__(self):
+                self.calls = []
+
+            def withdraw(self):
+                self.calls.append("withdraw")
+
+            def deiconify(self):
+                self.calls.append("deiconify")
+
+            def state(self, s):
+                self.calls.append(("state", s))
+
+            def lift(self):
+                self.calls.append("lift")
+
+            def focus_force(self):
+                self.calls.append("focus_force")
+
+        class FakeTray:
+            def __init__(self):
+                self.tips = []
+                self.notes = []
+                self.stopped = 0
+
+            def set_tooltip(self, t):
+                self.tips.append(t)
+
+            def notify(self, title, msg):
+                self.notes.append((title, msg))
+
+            def stop(self):
+                self.stopped += 1
+
+        class FakeQ:
+            def __init__(self, n=0):
+                self.n = n
+
+            def active_count(self):
+                return self.n
+
+        fake = type("FakeApp", (), {})()
+        fake.root = FakeRoot()
+        fake._tray = FakeTray()
+        fake._tray_hint_shown = False
+        fake.smoke = False
+        fake.q = FakeQ(0)
+        fake._hide_to_tray = lambda: app_mod.FtaApp._hide_to_tray(fake)
+        app_mod.FtaApp._close(fake)
+        self.assertIn("withdraw", fake.root.calls)
+        self.assertEqual(len(fake._tray.notes), 1)
+        self.assertIn("notification area", fake._tray.notes[0][1])
+        app_mod.FtaApp._close(fake)
+        self.assertEqual(len(fake._tray.notes), 1)
+        app_mod.FtaApp._show_from_tray(fake)
+        self.assertIn("deiconify", fake.root.calls)
+        self.assertIn("lift", fake.root.calls)
+        self.assertIn("focus_force", fake.root.calls)
+        fake.q = FakeQ(2)
+        self.assertIn("2 active", app_mod.FtaApp._tray_tip(fake))
+        fake.q = FakeQ(0)
+        self.assertNotIn("active", app_mod.FtaApp._tray_tip(fake))
+        fake.shut = False
+        fake._shutdown = lambda: setattr(fake, "shut", True)
+        app_mod.FtaApp._quit(fake)
+        self.assertTrue(fake.shut)
+
+        fake2 = type("FakeApp2", (), {})()
+        fake2.root = mock.MagicMock()
+        fake2.root.geometry.return_value = "100x100+0+0"
+        tray2 = FakeTray()
+        fake2._tray = tray2
+        fake2._quitting = False
+        fake2.q = mock.MagicMock()
+        with mock.patch.object(app_mod.config, "save_settings"), \
+                mock.patch("fta.engines.terminate_all"):
+            app_mod.FtaApp._shutdown(fake2)
+        self.assertEqual(tray2.stopped, 1)
+        self.assertIsNone(fake2._tray)
+        self.assertTrue(fake2._quitting)
+        fake2.q.stop.assert_called_once()
+        fake2.root.destroy.assert_called_once()
+
+    def test_apply_tray_mode_toggles_icon(self):
+        from fta.gui import app as app_mod
+
+        class FakeTrayIcon:
+            instances = []
+
+            def __init__(self, callbacks=None, tooltip="", png_base64="",
+                         menu=None, log=None):
+                self.callbacks = callbacks or {}
+                self.tooltip = tooltip
+                self.stopped = 0
+                FakeTrayIcon.instances.append(self)
+
+            def start(self):
+                return True
+
+            def stop(self):
+                self.stopped += 1
+
+        fake = type("FakeApp", (), {})()
+        fake._tray = None
+        fake.log = lambda msg: None
+        fake._tray_tip = lambda: "FTA tip"
+        fake._ui_call = lambda fn: None
+        fake._start_tray = lambda: app_mod.FtaApp._start_tray(fake)
+        with mock.patch("fta.tray.TrayIcon", FakeTrayIcon):
+            app_mod.FtaApp._apply_tray_mode(fake, {"tray_mode": True})
+            self.assertIsNotNone(fake._tray)
+            self.assertIs(FakeTrayIcon.instances[0], fake._tray)
+            self.assertIn("show", fake._tray.callbacks)
+            self.assertIn("quit", fake._tray.callbacks)
+            app_mod.FtaApp._apply_tray_mode(fake, {"tray_mode": False})
+            self.assertIsNone(fake._tray)
+            self.assertEqual(FakeTrayIcon.instances[0].stopped, 1)
+
+
 class ThemeTests(unittest.TestCase):
     def test_palettes_complete_and_resolution(self):
         from fta.gui import theme

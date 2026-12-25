@@ -508,8 +508,8 @@ def _simple_settings_dialog(root, on_saved=None):
     from . import simple
     win = tk.Toplevel(root)
     win.title("Settings")
-    win.geometry("600x590")
-    win.minsize(540, 500)
+    win.geometry("600x620")
+    win.minsize(540, 520)
     win.configure(bg=theme.col("bg"))
     win.transient(root)
     bind_escape(win)
@@ -566,6 +566,9 @@ def _simple_settings_dialog(root, on_saved=None):
     start_var = tk.BooleanVar(value=bool(cfg.get("start_minimized", False)))
     ttk.Checkbutton(sec_opt, text="Start minimized",
                     variable=start_var).pack(anchor="w", pady=2)
+    tray_var = tk.BooleanVar(value=bool(cfg.get("tray_mode", False)))
+    ttk.Checkbutton(sec_opt, text="Keep in the system tray when closed",
+                    variable=tray_var).pack(anchor="w", pady=2)
     srow = ttk.Frame(sec_opt)
     srow.pack(fill="x", pady=(4, 0))
     ttk.Label(srow, text="Text size").pack(side="left")
@@ -611,6 +614,7 @@ def _simple_settings_dialog(root, on_saved=None):
         subs_var.set(sub_mode_pref[0] != "none")
         watch_var.set(bool(d.get("watch_clipboard", True)))
         start_var.set(bool(d.get("start_minimized", False)))
+        tray_var.set(bool(d.get("tray_mode", False)))
         scale_var.set(scales[1][0])
 
     def save():
@@ -623,6 +627,7 @@ def _simple_settings_dialog(root, on_saved=None):
                               if subs_var.get() else "none",
             "watch_clipboard": bool(watch_var.get()),
             "start_minimized": bool(start_var.get()),
+            "tray_mode": bool(tray_var.get()),
             "ui_scale": scale_map.get(scale_var.get(), 1.0),
         }
         try:
@@ -968,6 +973,7 @@ def settings_dialog(root, on_saved=None, simple=None):
     beh_flags = [
         ("audio_only", "Audio only (extract audio in the chosen format)"),
         ("watch_clipboard", "Watch the clipboard: fill copied links into the link box"),
+        ("tray_mode", "Keep FTA in the system tray: closing the window hides it and downloads continue"),
         ("use_free_relays", "Use free public relays for region-locked services (third-party proxies, opt-in)"),
         ("notify_sound", "Play a sound when the queue finishes"),
         ("notify_flash", "Flash the taskbar button when downloads finish"),
@@ -1995,7 +2001,7 @@ def shortcuts_dialog(root):
     """Reference card for every keyboard shortcut and mouse gesture."""
     win = tk.Toplevel(root)
     win.title("Keyboard shortcuts")
-    win.geometry("620x540")
+    win.geometry("620x580")
     win.configure(bg=theme.col("bg"))
     win.transient(root)
     bind_escape(win)
@@ -2017,6 +2023,8 @@ def shortcuts_dialog(root):
         ("Ctrl+,", "Open Settings"),
         ("Ctrl+O", "Open the downloads folder"),
         ("Ctrl+Q", "Quit (asks when downloads are active)"),
+        ("Close (X)", "In system-tray mode, hides FTA to the tray; downloads continue"),
+        ("Tray icon", "Double-click to reopen; right-click to open, check updates or quit"),
         ("F1", "Show this shortcut list"),
         ("Right-click", "Context menu: open, copy link, retry, cancel, remove"),
     ]

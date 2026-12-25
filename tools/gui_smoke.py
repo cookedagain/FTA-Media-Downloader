@@ -134,6 +134,7 @@ def main():
     assert any("Quality" in x for x in labels), labels
     assert any("Include subtitles" in x for x in labels), labels
     assert any("Watch clipboard" in x for x in labels), labels
+    assert any("system tray" in x for x in labels), labels
     sdlg.destroy()
     # full settings dialog: scrollable body + a fixed footer with visible Save/Cancel
     dialogs.settings_dialog(root, simple=False)
@@ -150,7 +151,7 @@ def main():
         for c in w.winfo_children():
             if c.winfo_class() == "TButton":
                 texts.append(c.cget("text"))
-            if c.winfo_class() == "TLabel":
+            if c.winfo_class() in ("TLabel", "TCheckbutton", "Checkbutton"):
                 labels.append(str(c.cget("text")))
             if isinstance(c, tk.Canvas):
                 canvases.append(c)
@@ -160,6 +161,7 @@ def main():
     assert canvases, "settings body should be scrollable"
     assert any("Bandwidth limit" in x for x in labels), labels
     assert any("Auto-retry failed" in x for x in labels), labels
+    assert any("system tray" in x for x in labels), labels
     sdlg.destroy()
     from fta.model import MediaPlan
     ep_plan = MediaPlan(title="Smoke Show", extra={"episodes": [
@@ -263,6 +265,19 @@ def main():
     assert app.simple_mode is True
     assert str(app.nb.tab(app.services_frame, "state")) == "hidden"
     assert not app.adv_bar.winfo_manager()
+    # system-tray icon module and app tray wiring start and stop cleanly
+    from fta import tray as _tray
+    from fta.gui import app as _app_mod
+    _ticon = _tray.TrayIcon(callbacks={"show": lambda: None},
+                            png_base64=_app_mod._ICON_B64)
+    assert _ticon.start()
+    _ticon.set_tooltip("FTA smoke")
+    _ticon.stop()
+    app._start_tray()
+    if app._tray is not None:
+        assert "FTA" in app._tray_tip()
+        app._tray.stop()
+        app._tray = None
     # first-run wizard constructs cleanly without advancing into tool install
     dialogs.onboarding_dialog(root, start_step=0)
     root.update()

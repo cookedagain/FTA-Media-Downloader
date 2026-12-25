@@ -115,6 +115,8 @@ window unless noted.
 | `Ctrl+,` | Open Settings |
 | `Ctrl+O` | Open the downloads folder |
 | `Ctrl+Q` | Quit (asks when downloads are active) |
+| Close (`X`) | With system-tray mode on, hides FTA to the notification area; downloads continue |
+| Tray icon | Double-click to reopen; right-click for Open FTA, Check for updates and Quit FTA |
 | `F1` | Show the shortcut list |
 | Right-click | Context menu on Queue, Library and Services rows (open, copy link, retry, cancel, remove) |
 
@@ -144,7 +146,8 @@ window unless noted.
   and **Dismiss** actions.
 - **Quality-of-life**: drag links or files (`.url` shortcuts, text link lists,
   `.m3u`/`.m3u8` playlists) onto the window, taskbar flash when downloads
-  finish, start minimized, and text-size scaling (85%-150%).
+  finish, start minimized, optional **system-tray mode** (closing the window
+  hides FTA while downloads continue), and text-size scaling (85%-150%).
 
 ### Downloads
 
@@ -274,12 +277,12 @@ All preferences live in `config/settings.json` and are editable from
 | Downloads | download folder, parallel downloads, appearance (dark/light/system), bandwidth limit (KB/s), auto-retry failed items |
 | Quality and tracks | quality cap, container, audio format, audio track, audio language, subtitle mode, threads, subtitle languages |
 | Library | folder layout, episode naming, NFO, sidecar, metadata, archive mode |
-| Behavior | audio only, watch clipboard, free relays, notification sound, taskbar flash, keep awake, update check, off-peak taping hour, idle auto-check interval, episode picker, simple mode, start minimized, text size |
+| Behavior | audio only, watch clipboard, system tray, free relays, notification sound, taskbar flash, keep awake, update check, off-peak taping hour, idle auto-check interval, episode picker, simple mode, start minimized, text size |
 | Post-download command | optional command run per file with `{file}`, `{title}`, `{service}` placeholders |
 
 The default Settings dialog is a compact simple view (save folder, quality,
-theme, audio only, subtitles, text size, start minimized, desktop shortcut);
-click **Advanced settings...** for the full table above.
+theme, audio only, subtitles, text size, start minimized, system tray,
+desktop shortcut); click **Advanced settings...** for the full table above.
 
 ## Command line
 
@@ -483,8 +486,8 @@ law; respect them.
 Known gaps in this release: CBC, Tubi, live relay routing and account-only
 services have not been end-to-end verified by the maintainer; one-click
 in-app updates cover the portable zip release (the optional standalone
-FTA.exe still needs replacing manually), and system-tray mode is not built in
-yet; and Windows may show an unknown-publisher warning because the launcher
+FTA.exe still needs replacing manually); system-tray mode is Windows-only;
+and Windows may show an unknown-publisher warning because the launcher
 scripts are not code-signed.
 
 ## License

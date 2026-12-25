@@ -9,6 +9,13 @@
   restarts the new version. Downloads, settings, cookies, device files, helper
   tools and libraries are preserved; a failure rolls back to the old files.
   The daily update-check notice now points at Help > Check for updates.
+- **System-tray mode (Windows)**: new Settings option keeps FTA in the
+  notification area. Closing the window hides FTA (downloads, schedules and
+  watchlist checks keep running); double-click the tray icon to reopen, or
+  right-click for Open FTA, Check for updates and Quit FTA. The tooltip shows
+  active downloads, start-minimized hides straight to the tray, and
+  Tools > Exit FTA / Ctrl+Q still quit fully (asking first if downloads are
+  active). Uses only the Windows API already in the Python standard library.
 
 ## 1.1.3 - 2026-12-25
 

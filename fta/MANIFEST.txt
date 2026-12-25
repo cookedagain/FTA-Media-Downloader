@@ -44,6 +44,7 @@ resolvers/nz.py
 resolvers/pluto.py
 resolvers/previews.py
 subscriptions.py
+tray.py
 updater.py
 versioning.py
 watch.py
