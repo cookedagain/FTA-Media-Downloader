@@ -130,11 +130,8 @@ automation.
 
 - **Themes**: Dark, Light, or System (follows the Windows app mode), applied
   immediately to all open windows via Settings > Downloads > Appearance.
-- **Keyboard shortcuts** (full list under Help > Keyboard shortcuts or `F1`):
-  `Ctrl+L` focus link box, `Enter` fetch, `Ctrl+V` paste a link,
-  `Ctrl+F` focus the current tab's filter, `Ctrl+1`..`Ctrl+5` switch tabs,
-  `F5` refresh, `Delete` remove selected queue items, `Ctrl+,` settings,
-  `Ctrl+O` downloads folder, `Ctrl+Q` quit, `Esc` clear/close.
+- **Keyboard shortcuts**: full reference in [Keyboard shortcuts](#keyboard-shortcuts)
+  below, or press `F1` in the app.
 - **Context menus** on Queue, Library and Services rows (open file/folder,
   copy source link, retry, cancel, remove; open service site, copy site link,
   copy service ID).
@@ -185,6 +182,29 @@ To build a standalone `FTA.exe`, double-click `build-fta-exe.bat`.
 Downloads go to `downloads\` by default; change it with **Choose folder...**
 or Settings > Save downloads to. Click **Advanced mode** in the top bar to
 reach the full services list, cookies, relays and other expert tools.
+
+## Keyboard shortcuts
+
+Press `F1` in the app for this list. Shortcuts work from anywhere in the main
+window unless noted.
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+L` | Focus the link box |
+| `Enter` / `Ctrl+Enter` | Fetch links in the link box |
+| `Ctrl+V` | Paste a copied link (outside text boxes) |
+| `Esc` | Clear the link box / close a dialog |
+| `Ctrl+F` | Focus the current tab's filter (Queue, Library, Services), or the link box on Home/Log |
+| `Ctrl+1` … `Ctrl+5` | Switch tabs: Home, Queue, Library, Services, Log |
+| `F5` | Refresh Library and Services |
+| `Delete` | Remove the selected queue item |
+| `Enter` / double-click | Open the selected file or service site |
+| `Ctrl+C` | Copy the selected service link or library source link |
+| `Ctrl+,` | Open Settings |
+| `Ctrl+O` | Open the downloads folder |
+| `Ctrl+Q` | Quit (asks when downloads are active) |
+| `F1` | Show the shortcut list |
+| Right-click | Context menu on Queue, Library and Services rows (open, copy link, retry, cancel, remove) |
 
 ## Settings
 
