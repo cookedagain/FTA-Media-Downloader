@@ -15,6 +15,109 @@ The desktop application is the primary interface. A command line
 (`python -m fta.cli`) provides the same core operations for scripting and
 automation.
 
+## Tutorial: your first download in 5 steps
+
+1. **Download and unzip.** Get the latest zip from [Releases](../../releases)
+   and unzip it into its own folder anywhere (for example `FTA` on your
+   Desktop). Keep everything inside that folder together.
+2. **Start it.** Double-click `FTA.bat`. The first launch opens the setup
+   wizard, downloads FTA's helper tools into `bin\`, picks your download
+   folder and offers a desktop shortcut. Wait until setup finishes.
+3. **Paste a link.** Copy a show, season or episode link from a supported
+   service (or type a title) and paste it into the link box. In Simple mode,
+   use **Paste link and Download** on the Home tab.
+4. **Choose what to download.** A single episode link is ready to go. For a
+   show, season, playlist or channel, FTA asks which episodes to queue. Set
+   quality, audio and subtitle options in Settings if you want something
+   other than the defaults.
+5. **Download and find it.** Press `Enter` or **Download**. The Queue tab
+   shows progress; finished files land in `downloads\` (or your chosen
+   folder) and appear in the Library tab with **Play** and **Show in folder**.
+
+If a download fails, the error bar says why in plain language and offers
+**Import cookies & retry**, **Sign in**, **Retry**, **Details** or
+**Dismiss**. Login-required services can be signed in from their service
+tile; see [Access](#access) and [Troubleshooting](#troubleshooting).
+
+## Quick start
+
+- **Get it:** download the latest zip from [Releases](../../releases), unzip
+  anywhere, double-click `FTA.bat`. The first launch downloads the helper
+  tools into `bin\` (see [Troubleshooting](#troubleshooting) if that fails).
+- **Use it:** paste a link and press `Enter` or **Download**. Click
+  **Advanced mode** in the top bar for the full services list, cookies,
+  relays and other expert tools. Downloads go to `downloads\` by default;
+  change that with **Choose folder...** or Settings > Save downloads to.
+- **Shortcuts:** press `F1` in the app or see
+  [Keyboard shortcuts](#keyboard-shortcuts) below.
+- **What's new:** see [CHANGELOG.md](CHANGELOG.md) and the
+  [Releases](../../releases) page.
+- **Build a standalone exe:** double-click `build-fta-exe.bat` (see
+  [Development](#development)).
+- **Something not working?** Check [Troubleshooting](#troubleshooting), or
+  use `Help > Open log file` / `Tools > Export redacted log...` when reporting
+  a problem.
+
+**Contents:**
+[Tutorial](#tutorial-your-first-download-in-5-steps) ·
+[Quick start](#quick-start) ·
+[Screenshots](#screenshots) ·
+[Keyboard shortcuts](#keyboard-shortcuts) ·
+[Features](#features) ·
+[Settings](#settings) ·
+[Command line](#command-line) ·
+[Files and configuration](#files-and-configuration) ·
+[Troubleshooting](#troubleshooting) ·
+[Services](#services) ·
+[Releases](#releases) ·
+[Development](#development) ·
+[License](#license) ·
+[Security and privacy](#security-and-privacy)
+
+## Screenshots
+
+Simple Home tab with one-click download, popular service tiles and recent
+downloads:
+
+![FTA Home tab](docs/screenshots/main-window.png)
+
+![FTA Queue tab](docs/screenshots/queue-tab.png)
+
+![FTA Library tab](docs/screenshots/library-tab.png)
+
+![FTA simple Settings](docs/screenshots/settings.png)
+
+Guided sign-in helper:
+
+![Guided sign-in](docs/screenshots/guided-signin.png)
+
+Advanced mode restores the full services table and expert tools:
+
+![Advanced services](docs/screenshots/services-advanced.png)
+
+## Keyboard shortcuts
+
+Press `F1` in the app for this list. Shortcuts work from anywhere in the main
+window unless noted.
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+L` | Focus the link box |
+| `Enter` / `Ctrl+Enter` | Fetch links in the link box |
+| `Ctrl+V` | Paste a copied link (outside text boxes) |
+| `Esc` | Clear the link box / close a dialog |
+| `Ctrl+F` | Focus the current tab's filter (Queue, Library, Services), or the link box on Home/Log |
+| `Ctrl+1` … `Ctrl+5` | Switch tabs: Home, Queue, Library, Services, Log |
+| `F5` | Refresh Library and Services |
+| `Delete` | Remove the selected queue item |
+| `Enter` / double-click | Open the selected file or service site |
+| `Ctrl+C` | Copy the selected service link or library source link |
+| `Ctrl+,` | Open Settings |
+| `Ctrl+O` | Open the downloads folder |
+| `Ctrl+Q` | Quit (asks when downloads are active) |
+| `F1` | Show the shortcut list |
+| Right-click | Context menu on Queue, Library and Services rows (open, copy link, retry, cancel, remove) |
+
 ## Features
 
 ### Simple by default
@@ -151,60 +254,6 @@ automation.
 - **Safety defaults**: all first-run tool downloads are HTTPS + SHA-256
   verified, log export is redacted, and free relays / hosted CDM are opt-in.
   See [`SECURITY.md`](SECURITY.md).
-
-## Screenshots
-
-Simple Home tab with one-click download, popular service tiles and recent
-downloads:
-
-![FTA Home tab](docs/screenshots/main-window.png)
-
-![FTA Queue tab](docs/screenshots/queue-tab.png)
-
-![FTA Library tab](docs/screenshots/library-tab.png)
-
-![FTA simple Settings](docs/screenshots/settings.png)
-
-Guided sign-in helper:
-
-![Guided sign-in](docs/screenshots/guided-signin.png)
-
-Advanced mode restores the full services table and expert tools:
-
-![Advanced services](docs/screenshots/services-advanced.png)
-
-## Quick start
-
-Unzip, double-click `FTA.bat`.
-
-To build a standalone `FTA.exe`, double-click `build-fta-exe.bat`.
-
-Downloads go to `downloads\` by default; change it with **Choose folder...**
-or Settings > Save downloads to. Click **Advanced mode** in the top bar to
-reach the full services list, cookies, relays and other expert tools.
-
-## Keyboard shortcuts
-
-Press `F1` in the app for this list. Shortcuts work from anywhere in the main
-window unless noted.
-
-| Shortcut | Action |
-|---|---|
-| `Ctrl+L` | Focus the link box |
-| `Enter` / `Ctrl+Enter` | Fetch links in the link box |
-| `Ctrl+V` | Paste a copied link (outside text boxes) |
-| `Esc` | Clear the link box / close a dialog |
-| `Ctrl+F` | Focus the current tab's filter (Queue, Library, Services), or the link box on Home/Log |
-| `Ctrl+1` … `Ctrl+5` | Switch tabs: Home, Queue, Library, Services, Log |
-| `F5` | Refresh Library and Services |
-| `Delete` | Remove the selected queue item |
-| `Enter` / double-click | Open the selected file or service site |
-| `Ctrl+C` | Copy the selected service link or library source link |
-| `Ctrl+,` | Open Settings |
-| `Ctrl+O` | Open the downloads folder |
-| `Ctrl+Q` | Quit (asks when downloads are active) |
-| `F1` | Show the shortcut list |
-| Right-click | Context menu on Queue, Library and Services rows (open, copy link, retry, cancel, remove) |
 
 ## Settings
 
