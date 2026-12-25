@@ -8,27 +8,29 @@ from pathlib import Path
 from . import config
 
 TOKEN_RX = re.compile(
-    r"(?i)([?&](?:token|access[_-]?token|id[_-]?token|auth[_-]?token|refresh_token|"
+    r"(?i)(^|[\s?&#])((?:token|access[_-]?token|id[_-]?token|auth[_-]?token|refresh_token|"
     r"x-plex-token|plex[_-]?token|sig|signature|key|api[_-]?key|apikey|auth|"
     r"password|passwd|pwd|session|sessionid|hdnts|hdnea|expires|policy|cookie)=)"
-    r"([^&\s\"']+)")
+    r"([^&\s\"']+)", re.M)
 COOKIE_RX = re.compile(r"(?i)(\b(?:Cookie|Set-Cookie):\s*).*")
 AUTH_HEADER_RX = re.compile(
     r"(?i)(\b(?:Proxy-Authorization|Authorization|X-Api-Key|X-Auth-Token|"
     r"X-Session-Token|X-Access-Token|X-Plex-Token|X-Csrf-Token|X-Xsrf-Token|"
     r"X-Amz-Security-Token|X-Amz-Credential)\s*:\s*).*")
 BEARER_RX = re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]+=*")
-USERPATH_RX = re.compile(r"(?i)\b([A-Z]:\\Users\\)[^\\\s\"']+")
+USERPATH_RX = re.compile(r"(?i)\b([A-Z]:[\\/]Users[\\/])[^\\/\"'\r\n]+")
+UNIX_USERPATH_RX = re.compile(r"(?i)(/Users/|/home/)[^/\"'\r\n]+")
 PROXY_CRED_RX = re.compile(r"(?i)\b((?:https?|socks5h?|socks4a?)://)[^/@\s]+@")
 
 
 def redact_text(text: str) -> str:
     s = str(text or "")
-    s = TOKEN_RX.sub(r"\1***", s)
+    s = TOKEN_RX.sub(r"\1\2***", s)
     s = COOKIE_RX.sub(r"\1***", s)
     s = AUTH_HEADER_RX.sub(r"\1***", s)
     s = BEARER_RX.sub(r"\1***", s)
     s = USERPATH_RX.sub(r"\1***", s)
+    s = UNIX_USERPATH_RX.sub(r"\1***", s)
     s = PROXY_CRED_RX.sub(r"\1***@", s)
     return s
 

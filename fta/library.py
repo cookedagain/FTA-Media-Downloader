@@ -580,16 +580,25 @@ def export_playlist(out_path, root=None, query: str = "", service: str = "") -> 
     return len(entries)
 
 
-def search_history(query: str = "", limit: int = 0, ok=None) -> list:
+def search_history(query: str = "", limit: int = 0, ok=None,
+                   service: str = "") -> list:
     """Newest-first history rows matching all whitespace-separated query terms.
     Searches title, service, URL and file paths. limit 0 = all matches.
-    ok True keeps only successful downloads, False only failures, None all."""
+    ok True keeps only successful downloads, False only failures, None all.
+    service, when given, keeps rows whose service id or name matches it
+    (case-insensitive)."""
     terms = [t.lower() for t in str(query or "").split() if t.strip()]
+    want_service = str(service or "").strip().casefold()
     rows = []
     max_rows = max(0, int(limit or 0))
     for rec in reversed(load_history_raw()):
         if ok is not None and bool(rec.get("ok", True)) != bool(ok):
             continue
+        if want_service:
+            names = (str(rec.get("service") or "").strip().casefold(),
+                     str(rec.get("service_name") or "").strip().casefold())
+            if want_service not in names:
+                continue
         if terms:
             hay = " ".join((
                 str(rec.get("title") or ""),

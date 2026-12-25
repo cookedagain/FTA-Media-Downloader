@@ -48,7 +48,9 @@ def flash_window(root=None, force: bool = False) -> bool:
         # FlashWindow(hwnd, TRUE) toggles the taskbar button until focused
         user32.FlashWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
         user32.FlashWindow.restype = wintypes.BOOL
-        return bool(user32.FlashWindow(hwnd, True))
+        # FlashWindow returns whether the window was already active, not success.
+        user32.FlashWindow(hwnd, True)
+        return True
     except Exception:
         return False
 

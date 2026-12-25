@@ -15,6 +15,7 @@ config/cdm/, config/cdm/device.b64 or FTA_CDM). The layer:
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -39,6 +40,9 @@ _PR_SYSTEM_ID = "9a04f379-89d6-4d57-b7ce-8c2a9a57e7b4"
 _MPD_LAURL_RE = re.compile(
     r'<[a-zA-Z:]*LaURL[^>]*>([^<]+)</[a-zA-Z:]*LaURL>'
     r'|(?:laurl|licenseurl|licen[cs]eurl)\s*=\s*"([^"]+)"', re.I)
+_MPD_CP_RE = re.compile(
+    r"<(?:[A-Za-z_][\w.-]*:)?ContentProtection\b[^>]*?"
+    r"(?:/>|>.*?</(?:[A-Za-z_][\w.-]*:)?ContentProtection>)", re.S | re.I)
 
 
 def _kid_bytes(kid: str) -> bytes:
@@ -187,7 +191,7 @@ def _materialize_b64_device():
         d.mkdir(parents=True, exist_ok=True)
         dest = d / "device.wvd"
         if not dest.exists() or dest.read_bytes() != raw:
-            dest.write_bytes(raw)
+            config.atomic_write_bytes(dest, raw)
         return dest
     except OSError:
         return None
@@ -197,12 +201,15 @@ def find_device():
     env = os.environ.get("FTA_CDM")
     if env and Path(env).is_file():
         return Path(env)
+    dev = _materialize_b64_device()
+    if dev is not None:
+        return dev
     d = cdm_dir()
     if d.is_dir():
         for pat in ("device.wvd", "*.wvd", "*.bin"):
             for f in sorted(d.glob(pat)):
                 return f
-    return _materialize_b64_device()
+    return None
 
 
 def key_layer_ready() -> bool:
@@ -250,7 +257,7 @@ def install_device(path) -> tuple:
     d.mkdir(parents=True, exist_ok=True)
     dest = d / "device.wvd"
     try:
-        dest.write_bytes(src.read_bytes())
+        config.atomic_write_bytes(dest, src.read_bytes())
     except OSError as ex:
         return False, "couldn't save the device file (%s)" % ex
     return True, "device file saved to %s" % dest
@@ -271,7 +278,7 @@ def install_device_base64(text, validate=True) -> tuple:
     d.mkdir(parents=True, exist_ok=True)
     cand = d / "device.candidate.wvd"
     try:
-        cand.write_bytes(raw)
+        config.atomic_write_bytes(cand, raw)
     except OSError as ex:
         return False, "couldn't write the device file (%s)" % ex
     if validate:
@@ -286,6 +293,10 @@ def install_device_base64(text, validate=True) -> tuple:
     try:
         os.replace(str(cand), str(dest))
     except OSError as ex:
+        try:
+            cand.unlink()
+        except OSError:
+            pass
         return False, "couldn't save the device file (%s)" % ex
     return True, "device file decoded and saved to %s" % dest
 
@@ -361,7 +372,13 @@ def parse_mpd_protection(mpd_text: str) -> dict:
                 break
     if not out["pssh"] and candidates:
         out["pssh"] = candidates[0]
-    km = _MPD_KID_RE.search(mpd_text)
+    scope = mpd_text
+    if out["pssh"]:
+        for m in _MPD_CP_RE.finditer(mpd_text):
+            if out["pssh"] in "".join(m.group(0).split()):
+                scope = m.group(0)
+                break
+    km = _MPD_KID_RE.search(scope) or _MPD_KID_RE.search(mpd_text)
     if km:
         out["kid"] = km.group(1).replace("-", "").lower()
     if out["pssh"]:
@@ -375,9 +392,10 @@ def parse_mpd_protection(mpd_text: str) -> dict:
         out["system"] = "widevine"
     elif "playready" in mpd_text.lower():
         out["system"] = "playready"
-    lm = _MPD_LAURL_RE.search(mpd_text)
+    lm = _MPD_LAURL_RE.search(scope) or _MPD_LAURL_RE.search(mpd_text)
     if lm:
-        out["license_url"] = (lm.group(1) or lm.group(2) or "").strip()
+        out["license_url"] = html.unescape(
+            (lm.group(1) or lm.group(2) or "").strip())
     if out["license_url"] and not out["system"]:
         out["system"] = "widevine"
     return out

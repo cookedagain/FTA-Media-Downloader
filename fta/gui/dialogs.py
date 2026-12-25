@@ -22,7 +22,7 @@ def _run_bg(win, work, done, interval=80):
     def worker():
         try:
             box.put((True, work()))
-        except Exception as ex:
+        except BaseException as ex:
             box.put((False, ex))
     threading.Thread(target=worker, daemon=True).start()
 
@@ -325,7 +325,6 @@ def onboarding_dialog(root, start_step=0, on_done=None):
     win.minsize(600, 480)
     win.configure(bg=theme.col("bg"))
     win.transient(root)
-    bind_escape(win)
 
     state = {"step": max(0, min(2, int(start_step or 0))),
              "installing": False, "tried": False}
@@ -445,6 +444,7 @@ def onboarding_dialog(root, start_step=0, on_done=None):
         except Exception:
             pass
 
+    bind_escape(win, dismiss)
     back_btn = ttk.Button(footer, text="Back")
     skip_btn = ttk.Button(footer, text="Not now", command=dismiss)
     next_btn = ttk.Button(footer, text="Next", style="Accent.TButton")
@@ -572,7 +572,10 @@ def _simple_settings_dialog(root, on_saved=None):
     scales = [("Small (85%)", 0.85), ("Normal (100%)", 1.0),
               ("Large (125%)", 1.25), ("Extra large (150%)", 1.5)]
     scale_map = {lab: val for lab, val in scales}
-    cur_scale = float(cfg.get("ui_scale") or 1.0)
+    try:
+        cur_scale = float(cfg.get("ui_scale") or 1.0)
+    except (TypeError, ValueError):
+        cur_scale = 1.0
     cur_lab = min(scales, key=lambda kv: abs(kv[1] - cur_scale))[0]
     scale_var = tk.StringVar(value=cur_lab)
     ttk.Combobox(srow, textvariable=scale_var, width=18, state="readonly",
@@ -920,7 +923,14 @@ def settings_dialog(root, on_saved=None, simple=None):
     row3 = ttk.Frame(sec_beh)
     row3.pack(fill="x", pady=(2, 0))
     ttk.Label(row3, text="Hour (24h)").pack(side="left")
-    hour_var = tk.StringVar(value=str(cfg.get("schedule_hour", 3)).zfill(2))
+    raw_hour = cfg.get("schedule_hour")
+    try:
+        hour_val = int(3 if raw_hour in (None, "") else raw_hour)
+    except (TypeError, ValueError):
+        hour_val = 3
+    if not 0 <= hour_val <= 23:
+        hour_val = 3
+    hour_var = tk.StringVar(value="%02d" % hour_val)
     ttk.Combobox(row3, textvariable=hour_var, width=3, state="readonly",
                  values=["%02d" % h for h in range(24)]).pack(side="left", padx=(6, 0))
     ttk.Label(row3, text="(checks watchlists and feeds once at that time)",
@@ -928,7 +938,12 @@ def settings_dialog(root, on_saved=None, simple=None):
     row_watch = ttk.Frame(sec_beh)
     row_watch.pack(fill="x", pady=(4, 0))
     ttk.Label(row_watch, text="Auto-check watchlists and feeds every").pack(side="left")
-    watch_var = tk.StringVar(value=str(cfg.get("watch_interval_minutes", 240)))
+    raw_watch = cfg.get("watch_interval_minutes")
+    try:
+        watch_val = int(240 if raw_watch in (None, "") else raw_watch)
+    except (TypeError, ValueError):
+        watch_val = 240
+    watch_var = tk.StringVar(value=str(watch_val))
     ttk.Combobox(row_watch, textvariable=watch_var, width=5, state="readonly",
                  values=["30", "60", "120", "240", "480", "720"]).pack(side="left", padx=(6, 0))
     ttk.Label(row_watch, text="minutes while the queue is idle",
@@ -1018,8 +1033,14 @@ def settings_dialog(root, on_saved=None, simple=None):
             return default
 
     def save():
+        hour_saved = _int_or(hour_var, 3)
+        if hour_saved > 23:
+            hour_saved = 3
+        watch_saved = _int_or(watch_var, 240) or 240
+        conv_saved = _int_or(conv_var, 2) or 2
+        threads_saved = _int_or(thr_var, 4) or 4
         new = {"download_dir": dir_var.get().strip(),
-               "max_concurrent": int(conv_var.get() or 2),
+               "max_concurrent": conv_saved,
                "theme": (theme_var.get() or "Dark").strip().lower(),
                "library_layout": layout_var.get() or "flat",
                "subtitle_langs": subs_var.get().strip() or "en.*,en",
@@ -1029,7 +1050,7 @@ def settings_dialog(root, on_saved=None, simple=None):
                "audio_codec": "" if acodec_var.get() == "auto" else acodec_var.get(),
                "audio_language": alang_var.get().strip(),
                "subtitle_mode": smode_var.get() or "embed",
-               "download_threads": int(thr_var.get() or 4),
+               "download_threads": threads_saved,
                "bandwidth_limit_kbps": _int_or(rate_var, 0),
                "auto_retry": _int_or(retry_var, 0),
                "ask_episodes": bool(ask_eps.get()),
@@ -1037,8 +1058,8 @@ def settings_dialog(root, on_saved=None, simple=None):
                "start_minimized": bool(start_var.get()),
                "post_hook": hook_var.get().strip(),
                "schedule_enabled": bool(sched_var.get()),
-               "schedule_hour": int(hour_var.get() or 3),
-               "watch_interval_minutes": int(watch_var.get() or 240)}
+               "schedule_hour": hour_saved,
+               "watch_interval_minutes": watch_saved}
         try:
             new["ui_scale"] = max(0.75, min(2.0, float(scale_var.get() or 1.0)))
         except (TypeError, ValueError):
@@ -1463,12 +1484,22 @@ def dvr_dialog(root, url_provider=None, queue=None):
         for iid in tree.get_children():
             tree.delete(iid)
         for it in dvr.load():
+            if not isinstance(it, dict) or not it.get("id"):
+                continue
+            try:
+                start_at = int(it.get("start_at") or 0)
+            except (TypeError, ValueError):
+                start_at = 0
+            try:
+                duration = int(it.get("duration") or 0)
+            except (TypeError, ValueError):
+                duration = 0
             when = _time.strftime("%Y-%m-%d %H:%M",
-                                  _time.localtime(int(it.get("start_at") or 0)))
-            tree.insert("", "end", iid=it["id"], values=(
+                                  _time.localtime(start_at))
+            tree.insert("", "end", iid=str(it["id"]), values=(
                 when, it.get("title") or "", it.get("service") or "",
                 it.get("status") or "", it.get("recur") or "once",
-                int(it.get("duration") or 0), it.get("url") or ""))
+                duration, it.get("url") or ""))
     refresh()
 
     def add_job(at_value=None):

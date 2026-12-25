@@ -3703,6 +3703,10 @@ class PolishTests(TempHome):
         self.assertEqual(versioning.parse_version("v1.2.3"), (1, 2, 3))
         with self.assertRaises(ValueError):
             versioning.parse_version("nope")
+        with self.assertRaises(ValueError):
+            versioning.parse_version("1.0.10")
+        with self.assertRaises(ValueError):
+            versioning.next_version("1.0.10")
 
     def test_notify_sound_setting_and_winsound(self):
         from fta import notify, config as cfg
@@ -5930,6 +5934,7 @@ class AuditRegressionTests(TempHome):
         self.assertIn("ffprobe", str(cm.exception))
         self.assertFalse((b / "ffmpeg.exe").exists())
         self.assertEqual(list(b.glob("ffmpeg-*.zip")), [])
+        self.assertEqual(list(b.glob("*.part")), [])
 
     def test_release_verify_and_smoke_sums_gates(self):
         import importlib.util
@@ -6408,6 +6413,14 @@ class FeatureBatchTests(TempHome):
         self.assertEqual([r["title"] for r in library.search_history(ok=False)],
                          ["Red Film"])
         self.assertEqual(len(library.search_history(ok=True)), 2)
+        self.assertEqual(
+            [r["title"] for r in library.search_history(service="netflix")],
+            ["Blue Film", "Red Film"])
+        self.assertEqual(
+            [r["title"] for r in library.search_history(service="Netflix",
+                                                       ok=False)],
+            ["Red Film"])
+        self.assertEqual(library.search_history(service="abc"), [matched[1]])
 
     def test_cli_history_playlist_and_stats_outputs(self):
         import contextlib
@@ -6461,6 +6474,12 @@ class FeatureBatchTests(TempHome):
         with contextlib.redirect_stdout(buf):
             rc = fcli.main(["history", "--ok", "--failed"])
         self.assertEqual(rc, 2)
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--service", "Netflix", "--json"])
+        self.assertEqual(rc, 0)
+        svc_rows = json.loads(buf.getvalue())
+        self.assertEqual([r["title"] for r in svc_rows], ["Red Film"])
         csv_path = Path(self.tmp.name) / "filtered.csv"
         buf = _io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -7178,6 +7197,12 @@ class SimpleModeTests(TempHome):
         r = simple.friendly_error("connection timed out", "7plus")
         self.assertEqual(r["action"], "retry")
         self.assertIn("connection", r["message"].lower())
+        self.assertEqual(simple.friendly_error("session timed out", "X")["action"],
+                         "retry")
+        self.assertEqual(simple.friendly_error(
+            "Connection reset while loading account page", "X")["action"], "retry")
+        self.assertEqual(simple.friendly_error("signed-in session required", 42)["action"],
+                         "signin")
         r = simple.friendly_error("Widevine license failed", "Stan")
         self.assertEqual(r["action"], "none")
         self.assertIn("protected", r["message"].lower())
@@ -7311,6 +7336,10 @@ class SimpleModeTests(TempHome):
         t = d / "link.txt"
         t.write_text("https://example.com/watch/2\n", encoding="utf-8")
         self.assertEqual(dnd._read_dropped(str(t)), "https://example.com/watch/2")
+        u16 = d / "utf16.url"
+        u16.write_bytes("[InternetShortcut]\nURL=https://example.com/watch/3\n"
+                        .encode("utf-16"))
+        self.assertEqual(dnd._read_dropped(str(u16)), "https://example.com/watch/3")
         self.assertEqual(dnd._read_dropped(str(d / "x.mp4")), str(d / "x.mp4"))
 
     def test_frozen_paths_use_exe_dir_and_meipass(self):
@@ -8022,6 +8051,257 @@ class HardeningBatchThreeTests(TempHome):
         self.assertEqual(
             (config.config_dir() / "settings.json").read_text(encoding="utf-8"),
             '{"theme": "light"}')
+
+    def test_updater_tolerates_malformed_asset_size(self):
+        from fta import updater
+        from fta import net as fnet
+        raw = json.dumps({
+            "tag_name": "v122.0.0",
+            "html_url": "https://github.com/cookedagain/FTA-Media-Downloader/releases/tag/v122.0.0",
+            "assets": [
+                {"name": "a.zip", "browser_download_url": "https://x/a.zip", "size": "bad"},
+                {"name": "b.zip", "browser_download_url": "http://x/b.zip", "size": 5},
+            ],
+        })
+        with mock.patch.object(fnet, "fetch_text", return_value=raw):
+            res = updater.check("1.1.2")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["update_available"])
+        self.assertEqual(len(res["assets"]), 1)
+        self.assertEqual(res["assets"][0]["size"], 0)
+        raw = json.dumps({
+            "tag_name": "v1.2.0",
+            "assets": [None, {"name": "missing-url"},
+                       {"name": "ok.zip", "browser_download_url": "https://x/ok.zip"}],
+        })
+        with mock.patch.object(fnet, "fetch_text", return_value=raw):
+            res = updater.check("1.1.2")
+        self.assertTrue(res["ok"])
+        self.assertEqual([a["name"] for a in res["assets"]], ["ok.zip"])
+        raw = json.dumps({"tag_name": "v1.2.0", "assets": {"bad": True}})
+        with mock.patch.object(fnet, "fetch_text", return_value=raw):
+            res = updater.check("1.1.2")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["assets"], [])
+
+    def test_diagnostics_redacts_user_paths_with_either_separator(self):
+        from fta import diagnostics
+        raw = (r"log C:\Users\John Doe\AppData\Local\FTA" + "\n"
+               "alt C:/Users/Jane Doe/AppData/FTA\n"
+               "mac /Users/Carol Smith/Library/Logs\n"
+               "linux /home/Dave Jones/.config\n"
+               "#access_token=fragsecret\n"
+               "bare token=baresecret&x=1\n")
+        clean = diagnostics.redact_text(raw)
+        for name in ("John", "Doe", "Jane", "Carol", "Smith", "Dave", "Jones",
+                     "fragsecret", "baresecret"):
+            self.assertNotIn(name, clean)
+        self.assertIn(r"C:\Users\***\AppData", clean)
+        self.assertIn("C:/Users/***/AppData", clean)
+        self.assertIn("/Users/***/Library", clean)
+        self.assertIn("/home/***/.config", clean)
+        self.assertIn("#access_token=***", clean)
+        self.assertIn("token=***&x=1", clean)
+
+    def test_dvr_malformed_state_weekday_start_and_paused_queue(self):
+        import types
+        from fta import dvr
+        store = dvr.store_path()
+        store.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        store.write_text(json.dumps([
+            1, None,
+            {"id": "bad-recur", "url": "https://x.test/live", "recur": "yearly",
+             "start_at": int(now) - 100, "duration": 10, "status": "scheduled",
+             "enabled": True},
+        ]), encoding="utf-8")
+        rows = dvr.load()
+        self.assertEqual([r["id"] for r in rows], ["bad-recur"])
+        self.assertEqual(rows[0]["recur"], "")
+        self.assertIn("bad-recur", dvr.tick(now=now, queue=type(
+            "Q", (), {"add": lambda self, *a, **k: None})())["missed"])
+
+        friday = time.mktime(time.strptime("2026-12-25 10:00:00",
+                                           "%Y-%m-%d %H:%M:%S"))
+        job = dvr.add("https://x.test/weekday", "2026-12-26 09:00",
+                      duration=60, recur="weekdays", now=friday)
+        self.assertEqual(time.localtime(job["start_at"]).tm_wday, 0)
+        self.assertEqual(time.localtime(job["start_at"]).tm_hour, 9)
+
+        job2 = dvr.add("https://x.test/paused", "now", duration=30, now=now)
+
+        class Q:
+            items = []
+            def add(self, *a, **k):
+                pass
+        dvr.tick(now=now + 1, queue=Q())
+        q = Q()
+        q.items = [types.SimpleNamespace(job_id=job2["id"], status="queued")]
+        res = dvr.tick(now=now + 1 + 30 + 121, queue=q)
+        self.assertNotIn(job2["id"], res["missed"])
+        stored = [j for j in dvr.load() if j["id"] == job2["id"]][0]
+        self.assertEqual(stored["status"], "running")
+        res = dvr.tick(now=now + 1 + 30 + 121, queue=Q())
+        self.assertIn(job2["id"], res["missed"])
+
+    def test_watch_malformed_state_failed_download_and_active_guard(self):
+        from fta import watch
+
+        def plan(urls):
+            return MediaPlan(title="Show", streams=[], extra={
+                "episodes": [{"title": u[-2:], "url": u} for u in urls]})
+        item = watch.add("https://x.test/show", backlog=True,
+                         resolve=lambda u, log=None: plan([]))
+        watch.store_path().write_text(json.dumps([
+            1, None, {"id": item["id"], "url": "https://x.test/show"},
+        ]), encoding="utf-8")
+        self.assertEqual(len(watch.load()), 1)
+        res = watch.check(item["id"], download=lambda u: {},
+                          resolve=lambda u, log=None: plan(["https://x.test/e2"]))
+        self.assertEqual(res["new"], 1)
+        self.assertIn("no file", res["error"])
+        self.assertEqual(watch.load()[0]["episodes"], [])
+        res = watch.check(
+            item["id"],
+            download=lambda u: {"ok": True, "files": ["/tmp/e2.mp4"]},
+            resolve=lambda u, log=None: plan(["https://x.test/e2"]))
+        self.assertEqual(res["files"], ["/tmp/e2.mp4"])
+        self.assertEqual(watch.load()[0]["episodes"], ["https://x.test/e2"])
+
+        active = watch.add("https://x.test/other",
+                           resolve=lambda u, log=None: plan([]))
+        started, release = threading.Event(), threading.Event()
+
+        def slow(u, log=None):
+            started.set()
+            release.wait(2)
+            return plan([])
+        t = threading.Thread(target=lambda: watch.check(active["id"], resolve=slow))
+        t.start()
+        self.assertTrue(started.wait(1))
+        dup = watch.check(active["id"], resolve=slow)
+        release.set()
+        t.join(2)
+        self.assertFalse(dup["ok"])
+        self.assertIn("already", dup["error"])
+
+    def test_keys_multi_drm_scope_and_unescaped_license_url(self):
+        from fta import keys
+        pr_pssh = PlayReadyTests._pr_pssh_b64()
+        wv_pssh = keys.pssh_from_kid("b" * 32)
+        mpd = ("<MPD><Period><AdaptationSet>"
+               '<ContentProtection schemeIdUri="urn:uuid:%s" '
+               'cenc:default_KID="11111111-1111-1111-1111-111111111111">'
+               "<cenc:pssh>%s</cenc:pssh>"
+               "<LaURL>https://pr.example/lic</LaURL></ContentProtection>"
+               '<ContentProtection schemeIdUri="urn:uuid:%s" '
+               'cenc:default_KID="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">'
+               "<cenc:pssh>%s</cenc:pssh>"
+               "<LaURL>https://wv.example/lic?a=1&amp;b=2</LaURL></ContentProtection>"
+               "</AdaptationSet></Period></MPD>") % (
+                   keys._PR_SYSTEM_ID, pr_pssh, keys._WV_SYSTEM_ID, wv_pssh)
+        out = keys.parse_mpd_protection(mpd)
+        self.assertEqual(out["pssh"], wv_pssh)
+        self.assertEqual(out["kid"], "b" * 32)
+        self.assertEqual(out["system"], "widevine")
+        self.assertEqual(out["license_url"], "https://wv.example/lic?a=1&b=2")
+
+    def test_keys_base64_device_replaces_stale_wvd(self):
+        import base64
+        from fta import keys
+        d = keys.cdm_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "device.wvd").write_bytes(b"WVDold-device")
+        new = b"WVDnew-device-bytes"
+        (d / "device.b64").write_text(base64.b64encode(new).decode("ascii"),
+                                      encoding="utf-8")
+        dev = keys.find_device()
+        self.assertEqual(dev, d / "device.wvd")
+        self.assertEqual(dev.read_bytes(), new)
+        with mock.patch.object(keys, "_validate_device", return_value=(True, "ok")), \
+                mock.patch.object(keys.os, "replace", side_effect=OSError("busy")):
+            ok, msg = keys.install_device_base64(base64.b64encode(new).decode("ascii"))
+        self.assertFalse(ok)
+        self.assertFalse((d / "device.candidate.wvd").exists())
+
+    def test_power_per_thread_and_notify_flash_result(self):
+        from fta import power, notify
+        while power.active_count():
+            power.release()
+        calls = []
+        def fake_apply(active):
+            calls.append((threading.get_ident(), active))
+            return True
+        barrier = threading.Barrier(2)
+        def worker():
+            power.acquire()
+            barrier.wait(2)
+            power.release()
+        with mock.patch.object(power, "_apply", side_effect=fake_apply):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(3)
+        self.assertEqual(power.active_count(), 0)
+        self.assertEqual(len([c for c in calls if c[1]]), 2)
+        self.assertEqual(len([c for c in calls if not c[1]]), 2)
+
+        user32 = mock.Mock()
+        user32.GetParent.return_value = 0
+        user32.FlashWindow.return_value = 0
+        root = mock.Mock()
+        root.winfo_id.return_value = 123
+        with mock.patch.object(notify.os, "name", "nt"), \
+                mock.patch("ctypes.windll", mock.Mock(user32=user32), create=True):
+            self.assertTrue(notify.flash_window(root, force=True))
+        user32.FlashWindow.assert_called_once_with(123, True)
+
+    def test_pipeline_read_history_skips_non_objects_and_theme_copies(self):
+        from fta import pipeline, discovery
+        from fta.gui import theme
+        hist = config.data_dir() / "history.jsonl"
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        hist.write_text('null\n[]\n5\n"x"\n'
+                        '{"title":"Keep","url":"https://x/keep","files":true}\n',
+                        encoding="utf-8")
+        rows = pipeline.read_history()
+        self.assertEqual([r["title"] for r in rows], ["Keep"])
+        found = discovery.local_matches("keep")
+        self.assertEqual(found[0]["kind"], "library")
+        self.assertNotIn("files", found[0])
+        theme.set_theme("dark")
+        pal = theme.current()
+        pal["bg"] = "#123456"
+        self.assertNotEqual(theme.color("bg"), "#123456")
+        pal2 = theme.set_theme("light")
+        pal2["bg"] = "#654321"
+        self.assertNotEqual(theme.color("bg"), "#654321")
+        self.assertNotEqual(theme.current()["bg"], "#654321")
+        theme.set_theme("dark")
+
+    def test_registry_status_malformed_state_is_tolerated(self):
+        from fta import registry
+        svc = registry.all_services()[0]
+        path = config.data_dir() / "service_status.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+        registry.reload()
+        self.assertTrue(registry.all_services())
+        path.write_text(json.dumps({
+            svc.id: {"verdict": "dead", "detail": "", "at": "bad"}}),
+            encoding="utf-8")
+        registry.reload()
+        got = registry.get(svc.id)
+        self.assertEqual(got.status, "dead")
+        self.assertEqual(got.checked_at, 0)
+        path.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+        registry.set_statuses([{"id": svc.id, "verdict": "ok", "at": "bad"}])
+        self.assertEqual(registry.get(svc.id).status, "ok")
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIsInstance(rows, dict)
+        self.assertEqual(rows[svc.id]["verdict"], "ok")
+        self.assertGreater(rows[svc.id]["at"], 0)
 
 
 class ThemeTests(unittest.TestCase):

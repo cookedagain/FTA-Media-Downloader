@@ -60,11 +60,13 @@ def friendly_error(raw: str, service_name: str = "", service_id: str = "") -> di
     """
     text = str(raw or "")
     low = text.lower()
-    name = (service_name or "This service").strip() or "This service"
+    name = str(service_name or "This service").strip() or "This service"
     if any(k in low for k in (
             "login required", "sign in", "sign-in", "unauthorized",
-            "http 401", "http error 401", "session", "cookie",
-            "not logged in", "authentication", "account")):
+            "http 401", "http error 401", "session expired", "invalid session",
+            "no session", "signed in", "signed-in", "cookie",
+            "not logged in", "authentication", "account required",
+            "needs an account")):
         return {"message": "%s needs you to sign in. Use 'Import cookies & "
                           "retry' to import this service from your browser, "
                           "or Sign in for the sign-in page." % name,

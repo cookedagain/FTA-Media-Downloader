@@ -52,15 +52,22 @@ def check(current: str = "", timeout: int = 12) -> dict:
         return {"ok": False, "current": cur, "latest": "",
                 "update_available": False, "error": "release carries no version tag"}
     assets = []
-    for a in (data.get("assets") or []):
+    raw_assets = data.get("assets")
+    if not isinstance(raw_assets, list):
+        raw_assets = []
+    for a in raw_assets:
         if not isinstance(a, dict):
             continue
         u = str(a.get("browser_download_url") or "")
-        if u and not u.lower().startswith("https://"):
-            continue  # never offer a non-HTTPS download link
+        if not u.lower().startswith("https://"):
+            continue  # never offer a missing or non-HTTPS download link
+        try:
+            size = int(a.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
         assets.append({"name": a.get("name") or "",
                        "url": u,
-                       "size": int(a.get("size") or 0),
+                       "size": size,
                        "digest": str(a.get("digest") or "")})
     page = str(data.get("html_url") or "")
     if page and not page.lower().startswith("https://"):

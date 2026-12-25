@@ -698,7 +698,8 @@ class FtaApp:
         self._recent_rows = {}
         try:
             recs = [r for r in reversed(pipeline.read_history(8))
-                    if r.get("ok", True) and r.get("files")]
+                    if isinstance(r, dict) and r.get("ok", True)
+                    and isinstance(r.get("files"), list) and r.get("files")]
         except Exception:
             recs = []
         for i, rec in enumerate(recs):
@@ -1021,7 +1022,12 @@ class FtaApp:
                     threading.Thread(target=lambda: relay_mod.health_pass(log=self.log),
                                      daemon=True).start()
             # watchlist auto-check when the queue is idle
-            interval = max(30, int(cfg.get("watch_interval_minutes") or 240)) * 60
+            raw_watch = cfg.get("watch_interval_minutes")
+            try:
+                watch_min = int(240 if raw_watch in (None, "") else raw_watch)
+            except (TypeError, ValueError):
+                watch_min = 240
+            interval = max(30, watch_min) * 60
             idle = not any(it.status in ("queued", "resolving", "downloading")
                            for it in self.q.items)
             if idle and now - self._last_watch_check > interval:
@@ -1053,7 +1059,13 @@ class FtaApp:
                 threading.Thread(target=check_upd, daemon=True).start()
             # off-peak taping: once a day at the configured hour
             if cfg.get("schedule_enabled"):
-                hour = int(cfg.get("schedule_hour") or 3)
+                raw_hour = cfg.get("schedule_hour")
+                try:
+                    hour = int(3 if raw_hour in (None, "") else raw_hour)
+                except (TypeError, ValueError):
+                    hour = 3
+                if not 0 <= hour <= 23:
+                    hour = 3
                 lt = _time.localtime()
                 if lt.tm_hour == hour and self._scheduled_day != lt.tm_mday:
                     self._scheduled_day = lt.tm_mday
@@ -1233,7 +1245,7 @@ class FtaApp:
         # hop to the Tk main thread through the UI queue (never call Tk from
         # this worker thread) and wait for the picker's answer
         self._ui_call(ask)
-        done.wait(600)
+        done.wait()
         sel = box.get("sel")
         return sel if isinstance(sel, list) else all_eps
 
@@ -1790,26 +1802,37 @@ class FtaApp:
     # ---------- updates ----------
     def _drain(self):
         try:
-            while True:
-                fn = self._ui_q.get_nowait()
+            try:
+                while True:
+                    fn = self._ui_q.get_nowait()
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+            except qmod.Empty:
+                pass
+            try:
+                while True:
+                    kind, item = self.events.get_nowait()
+                    try:
+                        self._apply(kind, item)
+                    except Exception:
+                        pass
+            except qmod.Empty:
+                pass
+            self._log_ticks = getattr(self, "_log_ticks", 0) + 1
+            if self._log_ticks % 10 == 0:
                 try:
-                    fn()
+                    if hasattr(self, "log_text") and self._log_visible():
+                        self._fill_log()
+                    self._poll_clipboard()
                 except Exception:
                     pass
-        except qmod.Empty:
-            pass
-        try:
-            while True:
-                kind, item = self.events.get_nowait()
-                self._apply(kind, item)
-        except qmod.Empty:
-            pass
-        self._log_ticks = getattr(self, "_log_ticks", 0) + 1
-        if self._log_ticks % 10 == 0:
-            if hasattr(self, "log_text") and self._log_visible():
-                self._fill_log()
-            self._poll_clipboard()
-        self.root.after(120, self._drain)
+        finally:
+            try:
+                self.root.after(120, self._drain)
+            except Exception:
+                pass
 
     def _apply(self, kind, item):
         iid = item.id
@@ -1916,7 +1939,8 @@ class FtaApp:
         else:
             try:
                 recs = [r for r in reversed(pipeline.read_history(300))
-                        if r.get("ok", True) and r.get("files")]
+                        if isinstance(r, dict) and r.get("ok", True)
+                        and isinstance(r.get("files"), list) and r.get("files")]
             except Exception:
                 recs = []
             self._lib_hist_cache = (sig, recs)
@@ -1947,7 +1971,8 @@ class FtaApp:
             iid = "r%d" % i
             self.lib.insert("", "end", iid=iid, values=(
                 rec.get("at", ""), rec.get("service_name") or rec.get("service", ""),
-                rec.get("title", ""), " | ".join(rec.get("files", []))),
+                rec.get("title", ""),
+                " | ".join(str(f) for f in (rec.get("files") or []))),
                 tags=("odd",) if shown % 2 else ())
             self._lib_rows[iid] = rec
             shown += 1

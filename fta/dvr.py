@@ -32,10 +32,20 @@ def load() -> list:
         return []
     if not isinstance(raw, list):
         return []
+    out = []
     for it in raw:
-        if isinstance(it, dict) and it.get("status") == "cancelled":
+        if not isinstance(it, dict):
+            continue
+        if it.get("status") == "cancelled":
             it["status"] = "canceled"  # legacy state written before spellings were unified
-    return raw
+        rec = it.get("recur")
+        if rec:
+            low = str(rec).strip().lower()
+            it["recur"] = low if low in RECUR else ""
+        elif rec not in (None, ""):
+            it["recur"] = ""
+        out.append(it)
+    return out
 
 
 def save(items: list):
@@ -134,6 +144,9 @@ def add(url: str, at: str, duration=3600, pad_start: int = 0, pad_end: int = 0,
     pad_start = max(0, int(pad_start or 0))
     pad_end = max(0, int(pad_end or 0))
     start_at = parse_when(at, now=now)
+    if recur == "weekdays":
+        while dt.datetime.fromtimestamp(start_at).weekday() >= 5:
+            start_at = next_occurrence(start_at, "weekdays")
     end = start_at + dur + pad_end
     if end <= now:
         if not recur:
@@ -235,15 +248,24 @@ def _reschedule(job: dict, now: float):
     job["enabled"] = True
 
 
-def _recover_stale_running(items: list, now: float, grace: int = 120) -> list:
+def _recover_stale_running(items: list, now: float, grace: int = 120,
+                           queue=None) -> list:
     """Jobs stuck in 'running' (app closed mid-recording, queued item canceled
     or removed) never got mark_finished. Recover them once their window +
-    grace has passed so they recur again instead of wedging forever."""
+    grace has passed so they recur again instead of wedging forever. A job
+    whose queue item is still active (e.g. paused) is not stale yet."""
+    active_jobs = set()
+    for it in (getattr(queue, "items", None) or []) if queue is not None else []:
+        if (getattr(it, "job_id", "") and
+                getattr(it, "status", "") in ("queued", "resolving", "downloading")):
+            active_jobs.add(it.job_id)
     fixed = []
     for job in items:
         if job.get("status") != "running":
             continue
         if now <= _window_end(job) + int(grace):
+            continue
+        if job.get("id") in active_jobs:
             continue
         job["last_error"] = "recording never reported completion"
         runs = list(job.get("runs") or [])
@@ -265,7 +287,7 @@ def tick(now=None, queue=None, download=None, log=None) -> dict:
     started, missed, actions = [], [], []
     with config.STATE_LOCK:
         items = load()
-        missed.extend(_recover_stale_running(items, now))
+        missed.extend(_recover_stale_running(items, now, queue=queue))
         for job in items:
             if not job.get("enabled", True) or job.get("status") != "scheduled":
                 continue

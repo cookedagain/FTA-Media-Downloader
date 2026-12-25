@@ -12,7 +12,7 @@ def parse_version(version: str) -> tuple:
         raise ValueError("bad version: %r" % version)
     nums = []
     for p in parts:
-        if not p.isdigit():
+        if not p.isdigit() or int(p) > 9:
             raise ValueError("bad version: %r" % version)
         nums.append(int(p))
     while len(nums) < 3:

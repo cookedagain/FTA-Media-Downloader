@@ -840,8 +840,10 @@ def read_history(limit=500) -> list:
     out = []
     for line in config.tail_lines(p, limit=limit, max_bytes=1_000_000):
         try:
-            out.append(json.loads(line))
+            rec = json.loads(line)
         except ValueError:
-            pass
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
     return out
 

@@ -12,19 +12,29 @@ import os
 from pathlib import Path
 
 
+def _read_text_auto(p: Path) -> str:
+    """Read a small text file, detecting UTF-16 (Explorer .url files) and BOMs."""
+    raw = p.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw[:4]:
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    return raw.decode("utf-8", errors="replace")
+
+
 def _read_dropped(path: str) -> str:
     p = Path(path)
     low = str(p).lower()
     try:
         if low.endswith(".url"):
-            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in _read_text_auto(p).splitlines():
                 if line.strip().lower().startswith("url="):
                     return line.split("=", 1)[1].strip()
         if low.endswith(".webloc"):
             # macOS .webloc is a plist: <key>URL</key><string>https://...</string>
             import html as _html
             import re as _re
-            text = p.read_text(encoding="utf-8", errors="replace")
+            text = _read_text_auto(p)
             m = _re.search(
                 r"<key>\s*URL\s*</key>\s*<string>\s*(.*?)\s*</string>",
                 text, _re.S | _re.I)
@@ -35,7 +45,7 @@ def _read_dropped(path: str) -> str:
             if m:
                 return _html.unescape(m.group(1)).strip()
         if low.endswith(".txt"):
-            text = p.read_text(encoding="utf-8", errors="replace").strip()
+            text = _read_text_auto(p).strip()
             if text:
                 return text.splitlines()[0].strip()
     except OSError:
@@ -50,7 +60,7 @@ def _read_dropped_many(path: str) -> list:
     if str(p).lower().endswith((".m3u", ".m3u8")):
         try:
             urls = []
-            text = p.read_text(encoding="utf-8-sig", errors="replace")
+            text = _read_text_auto(p)
             for line in text.splitlines():
                 line = line.strip()
                 if line and not line.startswith("#") and line.startswith(

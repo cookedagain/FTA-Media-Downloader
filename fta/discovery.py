@@ -198,7 +198,9 @@ def local_matches(query: str) -> list:
     for rec in reversed(pipeline.read_history(500)):
         hay = ("%s %s" % (rec.get("title") or "", rec.get("url") or "")).lower()
         if q in hay:
-            files = rec.get("files") or []
+            files = rec.get("files")
+            if not isinstance(files, list):
+                files = []
             entry = add("library", rec.get("title") or "", rec.get("url") or "",
                         rec.get("service") or "")
             if files and "files" not in entry:

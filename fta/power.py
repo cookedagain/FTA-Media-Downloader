@@ -9,6 +9,7 @@ ES_SYSTEM_REQUIRED = 0x00000001
 
 _lock = threading.Lock()
 _count = 0
+_local = threading.local()
 
 
 def _apply(active: bool) -> bool:
@@ -27,16 +28,25 @@ def acquire() -> None:
     global _count
     with _lock:
         _count += 1
-        if _count == 1:
+        depth = getattr(_local, "depth", 0) + 1
+        _local.depth = depth
+        if depth == 1:
             _apply(True)
 
 
 def release() -> None:
     global _count
     with _lock:
+        had = _count > 0
         if _count > 0:
             _count -= 1
-        if _count == 0:
+        depth = getattr(_local, "depth", 0)
+        if depth > 0:
+            depth -= 1
+            _local.depth = depth
+            if depth == 0:
+                _apply(False)
+        elif had and _count == 0:
             _apply(False)
 
 

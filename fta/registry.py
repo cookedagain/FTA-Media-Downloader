@@ -230,19 +230,32 @@ def set_statuses(results: list):
             old = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             old = {}
+        if not isinstance(old, dict):
+            old = {}
         now = int(time.time())
         for r in results:
             if isinstance(r, dict) and r.get("id"):
+                try:
+                    at = int(r.get("at") or now)
+                except (TypeError, ValueError):
+                    at = now
                 old[r["id"]] = {"verdict": str(r.get("verdict") or ""),
                                 "detail": str(r.get("detail") or ""),
-                                "at": int(r.get("at") or now)}
+                                "at": at}
         config.atomic_write_text(path, json.dumps(old, indent=1))
     with _lock:
         for s in _specs:
             r = old.get(s.id)
-            if r:
-                s.status = r.get("verdict") or ""
-                s.checked_at = int(r.get("at") or 0)
+            if isinstance(r, dict):
+                _apply_status(s, r)
+
+
+def _apply_status(spec, row):
+    spec.status = str(row.get("verdict") or "")
+    try:
+        spec.checked_at = int(row.get("at") or 0)
+    except (TypeError, ValueError):
+        spec.checked_at = 0
 
 
 def _load_statuses():
@@ -259,6 +272,5 @@ def _load_statuses():
     for s in _specs:
         r = raw.get(s.id)
         if isinstance(r, dict):
-            s.status = r.get("verdict") or ""
-            s.checked_at = int(r.get("at") or 0)
+            _apply_status(s, r)
 

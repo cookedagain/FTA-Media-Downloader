@@ -64,14 +64,14 @@ def palette(name: str) -> dict:
 
 
 def set_theme(name: str) -> dict:
-    """Make |name| the current palette and return it."""
+    """Make |name| the current palette and return a copy."""
     global _CURRENT
     _CURRENT = palette(name)
-    return _CURRENT
+    return dict(_CURRENT)
 
 
 def current() -> dict:
-    return _CURRENT
+    return dict(_CURRENT)
 
 
 def color(key: str) -> str:

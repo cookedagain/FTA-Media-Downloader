@@ -86,7 +86,10 @@ def _download_file(url, dest: Path, label: str, expected_sha256: str = "",
     the SHA-256 when given, then move it into place atomically."""
     print("  downloading %s ..." % label, flush=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".part")
+    fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".",
+                                    suffix=".part", dir=str(dest.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
     h = hashlib.sha256()
     size = 0
     try:
@@ -214,6 +217,7 @@ def install_ffmpeg(force: bool = False):
             tmp_zip = None
     if tmp_zip is None:
         raise RuntimeError("could not download ffmpeg (%s)" % "; ".join(errors))
+    tmps = []
     try:
         with zipfile.ZipFile(tmp_zip) as z:
             found = {}
@@ -224,15 +228,25 @@ def install_ffmpeg(force: bool = False):
                         hit = n
                         break
                 if hit:
-                    tmp = b / (name + ".part")
+                    fd, tmp_name = tempfile.mkstemp(
+                        prefix=name + ".", suffix=".part", dir=str(b))
+                    os.close(fd)
+                    tmp = Path(tmp_name)
+                    tmps.append(tmp)
                     with z.open(hit) as src, open(tmp, "wb") as dst:
                         shutil.copyfileobj(src, dst)
                     found[name] = tmp
             if len(found) != 2:
                 raise RuntimeError("ffmpeg archive is missing ffmpeg.exe/ffprobe.exe")
-            for name, tmp in found.items():
-                os.replace(str(tmp), str(b / name))
+            for name in ("ffmpeg.exe", "ffprobe.exe"):
+                os.replace(str(found[name]), str(b / name))
     finally:
+        for tmp in tmps:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
         try:
             if tmp_zip.exists():
                 tmp_zip.unlink()
@@ -269,6 +283,7 @@ def install_nm3u8dl(force: bool = False):
     fd, name = tempfile.mkstemp(prefix="nm3u8-", suffix=".zip", dir=str(b))
     os.close(fd)
     tmp_zip = Path(name)
+    tmp = None
     try:
         _download_file(pick["browser_download_url"], tmp_zip, pick["name"],
                        expected_sha256=digest, timeout=300)
@@ -280,11 +295,20 @@ def install_nm3u8dl(force: bool = False):
                     break
             if hit is None:
                 raise RuntimeError("N_m3u8DL-RE download did not contain the engine")
-            tmp = b / "N_m3u8DL-RE.exe.part"
+            fd, tmp_name = tempfile.mkstemp(prefix="N_m3u8DL-RE.exe.",
+                                            suffix=".part", dir=str(b))
+            os.close(fd)
+            tmp = Path(tmp_name)
             with z.open(hit) as src, open(tmp, "wb") as dst:
                 shutil.copyfileobj(src, dst)
         os.replace(str(tmp), str(b / "N_m3u8DL-RE.exe"))
     finally:
+        if tmp is not None:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
         try:
             if tmp_zip.exists():
                 tmp_zip.unlink()
