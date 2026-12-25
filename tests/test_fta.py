@@ -3855,7 +3855,7 @@ class PolishTests(TempHome):
     def test_release_manifest_matches_tree_and_version(self):
         import fta as _fta
         root = Path(__file__).resolve().parent.parent
-        self.assertEqual(_fta.VERSION, "1.1.4")
+        self.assertEqual(_fta.VERSION, "1.1.5")
         lines = [l.strip() for l in (root / "fta" / "MANIFEST.txt")
                  .read_text(encoding="utf-8").splitlines()
                  if l.strip() and not l.strip().startswith("#")]
@@ -3866,7 +3866,7 @@ class PolishTests(TempHome):
         self.assertEqual(sorted(lines), actual)
         bat = (root / "FTA.bat").read_bytes()
         self.assertFalse(bat.startswith(b"\xef\xbb\xbf"))
-        self.assertIn(b"rem FTA-bat-version: 1.1.4", bat)
+        self.assertIn(b"rem FTA-bat-version: 1.1.5", bat)
         self.assertNotIn(b"\n", bat.replace(b"\r\n", b""))
 
     def test_only_two_simple_bats_in_root(self):
@@ -9578,7 +9578,7 @@ class UpdateAndQolTests(TempHome):
                 z.writestr(name, data)
         return buf.getvalue()
 
-    def _write_shipped(self, base, version="1.1.4", bat_version=None):
+    def _write_shipped(self, base, version="1.1.5", bat_version=None):
         (base / "fta" / "data").mkdir(parents=True, exist_ok=True)
         (base / "FTA.bat").write_text(
             "@echo off\r\nrem FTA-bat-version: %s\r\n" % (bat_version or version),
@@ -9763,7 +9763,7 @@ class UpdateAndQolTests(TempHome):
         backup = root / "config" / "settings.json.pre-rollback"
         self.assertEqual(backup.read_text(encoding="utf-8"), '{"theme": "dark"}')
         self.assertEqual((root / "config" / "settings.json.pre-rollback.version")
-                         .read_text(encoding="utf-8"), "1.1.4")
+                         .read_text(encoding="utf-8"), "1.1.5")
         pending = root / "bin" / ".update-pending.json"
         self.assertEqual(json.loads(pending.read_text(encoding="utf-8")),
                          {"version": "1.2.0", "rollback": True})
@@ -9771,8 +9771,8 @@ class UpdateAndQolTests(TempHome):
         # rejects the running version and anything below the floor
         with self.assertRaises(ValueError):
             updater.stage_update(
-                {"version": "1.1.4", "latest": "1.1.4",
-                 "assets": [{"name": "FTA-v1.1.4.zip", "url": "https://x/a.zip",
+                {"version": "1.1.5", "latest": "1.1.5",
+                 "assets": [{"name": "FTA-v1.1.5.zip", "url": "https://x/a.zip",
                              "digest": ""}]},
                 root=root, logs_dir=root / "logs", rollback=True)
         with self.assertRaises(ValueError):
@@ -9792,11 +9792,11 @@ class UpdateAndQolTests(TempHome):
             updater.stage_update(badrow, root=root, logs_dir=root / "logs",
                                  rollback=True)
         # forward rejects a zip that isn't newer than this version
-        same_blob = self._zip_bytes("1.1.4")
-        samerel = {"ok": True, "current": "1.1.4", "latest": "1.1.4",
+        same_blob = self._zip_bytes("1.1.5")
+        samerel = {"ok": True, "current": "1.1.5", "latest": "1.1.5",
                    "update_available": True,
-                   "assets": [{"name": "FTA-v1.1.4.zip",
-                               "url": "https://x/FTA-v1.1.4.zip",
+                   "assets": [{"name": "FTA-v1.1.5.zip",
+                               "url": "https://x/FTA-v1.1.5.zip",
                                "size": len(same_blob),
                                "digest": "sha256:" + hashlib.sha256(same_blob).hexdigest()}]}
         with mock.patch.object(net, "fetch_bytes", return_value=same_blob), \
@@ -9835,16 +9835,16 @@ class UpdateAndQolTests(TempHome):
                                                            base=root))
 
         # finish_pending_update resolves/keeps the marker
-        pending.write_text(json.dumps({"version": "1.1.4", "rollback": True}),
+        pending.write_text(json.dumps({"version": "1.1.5", "rollback": True}),
                            encoding="utf-8")
-        stage_dir = root / "logs" / "fta-update-1.1.4-x"
+        stage_dir = root / "logs" / "fta-update-1.1.5-x"
         stage_dir.mkdir(parents=True, exist_ok=True)
         (stage_dir / "apply_update.py").write_text("x", encoding="utf-8")
         logs = []
         updater.finish_pending_update(log=logs.append, base=root)
         self.assertFalse(pending.exists())
         self.assertFalse(stage_dir.exists())
-        self.assertTrue(any("roll-back to v1.1.4 finished" in line
+        self.assertTrue(any("roll-back to v1.1.5 finished" in line
                             for line in logs))
         pending.write_text(json.dumps({"version": "1.2.0"}), encoding="utf-8")
         logs = []
@@ -9861,7 +9861,7 @@ class UpdateAndQolTests(TempHome):
         from fta import net, updater
         base = Path(self.tmp.name) / "inst"
         base.mkdir()
-        self._write_shipped(base, "1.1.4")
+        self._write_shipped(base, "1.1.5")
         (base / "config").mkdir()
         (base / "config" / "settings.json").write_text("{bad", encoding="utf-8")
         (base / "bin").mkdir()
@@ -9877,26 +9877,26 @@ class UpdateAndQolTests(TempHome):
         self.assertTrue(any("0-byte stub" in x for x in found))
         self.assertEqual(json.loads((base / "bin" / ".install-check.json")
                                     .read_text(encoding="utf-8")),
-                         {"last": "1.1.4"})
+                         {"last": "1.1.5"})
         self.assertFalse(updater._install_check_due(base=base))
         # stale launcher is replaced from the raw release tag
         (base / "FTA.bat").write_text(
             "@echo off\r\nrem FTA-bat-version: 1.1.2\r\n", encoding="ascii")
-        good_bat = b"@echo off\r\nrem FTA-bat-version: 1.1.4\r\n"
+        good_bat = b"@echo off\r\nrem FTA-bat-version: 1.1.5\r\n"
         logs = []
         with mock.patch.object(net, "fetch_bytes", return_value=good_bat) as fb:
             updater.install_selfcheck(log=logs.append, base=base)
         fb.assert_called_once()
-        self.assertIn("FTA-bat-version: 1.1.4",
+        self.assertIn("FTA-bat-version: 1.1.5",
                       (base / "FTA.bat").read_text(encoding="ascii"))
         self.assertIn("1.1.2", (base / "FTA.bat.bak").read_text(encoding="ascii"))
         self.assertTrue(any("was from an older version" in x for x in logs))
         # a missing shipped file is restored from this version's release zip
         (base / "LICENSE").unlink()
-        blob = self._zip_bytes("1.1.4")
+        blob = self._zip_bytes("1.1.5")
         tag_data = {"assets": [
-            {"name": "FTA-v1.1.4.zip",
-             "browser_download_url": "https://example.test/FTA-v1.1.4.zip",
+            {"name": "FTA-v1.1.5.zip",
+             "browser_download_url": "https://example.test/FTA-v1.1.5.zip",
              "digest": "sha256:" + hashlib.sha256(blob).hexdigest()},
             {"name": "SHA256SUMS.txt",
              "browser_download_url": "https://example.test/SHA256SUMS.txt"}]}
@@ -9907,7 +9907,7 @@ class UpdateAndQolTests(TempHome):
             updater.install_selfcheck(log=logs.append, base=base)
         self.assertTrue(ft.called and fb.called)
         self.assertTrue((base / "LICENSE").is_file())
-        self.assertIn("GPL 1.1.4", (base / "LICENSE").read_text(encoding="utf-8"))
+        self.assertIn("GPL 1.1.5", (base / "LICENSE").read_text(encoding="utf-8"))
         self.assertTrue(any("restored LICENSE from the release zip" in x
                             for x in logs))
         self.assertFalse((base / "logs" / "fta-selfcheck").exists())
@@ -10548,15 +10548,15 @@ class UpdateAndQolTests(TempHome):
         from fta import net, updater
         base = Path(self.tmp.name) / "inst2"
         base.mkdir()
-        self._write_shipped(base, "1.1.4")
+        self._write_shipped(base, "1.1.5")
         (base / "FTA.bat").unlink()
-        good = b"@echo off\r\nrem FTA-bat-version: 1.1.4\r\n"
+        good = b"@echo off\r\nrem FTA-bat-version: 1.1.5\r\n"
         logs = []
         with mock.patch.object(net, "fetch_bytes", return_value=good) as fb:
             updater.install_selfcheck(log=logs.append, base=base)
         fb.assert_called_once()
         self.assertTrue((base / "FTA.bat").is_file())
-        self.assertIn("FTA-bat-version: 1.1.4",
+        self.assertIn("FTA-bat-version: 1.1.5",
                       (base / "FTA.bat").read_text(encoding="ascii"))
         self.assertTrue(any("was missing - restored it from the release" in x
                             for x in logs))

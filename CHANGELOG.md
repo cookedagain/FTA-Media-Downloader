@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.1.5 - 2026-12-26
+
+Updates/rollback, queue quality-of-life, all yt-dlp services and optional extra tools.
 
 - **Updates and rollback**: beta channel option (`beta_updates` / `fta update
   --beta`), skipped versions (`skipped_version`), "Install a different

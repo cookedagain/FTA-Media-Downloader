@@ -3,5 +3,5 @@
 A portable, zero-install media downloader for Windows.
 """
 
-VERSION = "1.1.4"
+VERSION = "1.1.5"
 APP_NAME = "FTA"
