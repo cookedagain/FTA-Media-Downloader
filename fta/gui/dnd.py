@@ -1,9 +1,10 @@
 """Native Windows file/link drop support for the Tk main window.
 
 Uses WM_DROPFILES with DragAcceptFiles and a small window-proc subclass so
-users can drop a .url shortcut, a text file containing a link, or a link
-dragged from a browser onto the window. Everything is best-effort: on other
-platforms or if Windows refuses the hook, drag-and-drop simply stays off.
+users can drop a .url shortcut, a text file containing a link, an .m3u/.m3u8
+playlist, or a link dragged from a browser onto the window. Everything is
+best-effort: on other platforms or if Windows refuses the hook, drag-and-drop
+simply stays off.
 """
 from __future__ import annotations
 
@@ -40,6 +41,26 @@ def _read_dropped(path: str) -> str:
     except OSError:
         pass
     return str(p)
+
+
+def _read_dropped_many(path: str) -> list:
+    """Dropped path -> list of links. Playlists (.m3u/.m3u8) expand to every
+    URL line; other files use the single-link reader."""
+    p = Path(path)
+    if str(p).lower().endswith((".m3u", ".m3u8")):
+        try:
+            urls = []
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
+            for line in text.splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and line.startswith(
+                        ("http://", "https://")):
+                    urls.append(line)
+            if urls:
+                return urls
+        except OSError:
+            pass
+    return [_read_dropped(path)]
 
 
 def enable_drag_drop(root, callback) -> bool:
@@ -97,7 +118,7 @@ def enable_drag_drop(root, callback) -> bool:
                             continue
                         buf = ctypes.create_unicode_buffer(n + 1)
                         DragQueryFileW(hdrop, i, buf, n + 1)
-                        items.append(_read_dropped(buf.value))
+                        items.extend(_read_dropped_many(buf.value))
                     try:
                         DragFinish(hdrop)
                     except Exception:

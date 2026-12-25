@@ -515,6 +515,8 @@ class FtaApp:
         self._lmenu.add_command(label="Copy source link", command=self._lib_copy_url)
         self._lmenu.add_separator()
         self._lmenu.add_command(label="Export history list...", command=self.on_lib_export)
+        self._lmenu.add_command(label="Export playlist (.m3u8)...",
+                                command=self.on_lib_export_playlist)
         self.lib.bind("<Button-3>", self._lib_popup)
         lbtns = ttk.Frame(lf)
         lbtns.pack(fill="x", pady=(6, 0))
@@ -528,6 +530,8 @@ class FtaApp:
                    command=self.on_lib_dupes).pack(side="left", padx=(6, 0))
         ttk.Button(lbtns, text="Export list...",
                    command=self.on_lib_export).pack(side="left", padx=(6, 0))
+        ttk.Button(lbtns, text="Export playlist...",
+                   command=self.on_lib_export_playlist).pack(side="left", padx=(6, 0))
 
         # services tab
         sf = ttk.Frame(nb, padding=6)
@@ -1739,6 +1743,30 @@ class FtaApp:
             messagebox.showerror("FTA", "Export failed: %s" % ex, parent=self.root)
             return
         self.status_lbl.configure(text="exported %d history row(s) to %s" % (
+            n, Path(path).name))
+
+    def on_lib_export_playlist(self):
+        from tkinter import messagebox
+        from .. import library
+        path = filedialog.asksaveasfilename(
+            title="Export playlist",
+            defaultextension=".m3u8",
+            initialfile="fta-library.m3u8",
+            filetypes=[("M3U8 playlists", "*.m3u8"), ("All files", "*.*")],
+            parent=self.root)
+        if not path:
+            return
+        try:
+            n = library.export_playlist(path)
+        except OSError as ex:
+            messagebox.showerror("FTA", "Playlist export failed: %s" % ex,
+                                 parent=self.root)
+            return
+        if not n:
+            messagebox.showinfo(
+                "FTA", "No existing library files were found to add to the playlist.",
+                parent=self.root)
+        self.status_lbl.configure(text="exported %d file(s) to playlist %s" % (
             n, Path(path).name))
 
     def _sort_library(self, col):

@@ -6319,6 +6319,238 @@ class HardeningBatchTwoTests(TempHome):
         self.assertFalse(relay._region_ok("AU", ""))
 
 
+class FeatureBatchTests(TempHome):
+    """New library/CLI features: playlists, history search/stats, probe JSON, batch skip."""
+
+    def _media(self, root, name, data=b"media"):
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+    def test_library_export_playlist_skips_missing_and_non_media(self):
+        from fta import library
+        root = Path(self.tmp.name) / "lib"
+        root.mkdir()
+        a = self._media(root, "Show S01E01.mp4", b"a")
+        b = self._media(root, "Song.mp3", b"b")
+        txt = self._media(root, "notes.txt", b"n")
+        orphan = self._media(root, "Orphan Film.mp4", b"o")
+        (root / "Orphan Film.mp4.fta.json").write_text(json.dumps({
+            "title": "Orphan\nFilm", "service": "sbs",
+            "files": [{"file": "Orphan Film.mp4",
+                       "sha256": hashlib.sha256(b"o").hexdigest()}],
+        }), encoding="utf-8")
+        library.save_history_raw([
+            {"title": "Show S01E01", "url": "https://x/1", "service": "abc",
+             "service_name": "ABC", "files": [str(a)], "ok": True},
+            {"title": "Song", "url": "https://x/m", "files": [str(b)], "ok": True},
+            {"title": "Gone", "url": "https://x/2", "files": [str(root / "gone.mp4")],
+             "ok": True},
+            {"title": "Notes", "url": "https://x/3", "files": [str(txt)], "ok": True},
+        ])
+        out = root / "playlist.m3u8"
+        n = library.export_playlist(out, root=root)
+        self.assertEqual(n, 3)
+        text = out.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("#EXTM3U\n"))
+        self.assertIn("#EXTINF:-1,Show S01E01", text)
+        self.assertIn("\nShow S01E01.mp4\n", text)
+        self.assertIn("#EXTINF:-1,Song", text)
+        self.assertIn("\nSong.mp3\n", text)
+        self.assertIn("#EXTINF:-1,Orphan Film", text)
+        self.assertIn("\nOrphan Film.mp4\n", text)
+        self.assertNotIn("notes.txt", text)
+        self.assertNotIn("gone.mp4", text)
+        self.assertEqual(orphan.name, "Orphan Film.mp4")
+
+    def test_library_history_search_stats_and_downloaded_urls(self):
+        from fta import library
+        root = Path(self.tmp.name) / "libh"
+        root.mkdir()
+        a = self._media(root, "a.mp4")
+        missing = root / "missing.mp4"
+        library.save_history_raw([
+            {"at": "2026-12-24 10:00", "service": "abc", "service_name": "ABC",
+             "title": "Blue Show", "url": "https://x/1", "files": [str(a)], "ok": True},
+            {"at": "2026-12-24 11:00", "service": "netflix", "service_name": "Netflix",
+             "title": "Red Film", "url": "https://x/2", "files": [str(missing)],
+             "ok": False, "error": "boom"},
+            {"at": "2026-12-24 12:00", "service": "netflix", "title": "Blue Film",
+             "url": "https://x/3", "files": [str(missing)], "ok": True},
+        ])
+        matched = library.search_history("blue")
+        self.assertEqual([r["title"] for r in matched], ["Blue Film", "Blue Show"])
+        self.assertEqual(len(library.search_history("blue", limit=1)), 1)
+        self.assertEqual(library.search_history("netflix red")[0]["title"], "Red Film")
+        self.assertEqual(library.search_history("x/3")[0]["title"], "Blue Film")
+        st = library.history_stats()
+        self.assertEqual((st["total"], st["ok"], st["failed"], st["files"]), (3, 2, 1, 3))
+        self.assertEqual(st["services"]["Netflix"]["total"], 2)
+        self.assertEqual(st["services"]["Netflix"]["failed"], 1)
+        self.assertEqual(st["last"], "2026-12-24 12:00")
+        self.assertEqual(library.downloaded_urls(True), {"https://x/1"})
+        self.assertEqual(library.downloaded_urls(False), {"https://x/1", "https://x/3"})
+
+    def test_cli_history_playlist_and_stats_outputs(self):
+        import contextlib
+        import io as _io
+        from fta import cli as fcli, library
+        root = Path(self.tmp.name) / "libc"
+        root.mkdir()
+        a = self._media(root, "one.mp4")
+        library.save_history_raw([
+            {"at": "2026-12-24 10:00", "service": "abc", "service_name": "ABC",
+             "title": "Blue Show", "url": "https://x/1", "files": [str(a)], "ok": True},
+            {"at": "2026-12-24 11:00", "service": "netflix", "service_name": "Netflix",
+             "title": "Red Film", "url": "https://x/2", "files": ["C:/missing.mp4"],
+             "ok": False, "error": "boom"},
+        ])
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(len(data), 2)
+        self.assertEqual(data[0]["title"], "Red Film")  # newest first
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "Blue", "--limit", "1"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Blue Show", out)
+        self.assertIn("1 history entry", out)
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--stats"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("history: 2 download(s), 1 ok, 1 failed, 2 file(s)", out)
+        self.assertIn("ABC", out)
+        self.assertIn("Netflix", out)
+        csv_path = Path(self.tmp.name) / "filtered.csv"
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "Blue", "--csv", str(csv_path)])
+        self.assertEqual(rc, 0)
+        self.assertIn("exported 1 history row(s)", buf.getvalue())
+        csv_text = csv_path.read_text(encoding="utf-8-sig")
+        self.assertIn("Blue Show", csv_text)
+        self.assertNotIn("Red Film", csv_text)
+        out_pl = Path(self.tmp.name) / "cli.m3u8"
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["playlist", "--out", str(out_pl), "--root", str(root)])
+        self.assertEqual(rc, 0)
+        self.assertIn("playlist: 1 file(s)", buf.getvalue())
+        self.assertIn("one.mp4", out_pl.read_text(encoding="utf-8"))
+
+    def test_cli_probe_json_success_and_error(self):
+        import contextlib
+        import io as _io
+        from fta import cli as fcli
+        url = "https://www.netflix.com/title/1"
+        plan = MediaPlan(
+            title="Probe Show", engine="yt-dlp", notes="note",
+            service="netflix", service_name="Netflix", page_url=url,
+            streams=[StreamVariant("https://cdn/a.mp4", kind="mp4",
+                                   quality="1080p", source="page")],
+            extra={"episodes": [{"title": "Ep 1", "url": "https://x/ep1"},
+                                "https://x/ep2"]})
+        buf = _io.StringIO()
+        with mock.patch.object(pipeline, "resolve", return_value=plan), \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["probe", url, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["title"], "Probe Show")
+        self.assertEqual(data["engine"], "yt-dlp")
+        self.assertEqual(data["service"]["id"], "netflix")
+        self.assertEqual(data["streams"][0]["url"], "https://cdn/a.mp4")
+        self.assertEqual(data["episodes"][0], {"title": "Ep 1", "url": "https://x/ep1"})
+        self.assertEqual(data["episodes"][1]["url"], "https://x/ep2")
+        buf = _io.StringIO()
+        with mock.patch.object(pipeline, "resolve",
+                               side_effect=ResolveError("not available")), \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["probe", url, "--json"])
+        self.assertEqual(rc, 2)
+        data = json.loads(buf.getvalue())
+        self.assertFalse(data["ok"])
+        self.assertIn("not available", data["error"])
+
+    def test_cli_batch_skip_existing_and_m3u8_playlist(self):
+        import contextlib
+        import io as _io
+        from fta import cli as fcli, library
+        root = Path(self.tmp.name) / "libb"
+        root.mkdir()
+        have = self._media(root, "have.mp4")
+        library.save_history_raw([
+            {"title": "One", "url": "https://x.test/one", "files": [str(have)],
+             "ok": True},
+            {"title": "Gone", "url": "https://x.test/gone",
+             "files": [str(root / "gone.mp4")], "ok": True},
+        ])
+        pl = Path(self.tmp.name) / "in.m3u8"
+        pl.write_text(
+            "#EXTM3U\n#EXTINF:-1,One\nhttps://x.test/one\n"
+            "#EXTINF:-1,Two\nhttps://x.test/two\n"
+            "#EXTINF:-1,Gone\nhttps://x.test/gone\n", encoding="utf-8")
+
+        def fake_resolve(url, log=None):
+            return MediaPlan(title=url, page_url=url,
+                             streams=[StreamVariant(url, kind="mp4")])
+
+        def fake_dl(plan, **kw):
+            return {"ok": True, "files": [str(Path(self.tmp.name) / "o.mp4")]}
+
+        buf = _io.StringIO()
+        with mock.patch.object(pipeline, "resolve", side_effect=fake_resolve), \
+                mock.patch.object(pipeline, "download", side_effect=fake_dl) as dl, \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["batch", str(pl), "--out", self.tmp.name,
+                            "--skip-existing"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(dl.call_count, 2)  # two + gone (missing file re-downloads)
+        out = buf.getvalue()
+        self.assertIn("batch done: 2 ok, 0 failed, 1 skipped", out)
+        pl2 = Path(self.tmp.name) / "one.m3u8"
+        pl2.write_text("#EXTM3U\nhttps://x.test/one\n", encoding="utf-8")
+        buf = _io.StringIO()
+        with mock.patch.object(pipeline, "resolve", side_effect=fake_resolve), \
+                mock.patch.object(pipeline, "download", side_effect=fake_dl) as dl2, \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["batch", str(pl2), "--skip-existing"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(dl2.call_count, 0)
+        self.assertIn("batch done: 0 ok, 0 failed, 1 skipped", buf.getvalue())
+
+    def test_dropped_playlist_expands_to_urls_and_completion_lists_new_commands(self):
+        import contextlib
+        import io as _io
+        from fta.gui import dnd
+        from fta import cli as fcli
+        pl = Path(self.tmp.name) / "drop.m3u8"
+        pl.write_text("#EXTM3U\n#EXTINF:-1,One\nhttps://x.test/1\n"
+                      "https://x.test/2\n\n", encoding="utf-8")
+        self.assertEqual(dnd._read_dropped_many(str(pl)),
+                         ["https://x.test/1", "https://x.test/2"])
+        txt = Path(self.tmp.name) / "one.txt"
+        txt.write_text("https://x.test/3\n", encoding="utf-8")
+        self.assertEqual(dnd._read_dropped_many(str(txt)), ["https://x.test/3"])
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["completion", "bash"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("history", out)
+        self.assertIn("playlist", out)
+        self.assertIn("--skip-existing", out)
+        self.assertIn("--json", out)
+
+
 class RelayPrivacyTests(TempHome):
     """Relay request tracing: no cookies/auth headers to free relays, TLS on."""
 

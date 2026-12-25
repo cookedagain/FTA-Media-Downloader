@@ -3,9 +3,11 @@
 Commands:
   probe URL                  inspect what FTA resolves for a link
   get URL                    resolve and download (see --help for flags)
-  batch FILE                 download a list of URLs (one per line, - for stdin)
+  batch FILE                 download a list of URLs/playlists (one per line, - for stdin)
   services                   list or check the service registry
   find <title>               title search (TVmaze, registry, local library)
+  history [query]            list/search download history, stats, JSON or CSV
+  playlist                   export existing library files as an .m3u8 playlist
   verify | repair | organize | dupes   library maintenance
   sub ...                    RSS/Atom/podcast/playlist subscriptions
   watch ...                  watchlists for show pages
@@ -38,14 +40,41 @@ def _utf8_out():
 def cmd_probe(args):
     url = args.url
     svc = registry.match(url)
-    print("service:", (svc.name + " (" + svc.id + ", " + ",".join(svc.regions) + ")") if svc else "unmatched")
+    as_json = bool(getattr(args, "json", False))
+    svc_info = ({"name": svc.name, "id": svc.id, "regions": list(svc.regions)}
+                if svc else None)
     log = config.log("probe")
-    log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
+    if not as_json:
+        print("service:", (svc.name + " (" + svc.id + ", " + ",".join(svc.regions) + ")") if svc else "unmatched")
+        log.listeners.append(lambda line: print("  " + line.split("] ", 1)[-1]))
     try:
         plan = pipeline.resolve(url, log=log)
     except FtaError as ex:
-        print("result: NOT RESOLVED -", ex)
+        if as_json:
+            import json
+            print(json.dumps({"ok": False, "service": svc_info,
+                              "url": url, "error": str(ex)}, ensure_ascii=False))
+        else:
+            print("result: NOT RESOLVED -", ex)
         return 2
+    episodes = []
+    for e in (plan.extra.get("episodes") or []):
+        if isinstance(e, dict):
+            episodes.append({"title": str(e.get("title") or ""),
+                             "url": str(e.get("url") or "")})
+        else:
+            episodes.append({"title": "", "url": str(e)})
+    if as_json:
+        import json
+        print(json.dumps({
+            "ok": True, "url": url, "service": svc_info,
+            "title": plan.title or "", "engine": plan.engine,
+            "notes": plan.notes or "",
+            "streams": [{"kind": s.kind, "quality": s.quality,
+                         "url": s.url, "source": s.source} for s in plan.streams],
+            "episodes": episodes,
+        }, ensure_ascii=False, indent=1))
+        return 0
     print("title:", plan.title or "(untitled)")
     print("engine:", plan.engine, "| notes:", plan.notes or "-")
     for s in plan.streams[:12]:
@@ -113,9 +142,9 @@ def _add_download_opts(p):
 
 
 def cmd_completion(args):
-    commands = ("probe get batch services find verify repair organize dupes sub watch "
-                "dvr archive cookies cdm license key relay backup restore log "
-                "update doctor completion")
+    commands = ("probe get batch services find history playlist verify repair organize "
+                "dupes sub watch dvr archive cookies cdm license key relay backup "
+                "restore log update doctor completion")
     shell = args.shell
     if shell == "bash":
         print("# fta bash completion: source this file or put it in /etc/bash_completion.d")
@@ -126,9 +155,16 @@ def cmd_completion(args):
         print("    return 0")
         print("  fi")
         print("  case \"${COMP_WORDS[1]}\" in")
-        print("    get|batch) COMPREPLY=( $(compgen -W \"--out --audio --duration "
+        print("    probe) COMPREPLY=( $(compgen -W \"--json\" -- \"$cur\") ) ;;")
+        print("    batch) COMPREPLY=( $(compgen -W \"--out --audio --duration "
+              "--quality --container --audio-format --audio-codec --audio-lang "
+              "--subs --sub-langs --threads --rate-limit --hook --archive "
+              "--skip-existing\" -- \"$cur\") ) ;;")
+        print("    get) COMPREPLY=( $(compgen -W \"--out --audio --duration "
               "--quality --container --audio-format --audio-codec --audio-lang "
               "--subs --sub-langs --threads --rate-limit --hook --archive\" -- \"$cur\") ) ;;")
+        print("    history) COMPREPLY=( $(compgen -W \"--limit --json --csv --stats\" -- \"$cur\") ) ;;")
+        print("    playlist) COMPREPLY=( $(compgen -W \"--out --root\" -- \"$cur\") ) ;;")
         print("  esac")
         print("}")
         print("complete -F _fta_complete fta")
@@ -350,13 +386,22 @@ def cmd_batch(args):
         print("no URLs in", src)
         return 2
     print("batch: %d URL(s)" % len(urls))
-    ok = fail = 0
+    ok = fail = skipped = 0
+    done_urls = set()
+    if getattr(args, "skip_existing", False):
+        from . import library
+        done_urls = library.downloaded_urls(require_files=True)
     audio = True if args.audio else None
     hook = args.hook or None
     arch = True if getattr(args, "archive", False) else None
     duration = int(getattr(args, "duration", 0) or 0)
     opts = _dl_opts(args)
     for i, u in enumerate(urls, 1):
+        if u in done_urls:
+            print("[%d/%d] %s" % (i, len(urls), u[:110]))
+            print("  skipped (already downloaded, file exists)")
+            skipped += 1
+            continue
         print("[%d/%d] %s" % (i, len(urls), u[:110]))
         try:
             plan = pipeline.resolve(u, log=log)
@@ -387,7 +432,8 @@ def cmd_batch(args):
         except Exception as ex:
             print("  ERROR:", ex)
             fail += 1
-    print("batch done: %d ok, %d failed" % (ok, fail))
+    print("batch done: %d ok, %d failed%s" % (
+        ok, fail, ", %d skipped" % skipped if skipped else ""))
     return 0 if fail == 0 else 1
 
 
@@ -727,6 +773,69 @@ def cmd_update(args):
     for t in ("yt-dlp", "ffmpeg", "N_m3u8DL-RE"):
         print("%-12s %s" % (t, "ok" if engines.find_tool(t) else "MISSING"))
     return 1 if failed else 0
+
+
+def cmd_history(args):
+    """List/search download history, with optional JSON, CSV or stats output."""
+    import json
+    from . import library
+    query = " ".join(getattr(args, "query", None) or []).strip()
+    rows = library.search_history(query, limit=int(getattr(args, "limit", 0) or 0))
+    if getattr(args, "json", False):
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
+    csv_path = getattr(args, "csv", "") or ""
+    if csv_path:
+        try:
+            n = library.export_history_csv(csv_path, rows=rows)
+        except OSError as ex:
+            print("history export failed:", ex)
+            return 1
+        print("exported %d history row(s) to %s" % (n, csv_path))
+    if getattr(args, "stats", False):
+        st = library.history_stats(rows)
+        print("history: %d download(s), %d ok, %d failed, %d file(s)" % (
+            st["total"], st["ok"], st["failed"], st["files"]))
+        if st["last"]:
+            print("last download:", st["last"])
+        for name, bucket in st["services"].items():
+            print("  %-20s %4d total (%d ok, %d failed)" % (
+                name[:20], bucket["total"], bucket["ok"], bucket["failed"]))
+        return 0
+    if csv_path:
+        return 0
+    if not rows:
+        print("no history entries matched %r" % query if query
+              else "no download history yet")
+        return 0
+    for r in rows:
+        files = r.get("files") or []
+        tail = ""
+        if files:
+            tail = str(files[0]).replace("\\", "/").rsplit("/", 1)[-1]
+        elif r.get("error"):
+            tail = str(r["error"])
+        status = "" if r.get("ok", True) else " [failed]"
+        print("%-19s %-14s %s%s  (%d file(s)) %s" % (
+            str(r.get("at") or "")[:19],
+            str(r.get("service_name") or r.get("service") or "-")[:14],
+            str(r.get("title") or "")[:56], status, len(files), tail[:70]))
+    print("%d history entr%s" % (len(rows), "y" if len(rows) == 1 else "ies"))
+    return 0
+
+
+def cmd_playlist(args):
+    """Export existing library media to an extended M3U8 playlist."""
+    from . import library
+    out = getattr(args, "out", None) or str(
+        config.downloads_dir() / "fta-library.m3u8")
+    try:
+        n = library.export_playlist(out, root=getattr(args, "root", None) or None)
+    except OSError as ex:
+        print("playlist export failed:", ex)
+        return 1
+    print("playlist: %d file(s) -> %s" % (n, out))
+    return 0
 
 
 def cmd_verify(args):
@@ -1133,6 +1242,8 @@ def _main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("probe")
     p.add_argument("url")
+    p.add_argument("--json", action="store_true",
+                   help="print the resolved plan as JSON")
     g = sub.add_parser("get")
     g.add_argument("url")
     g.add_argument("--out", default=None)
@@ -1154,6 +1265,8 @@ def _main(argv=None):
     b.add_argument("--hook", default="", help="post-download command ({file} {title} {service})")
     b.add_argument("--archive", action="store_true",
                    help="archive mode: save the source page snapshot + metadata hash")
+    b.add_argument("--skip-existing", dest="skip_existing", action="store_true",
+                   help="skip URLs already in history whose downloaded file still exists")
     _add_download_opts(b)
     w = sub.add_parser("watch")
     w.add_argument("action", nargs="?", default="list", choices=["add", "list", "remove", "check"])
@@ -1214,6 +1327,21 @@ def _main(argv=None):
     lg = sub.add_parser("log")
     lg.add_argument("action", nargs="?", default="export", choices=["export"])
     lg.add_argument("target", nargs="?", default="")
+    hs = sub.add_parser("history",
+                        help="list/search download history; JSON, CSV and stats output")
+    hs.add_argument("query", nargs="*", help="optional words to filter on")
+    hs.add_argument("--limit", type=int, default=0,
+                    help="show at most N entries (0 = all)")
+    hs.add_argument("--json", action="store_true", help="print matching rows as JSON")
+    hs.add_argument("--csv", default="", help="export matching rows to a CSV file")
+    hs.add_argument("--stats", action="store_true",
+                    help="print summary counts (total, ok/failed, per-service)")
+    pl = sub.add_parser("playlist",
+                        help="export existing library media as an .m3u8 playlist")
+    pl.add_argument("--out", default=None,
+                    help="playlist path (default: downloads/fta-library.m3u8)")
+    pl.add_argument("--root", default=None,
+                    help="library folder to scan (default: settings/downloads)")
     vp = sub.add_parser("verify")
     vp.add_argument("--library", default=None,
                     help="verify a library folder (also scans its sidecars)")
@@ -1310,6 +1438,10 @@ def _main(argv=None):
         return cmd_restore(a)
     if a.cmd == "log":
         return cmd_log(a)
+    if a.cmd == "history":
+        return cmd_history(a)
+    if a.cmd == "playlist":
+        return cmd_playlist(a)
     if a.cmd == "verify":
         return cmd_verify(a)
     if a.cmd == "repair":

@@ -509,10 +509,10 @@ def remove_duplicates(root=None, dry_run: bool = False, log=None) -> dict:
                         log.info("removed duplicate: %s (kept %s)" % (dup, keep))
     return out
 
-def export_history_csv(out_path) -> int:
-    """Write the download history to a CSV file. Returns the number of rows."""
+def export_history_csv(out_path, rows=None) -> int:
+    """Write download history to a CSV file. Returns the number of rows."""
     import csv
-    rows = load_history_raw()
+    rows = load_history_raw() if rows is None else list(rows)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     cols = ["at", "service", "title", "url", "files", "ok", "error"]
@@ -530,3 +530,106 @@ def export_history_csv(out_path) -> int:
                 r.get("error", ""),
             ])
     return len(rows)
+
+
+def export_playlist(out_path, root=None) -> int:
+    """Write existing library media as an extended M3U8 playlist.
+
+    Relative references are used when the media sits under the playlist's
+    folder (portable library); other files are written as absolute paths.
+    Files are deduplicated and missing/non-media entries are skipped.
+    Returns the number of entries written."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out_dir = out.parent.resolve()
+    seen = set()
+    entries = []
+    for p, title, _url, _service in _library_entries(root):
+        try:
+            if not p.is_file() or p.suffix.lower() not in MEDIA_EXTS:
+                continue
+            key = _norm(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            resolved = p.resolve()
+        except OSError:
+            continue
+        entries.append((resolved, title or p.stem))
+    lines = ["#EXTM3U"]
+    for p, title in entries:
+        try:
+            ref = p.relative_to(out_dir).as_posix()
+        except ValueError:
+            ref = p.as_posix()
+        clean_title = " ".join(str(title or p.stem).split())
+        lines.append("#EXTINF:-1,%s" % clean_title)
+        lines.append(ref)
+    config.atomic_write_text(out, "\n".join(lines) + "\n")
+    return len(entries)
+
+
+def search_history(query: str = "", limit: int = 0) -> list:
+    """Newest-first history rows matching all whitespace-separated query terms.
+    Searches title, service, URL and file paths. limit 0 = all matches."""
+    terms = [t.lower() for t in str(query or "").split() if t.strip()]
+    rows = []
+    max_rows = max(0, int(limit or 0))
+    for rec in reversed(load_history_raw()):
+        if terms:
+            hay = " ".join((
+                str(rec.get("title") or ""),
+                str(rec.get("service") or ""),
+                str(rec.get("service_name") or ""),
+                str(rec.get("url") or ""),
+                " ".join(str(f) for f in (rec.get("files") or [])),
+            )).lower()
+            if not all(t in hay for t in terms):
+                continue
+        rows.append(rec)
+        if max_rows and len(rows) >= max_rows:
+            break
+    return rows
+
+
+def history_stats(rows=None) -> dict:
+    """Summary counts for history rows (all history when rows is None)."""
+    rows = load_history_raw() if rows is None else list(rows)
+    services = {}
+    ok = failed = files = 0
+    for rec in rows:
+        name = str(rec.get("service_name") or rec.get("service") or "unknown").strip() or "unknown"
+        for existing in services:
+            if existing.casefold() == name.casefold():
+                name = existing
+                break
+        bucket = services.setdefault(name, {"total": 0, "ok": 0, "failed": 0})
+        bucket["total"] += 1
+        if rec.get("ok", True):
+            ok += 1
+            bucket["ok"] += 1
+        else:
+            failed += 1
+            bucket["failed"] += 1
+        files += len(rec.get("files") or [])
+    return {"total": len(rows), "ok": ok, "failed": failed, "files": files,
+            "services": dict(sorted(services.items())),
+            "last": str(rows[-1].get("at") or "") if rows else ""}
+
+
+def downloaded_urls(require_files: bool = True) -> set:
+    """Source URLs with a successful history record. With require_files only
+    records whose downloaded file(s) still exist on disk are included."""
+    out = set()
+    for rec in load_history_raw():
+        if not rec.get("ok", True):
+            continue
+        url = str(rec.get("url") or "").strip()
+        if not url:
+            continue
+        if require_files:
+            files = rec.get("files") or []
+            if not any(Path(str(f)).is_file() for f in files):
+                continue
+        out.add(url)
+    return out

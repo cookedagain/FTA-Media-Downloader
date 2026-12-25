@@ -142,8 +142,9 @@ window unless noted.
 - **Friendly errors**: failed downloads show plain-language messages with
   one-click **Import cookies & retry**, **Sign in**, **Retry**, **Details**
   and **Dismiss** actions.
-- **Quality-of-life**: drag links/files onto the window, taskbar flash when
-  downloads finish, start minimized, and text-size scaling (85%-150%).
+- **Quality-of-life**: drag links or files (`.url` shortcuts, text link lists,
+  `.m3u`/`.m3u8` playlists) onto the window, taskbar flash when downloads
+  finish, start minimized, and text-size scaling (85%-150%).
 
 ### Downloads
 
@@ -172,7 +173,11 @@ window unless noted.
 
 - **History** records every finished download (`data/history.jsonl`) and is
   shown in the Library tab with a filter box, sortable columns, play in the
-  default player, and CSV export (`Export list...`).
+  default player, and CSV export (`Export list...`). The `fta history` command
+  lists/searches history with `--json`, `--csv` and `--stats` output.
+- **M3U8 playlists**: export the existing library files as an extended M3U8
+  playlist for VLC, Kodi or other players (`Export playlist...` in the Library
+  tab, or `fta playlist`).
 - **Provenance sidecar** `<file>.fta.json` records title, service, source page,
   UTC timestamp, stream choices, file sizes, SHA-256 and a canonical
   `metadata_sha256`.
@@ -278,15 +283,17 @@ Run `python -m fta.cli <command>`; `python -m fta.cli --help` lists every
 option.
 
 ```
-probe <url>                         show service, streams and notes for a link
+probe <url> [--json]                show service, streams and notes for a link
 get <url> [--out DIR] [--audio] [--duration N] [--archive] [--hook CMD]
     [--quality best|2160p|1080p|720p|480p] [--container auto|mp4|mkv]
     [--audio-format mp3|m4a|flac|opus|vorbis|wav]
     [--audio-codec auto|ec-3|ac-3|aac|opus] [--audio-lang LANG]
     [--subs embed|srt|none] [--sub-langs LANGS] [--threads N] [--rate-limit KBPS]
-batch <file> [same download flags as get]
+batch <file> [same download flags as get] [--skip-existing]
 services [--region R] [--status S] [--check]
 find <title> [--region R] [--json]
+history [query] [--limit N] [--json] [--csv FILE] [--stats]
+playlist [--out FILE] [--root DIR]
 verify [--library DIR]
 repair [--root DIR] [--dry-run]
 organize [--layout plex|jellyfin|kodi|flat] [--root DIR] [--dry-run]

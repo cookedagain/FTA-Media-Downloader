@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Library playlists and history tools**: export existing library media as an
+  extended `.m3u8` playlist (`Export playlist...` or `fta playlist`), and
+  list/search download history from the CLI with JSON, CSV and per-service
+  stats output (`fta history`). `fta probe --json` prints machine-readable
+  resolve results, `fta batch` accepts `.m3u8` playlists and `--skip-existing`
+  skips URLs whose downloaded file is already present. Dropping an `.m3u`/`.m3u8`
+  playlist onto the window queues its links. Library history filters no longer
+  rebuild the Recent list unless history changed.
+- **Hardening pass**: fixed PlayReady system ID, manifest/HLS key detection,
+  cookie domain/redirect and check-url handling, direct-route proxy semantics,
+  cross-process state locking, atomic backup/restore, subscription link
+  resolution/retention/concurrency, DVR completion idempotency, library
+  duplicate/organize/repair edge cases, metadata/NFO naming, archiver status
+  checks, queue restart/worker-size/dedupe handling, preview metadata parsing
+  and GUI dialog/onboarding/sweep/export edge cases.
 - **Protected streams**: restored the Widevine key layer. Protected titles
   crack their content keys with a user-supplied `.wvd`/base64 device file,
   cached or manual `KID:KEY` entries, learned/configured license endpoints, or
