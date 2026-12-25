@@ -1052,7 +1052,8 @@ class FtaApp:
                         from .. import updater
                         res = updater.check()
                         if res.get("ok") and res.get("update_available"):
-                            txt = "update available: v%s (see Help > About)" % res["latest"]
+                            txt = ("update available: v%s (Help > Check for updates)"
+                                   % res["latest"])
                             self._ui_call(lambda t=txt: self.status_lbl.configure(text=t))
                     except Exception:
                         pass
@@ -2074,14 +2075,7 @@ class FtaApp:
             finally:
                 menu.grab_release()
 
-    def _close(self):
-        active = self.q.active_count()
-        if active and not getattr(self, "smoke", False):
-            from tkinter import messagebox
-            if not messagebox.askyesno(
-                    "FTA", "%d download(s) still running.\nQuit anyway? Running "
-                           "downloads will be canceled." % active, parent=self.root):
-                return
+    def _shutdown(self):
         try:
             config.save_settings({"window_geometry": self.root.geometry()})
         except Exception:
@@ -2092,7 +2086,24 @@ class FtaApp:
             engines.terminate_all()
         except Exception:
             pass
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _exit_for_update(self):
+        """Close quietly after the update helper has been started."""
+        self._shutdown()
+
+    def _close(self):
+        active = self.q.active_count()
+        if active and not getattr(self, "smoke", False):
+            from tkinter import messagebox
+            if not messagebox.askyesno(
+                    "FTA", "%d download(s) still running.\nQuit anyway? Running "
+                           "downloads will be canceled." % active, parent=self.root):
+                return
+        self._shutdown()
 
 
 def _enable_dpi_awareness():

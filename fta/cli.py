@@ -183,6 +183,7 @@ def cmd_completion(args):
               "--library --dry-run --delete --layout plex jellyfin kodi flat\" -- \"$cur\") ) ;;")
         print("    log) COMPREPLY=( $(compgen -W \"export tail --lines --redact\" -- \"$cur\") ) ;;")
         print("    settings) COMPREPLY=( $(compgen -W \"list get set --json\" -- \"$cur\") ) ;;")
+        print("    update) COMPREPLY=( $(compgen -W \"--force --check --install\" -- \"$cur\") ) ;;")
         print("  esac")
         print("}")
         print("complete -F _fta_complete fta")
@@ -216,6 +217,7 @@ def cmd_completion(args):
         print("            'repair' = '--json --root --dry-run'")
         print("            'organize' = '--json --root --dry-run --layout plex jellyfin kodi flat'")
         print("            'dupes' = '--json --root --delete'")
+        print("            'update' = '--force --check --install'")
         print("        }")
         print("        if ($map.ContainsKey($cmd)) { $words = $map[$cmd].Split(\" \") }")
         print("    }")
@@ -1005,8 +1007,9 @@ def cmd_settings(args):
 def cmd_update(args):
     """Refresh the engines in bin/: yt-dlp self-updates; ffmpeg/N_m3u8DL-RE
     are reinstalled from their latest builds with --force. --check asks
-    GitHub Releases for a newer FTA version."""
-    if getattr(args, "check", False):
+    GitHub Releases for a newer FTA version; --install downloads, verifies
+    and installs it, then restarts FTA after this command exits."""
+    if getattr(args, "check", False) or getattr(args, "install", False):
         from . import updater
         res = updater.check()
         if not res.get("ok"):
@@ -1017,6 +1020,16 @@ def cmd_update(args):
                 res["latest"], res["current"]))
             if res.get("url"):
                 print("  " + res["url"])
+            if getattr(args, "install", False):
+                import os
+                try:
+                    staged = updater.stage_update(res)
+                    updater.start_installer(staged, parent_pid=os.getpid())
+                except Exception as ex:
+                    print("couldn't install update:", str(ex)[:200])
+                    return 1
+                print("update staged; FTA will install it and restart when "
+                      "this command exits")
         else:
             print("FTA %s is up to date (latest release: v%s)" % (
                 res["current"], res["latest"]))
@@ -1726,6 +1739,9 @@ def _main(argv=None):
                    help="also reinstall ffmpeg/N_m3u8DL-RE from their latest builds")
     u.add_argument("--check", action="store_true",
                    help="check GitHub Releases for a newer FTA version")
+    u.add_argument("--install", action="store_true",
+                   help="download, verify and install a newer FTA release, "
+                        "then restart (implies --check)")
     bk = sub.add_parser("backup")
     bk.add_argument("--out", default=None)
     rs = sub.add_parser("restore")

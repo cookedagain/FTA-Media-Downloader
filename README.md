@@ -255,8 +255,9 @@ window unless noted.
   for cookies, device file, content keys, relays, watchlists, subscriptions,
   DVR, library tools, archive search, backup/restore and redacted log export.
   Advanced mode shows them all directly.
-- **Help menu**: App checkup, Check for updates, Keyboard shortcuts, About FTA
-  and Open log file.
+- **Help menu**: App checkup, Check for updates (offers one-click install of
+  a newer portable release after verifying its SHA-256 digest), Keyboard
+  shortcuts, About FTA and Open log file.
 - Completion sound (once when the queue drains), keep-awake during downloads,
   2 MB log rotation with a tailing Log tab, and high-DPI awareness on Windows.
 - **Safety defaults**: all first-run tool downloads are HTTPS + SHA-256
@@ -317,7 +318,7 @@ relay add|list|check|remove|route|free|speed|bench|best ...
 backup [--out FILE] | restore <file> [--dry-run]
 log export [FILE] | tail [-n N] [--redact]
 settings list [--json] | get KEY | set KEY VALUE
-update [--force] [--check]
+update [--force] [--check] [--install]
 doctor [--json]
 completion bash | powershell
 ```
@@ -333,7 +334,9 @@ by name, id, host, category or access. `fta completion bash` and
 `fta completion powershell` print completion scripts to load in your profile;
 `fta log tail` shows the end of the app log (`--redact` masks tokens and
 usernames). `fta settings list|get|set` reads or updates saved settings from
-the command line.
+the command line. `fta update --install` checks for a newer portable release,
+downloads and verifies it, and installs it (restarting FTA after the command
+exits).
 
 ## Files and configuration
 
@@ -478,10 +481,11 @@ title. Downloading may be subject to each service's terms and local copyright
 law; respect them.
 
 Known gaps in this release: CBC, Tubi, live relay routing and account-only
-services have not been end-to-end verified by the maintainer; automatic in-app
-update installation and system-tray mode are not built in yet; and Windows may
-show an unknown-publisher warning because the launcher scripts are not
-code-signed.
+services have not been end-to-end verified by the maintainer; one-click
+in-app updates cover the portable zip release (the optional standalone
+FTA.exe still needs replacing manually), and system-tray mode is not built in
+yet; and Windows may show an unknown-publisher warning because the launcher
+scripts are not code-signed.
 
 ## License
 

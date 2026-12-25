@@ -9107,6 +9107,199 @@ class HardeningBatchThreeTests(TempHome):
         self.assertGreater(rows[svc.id]["at"], 0)
 
 
+class UpdateInstallTests(TempHome):
+    """One-click in-app release install: digest, validation, swap, rollback."""
+
+    @staticmethod
+    def _zip_bytes(version="1.2.3", marker="new", extra=None):
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("FTA/", b"")
+            z.writestr("FTA/FTA.bat",
+                       "@echo off\r\nrem FTA-bat-version: %s\r\n" % version)
+            z.writestr("FTA/fta_app.py", "# %s\n" % marker)
+            z.writestr("FTA/requirements.txt", "# req\n%s\n" % marker)
+            z.writestr("FTA/LICENSE", "GPL\n")
+            z.writestr("FTA/fta/__init__.py", 'VERSION = "%s"\n' % version)
+            z.writestr("FTA/fta/updater.py", "# %s\n" % marker)
+            z.writestr("FTA/fta/data/services.json", "[]\n")
+            for name, data in (extra or {}).items():
+                z.writestr(name, data)
+        return buf.getvalue()
+
+    def _release(self, version="1.2.3", blob=None, digest=None,
+                 extra_assets=None):
+        blob = blob if blob is not None else self._zip_bytes(version)
+        if digest is None:
+            digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+        asset = {"name": "FTA-v%s.zip" % version,
+                 "url": "https://example.test/FTA-v%s.zip" % version,
+                 "size": len(blob), "digest": digest}
+        return {"ok": True, "current": "1.1.3", "latest": version,
+                "update_available": True,
+                "url": "https://example.test/release",
+                "assets": [asset] + list(extra_assets or [])}, blob
+
+    def _stage(self, res=None, blob=None, root=None):
+        from fta import updater
+        if res is None:
+            res, blob = self._release()
+        root = Path(root or (Path(self.tmp.name) / "app"))
+        root.mkdir(parents=True, exist_ok=True)
+        with mock.patch("fta.net.fetch_bytes", return_value=blob):
+            return updater.stage_update(res, root=root,
+                                        logs_dir=root / "logs")
+
+    def test_pick_asset_and_can_self_update(self):
+        from fta import updater
+        res, _blob = self._release()
+        self.assertEqual(updater.pick_update_asset(res)["name"], "FTA-v1.2.3.zip")
+        self.assertIsNone(updater.pick_update_asset({"latest": "1.2.3",
+                                                     "assets": []}))
+        self.assertIsNone(updater.pick_update_asset({
+            "latest": "1.2.3",
+            "assets": [{"name": "FTA-v1.2.3.zip", "url": "http://x/a.zip"}]}))
+        root = Path(self.tmp.name) / "self"
+        (root / "fta" / "data").mkdir(parents=True)
+        for rel in ("FTA.bat", "fta_app.py", "fta/updater.py",
+                    "fta/data/services.json"):
+            (root / rel).write_text("x", encoding="utf-8")
+        self.assertTrue(updater.can_self_update(root))
+        self.assertFalse(updater.can_self_update(root / "missing"))
+
+    def test_stage_update_verifies_digest_and_validates_zip(self):
+        root = Path(self.tmp.name) / "app"
+        staged = self._stage(root=root)
+        self.assertEqual(staged["version"], "1.2.3")
+        new_root = Path(staged["new_dir"])
+        self.assertIn('VERSION = "1.2.3"',
+                      (new_root / "fta" / "__init__.py").read_text(encoding="utf-8"))
+        self.assertTrue(Path(staged["apply_script"]).is_file())
+        self.assertTrue((root / "logs").is_dir())
+        import shutil
+        shutil.rmtree(staged["stage_dir"], ignore_errors=True)
+        # bad digest -> rejected and staging folder cleaned up
+        res, blob = self._release(digest="sha256:" + "0" * 64)
+        with self.assertRaises(ValueError):
+            self._stage(res, blob, root=root)
+        self.assertEqual(list((root / "logs").glob("fta-update-*")), [])
+        # path traversal / wrong version / missing digest -> rejected
+        bad = self._zip_bytes(extra={"FTA/../evil.py": "x"})
+        res, _ = self._release(blob=bad)
+        with self.assertRaises(ValueError):
+            self._stage(res, bad, root=root)
+        blob2 = self._zip_bytes(version="1.2.3")
+        res_bad, _ = self._release(version="1.2.4", blob=blob2)
+        with self.assertRaises(ValueError):
+            self._stage(res_bad, blob2, root=root)
+        res_nod = {"ok": True, "latest": "1.2.3", "update_available": True,
+                   "assets": [{"name": "FTA-v1.2.3.zip",
+                               "url": "https://example.test/x.zip"}]}
+        with self.assertRaises(ValueError):
+            self._stage(res_nod, self._zip_bytes(), root=root)
+        self.assertEqual(list((root / "logs").glob("fta-update-*")), [])
+
+    def test_apply_staged_update_preserves_user_files_and_rolls_back(self):
+        import subprocess as sp
+        from fta import updater
+        root = Path(self.tmp.name) / "app"
+        (root / "fta" / "data").mkdir(parents=True)
+        (root / "fta" / "__init__.py").write_text('VERSION = "1.1.3"\n',
+                                                    encoding="utf-8")
+        (root / "fta" / "updater.py").write_text("# old\n", encoding="utf-8")
+        (root / "fta" / "data" / "services.json").write_text("[]\n",
+                                                              encoding="utf-8")
+        (root / "FTA.bat").write_text("old bat", encoding="ascii")
+        (root / "fta_app.py").write_text("# old app\n", encoding="utf-8")
+        # same requirements text so the helper does not run pip during the test
+        (root / "requirements.txt").write_text("# req\nnew\n", encoding="utf-8")
+        (root / "LICENSE").write_text("old license", encoding="utf-8")
+        for rel, data in (("config/settings.json", '{"theme": "dark"}'),
+                          ("data/history.jsonl", '{"title": "Saved"}\n'),
+                          ("downloads/film.mp4", "video"),
+                          ("bin/yt-dlp.exe", "tool")):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(data, encoding="utf-8")
+        staged = self._stage(root=root)
+        p = sp.run([sys.executable, staged["apply_script"],
+                    "--root", str(root), "--stage", staged["stage_dir"],
+                    "--pid", "0", "--no-launch",
+                    "--log", str(root / "logs" / "update.log"),
+                    "--version", "1.2.3"],
+                   capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('VERSION = "1.2.3"',
+                      (root / "fta" / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn("1.2.3", (root / "FTA.bat").read_text(encoding="ascii"))
+        self.assertIn("# new", (root / "fta_app.py").read_text(encoding="utf-8"))
+        self.assertEqual((root / "config" / "settings.json").read_text(encoding="utf-8"),
+                         '{"theme": "dark"}')
+        self.assertEqual((root / "downloads" / "film.mp4").read_text(encoding="utf-8"),
+                         "video")
+        self.assertEqual((root / "bin" / "yt-dlp.exe").read_text(encoding="utf-8"),
+                         "tool")
+        self.assertTrue((root / "data" / "history.jsonl").is_file())
+        self.assertFalse(Path(staged["stage_dir"]).exists())
+        self.assertIn("installed FTA 1.2.3",
+                      (root / "logs" / "update.log").read_text(encoding="utf-8"))
+
+        # rollback: fail while moving the first new item, old tree must return
+        root2 = Path(self.tmp.name) / "app2"
+        (root2 / "fta").mkdir(parents=True)
+        (root2 / "fta" / "__init__.py").write_text('VERSION = "1.1.3"\n',
+                                                     encoding="utf-8")
+        (root2 / "fta" / "updater.py").write_text("# old\n", encoding="utf-8")
+        (root2 / "fta" / "data").mkdir()
+        (root2 / "fta" / "data" / "services.json").write_text("[]\n",
+                                                               encoding="utf-8")
+        for name in ("FTA.bat", "fta_app.py", "requirements.txt", "LICENSE"):
+            (root2 / name).write_text("old " + name, encoding="utf-8")
+        staged2 = self._stage(root=root2)
+        ns = {"__name__": "apply_update_test", "__file__": staged2["apply_script"]}
+        exec(updater.APPLY_SCRIPT, ns)
+        orig_move = ns["_move"]
+        calls = {"n": 0}
+
+        def flaky_move(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 7:  # old 5 files moved, then new fta moved
+                raise OSError("disk full")
+            return orig_move(src, dst)
+        ns["_move"] = flaky_move
+        with self.assertRaises(OSError):
+            ns["apply_update"](root2, staged2["stage_dir"],
+                               root2 / "logs" / "update.log", "1.2.3",
+                               restart=False)
+        self.assertIn('VERSION = "1.1.3"',
+                      (root2 / "fta" / "__init__.py").read_text(encoding="utf-8"))
+        self.assertEqual((root2 / "FTA.bat").read_text(encoding="utf-8"),
+                         "old FTA.bat")
+
+    def test_cli_update_install_and_gui_offer_fallback(self):
+        from fta import updater, cli as fcli
+        from fta.gui import dialogs
+        import contextlib
+        res, _blob = self._release()
+        buf = io.StringIO()
+        with mock.patch.object(updater, "check", return_value=res), \
+                mock.patch.object(updater, "stage_update",
+                                  return_value={"staged": True}) as st, \
+                mock.patch.object(updater, "start_installer") as si:
+            with contextlib.redirect_stdout(buf):
+                rc = fcli.main(["update", "--install"])
+        self.assertEqual(rc, 0)
+        self.assertIn("update staged", buf.getvalue())
+        st.assert_called_once_with(res)
+        si.assert_called_once()
+        with mock.patch.object(updater, "can_self_update", return_value=False), \
+                mock.patch.object(dialogs.messagebox, "showinfo") as info:
+            dialogs._offer_update(None, res)
+        info.assert_called_once()
+        self.assertIn("portable zip", info.call_args.args[1])
+
+
 class ThemeTests(unittest.TestCase):
     def test_palettes_complete_and_resolution(self):
         from fta.gui import theme

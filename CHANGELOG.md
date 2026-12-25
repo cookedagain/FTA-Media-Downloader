@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **One-click in-app updates**: Help > Check for updates (or
+  `fta update --install`) downloads the release zip, verifies its GitHub
+  SHA-256 digest, stages it beside the app, swaps the runtime files after FTA
+  closes, refreshes the runtime libraries if `requirements.txt` changed, and
+  restarts the new version. Downloads, settings, cookies, device files, helper
+  tools and libraries are preserved; a failure rolls back to the old files.
+  The daily update-check notice now points at Help > Check for updates.
+
 ## 1.1.3 - 2026-12-25
 
 Library and CLI additions plus a broad hardening pass.

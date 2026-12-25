@@ -972,7 +972,7 @@ def settings_dialog(root, on_saved=None, simple=None):
         ("notify_sound", "Play a sound when the queue finishes"),
         ("notify_flash", "Flash the taskbar button when downloads finish"),
         ("keep_awake", "Keep this PC awake while downloading or recording"),
-        ("check_updates", "Check GitHub once a day for a newer FTA release"),
+        ("check_updates", "Check GitHub once a day for a newer FTA release (offers one-click install)"),
     ]
     vars_ = {}
     for group, items in ((sec_lib, lib_flags), (sec_beh, beh_flags)):
@@ -2033,6 +2033,73 @@ def shortcuts_dialog(root):
                command=win.destroy).pack(side="right")
 
 
+def _offer_update(root, res):
+    """Offer one-click install of a newer release (portable zip builds)."""
+    from .. import updater
+    latest = str(res.get("latest") or "?")
+    cur = str(res.get("current") or "")
+    asset = updater.pick_update_asset(res)
+    if not updater.can_self_update() or asset is None:
+        msg = ("New FTA release available: v%s (you have %s)\n%s"
+               % (latest, cur, res.get("url") or ""))
+        if not updater.can_self_update():
+            msg += ("\n\nOne-click install works for the portable zip release; "
+                    "download the release zip to update this copy.")
+        elif asset is None:
+            msg += "\n\nThe release has no downloadable zip asset."
+        messagebox.showinfo("FTA", msg, parent=root)
+        return
+    if not messagebox.askyesno(
+            "FTA update",
+            "New FTA release available: v%s (you have %s).\n\n"
+            "Download and install it now? FTA will close and restart. "
+            "Downloads, settings, cookies and device files are kept."
+            % (latest, cur), parent=root):
+        return
+    win = tk.Toplevel(root)
+    win.title("Updating FTA")
+    win.transient(root)
+    win.resizable(False, False)
+    win.configure(bg=theme.col("bg"))
+    frm = ttk.Frame(win, padding=14)
+    frm.pack(fill="both", expand=True)
+    ttk.Label(frm, text="Downloading and verifying FTA v%s..." % latest).pack(anchor="w")
+    bar = ttk.Progressbar(frm, mode="indeterminate", length=360)
+    bar.pack(fill="x", pady=(10, 0))
+    bar.start(12)
+    try:
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
+    except Exception:
+        pass
+
+    def done(ok, val):
+        try:
+            bar.stop()
+        except Exception:
+            pass
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        if not ok:
+            messagebox.showerror("FTA", "Couldn't install the update:\n%s" % val,
+                                 parent=root)
+            return
+        try:
+            updater.start_installer(val)
+        except Exception as ex:
+            messagebox.showerror("FTA", "Couldn't start the update installer:\n%s"
+                                 % ex, parent=root)
+            return
+        app = getattr(root, "_fta_app", None)
+        if app is not None and hasattr(app, "_exit_for_update"):
+            root.after(100, app._exit_for_update)
+        else:
+            root.after(100, root.destroy)
+
+    _run_bg(win, lambda: updater.stage_update(res), done)
+
+
 def maintenance_dialog(root, log_path=None, on_restored=None):
     """Backup/restore, redacted log export, update check, app checkup."""
     which = (log_path or "").lower()
@@ -2099,9 +2166,7 @@ def maintenance_dialog(root, log_path=None, on_restored=None):
                 messagebox.showwarning("FTA", "Couldn't check for updates:\n%s"
                                        % (res.get("error") or "unavailable"), parent=root)
             elif res.get("update_available"):
-                messagebox.showinfo("FTA", "New FTA release available: v%s (you have %s)\n%s"
-                                    % (res["latest"], res["current"], res.get("url") or ""),
-                                    parent=root)
+                _offer_update(root, res)
             else:
                 messagebox.showinfo("FTA", "FTA %s is up to date (latest: v%s)"
                                     % (res["current"], res["latest"]), parent=root)
