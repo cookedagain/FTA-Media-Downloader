@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 rem FTA - Media Downloader launcher (portable)
-rem FTA-bat-version: 1.1.3
+rem FTA-bat-version: 1.1.4
 rem Double-click to start. First run downloads a portable Python into bin\python;
 rem the app then sets up its helper tools. "FTA.bat setup" only prepares Python.
 

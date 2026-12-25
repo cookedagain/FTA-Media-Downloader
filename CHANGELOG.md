@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.1.4 - 2026-12-25
+
+One-click in-app updates and Windows system-tray mode.
 
 - **One-click in-app updates**: Help > Check for updates (or
   `fta update --install`) downloads the release zip, verifies its GitHub

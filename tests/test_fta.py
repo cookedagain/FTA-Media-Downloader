@@ -3854,7 +3854,7 @@ class PolishTests(TempHome):
     def test_release_manifest_matches_tree_and_version(self):
         import fta as _fta
         root = Path(__file__).resolve().parent.parent
-        self.assertEqual(_fta.VERSION, "1.1.3")
+        self.assertEqual(_fta.VERSION, "1.1.4")
         lines = [l.strip() for l in (root / "fta" / "MANIFEST.txt")
                  .read_text(encoding="utf-8").splitlines()
                  if l.strip() and not l.strip().startswith("#")]
@@ -3865,7 +3865,7 @@ class PolishTests(TempHome):
         self.assertEqual(sorted(lines), actual)
         bat = (root / "FTA.bat").read_bytes()
         self.assertFalse(bat.startswith(b"\xef\xbb\xbf"))
-        self.assertIn(b"rem FTA-bat-version: 1.1.3", bat)
+        self.assertIn(b"rem FTA-bat-version: 1.1.4", bat)
         self.assertNotIn(b"\n", bat.replace(b"\r\n", b""))
 
     def test_only_two_simple_bats_in_root(self):
