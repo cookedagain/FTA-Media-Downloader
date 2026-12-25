@@ -3,7 +3,9 @@
 Everything lives under the install folder (portable, USB-stick friendly):
   config/settings.json   user preferences
   config/cookies/        optional per-service cookie files (Netscape format)
+  config/cdm/            key-layer device files (optional)
   data/history.jsonl     one JSON record per completed download
+  data/keys.json         cached content keys
   downloads/             default output folder
   logs/                  app log
 """
@@ -102,6 +104,8 @@ DEFAULTS = {
     "schedule_hour": 3,
     "watch_interval_minutes": 240,
     "post_hook": "",
+    "remote_cdm": False,             # third-party hosted CDM: opt-in only
+    "key_service_url": "",
     "quality_preference": "best",   # best | 2160p | 1080p | 720p | 480p
     "container_preference": "",     # "" auto | mp4 | mkv
     "audio_format": "mp3",          # mp3 | m4a | flac | opus | vorbis | wav
@@ -117,7 +121,7 @@ DEFAULTS = {
 _lock = threading.Lock()
 _cache: dict = {}
 # Re-entrant lock for read-modify-write cycles over user-state JSON files
-# (watchlists, subscriptions, recordings, relays ...). Modules
+# (keys.json, watchlists, subscriptions, recordings, relays ...). Modules
 # wrap each load->change->save in `with config.STATE_LOCK:` and save through
 # atomic_write_text so concurrent threads/processes never see half a file.
 STATE_LOCK = threading.RLock()

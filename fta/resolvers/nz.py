@@ -130,25 +130,30 @@ def threenow(url, log=None):
         v = _threenow_playback(media_id, policy)
     except Exception as e:
         raise ResolveError("ThreeNow's player didn't answer for that episode (%s)" % e)
-    src = None
+    src = lic = None
     for s in v.get("sources") or []:
         ks = s.get("key_systems") or {}
-        if isinstance(ks, dict) and ks and s.get("src") and (
+        wv = ks.get("com.widevine.alpha")
+        if isinstance(wv, dict) and s.get("src") and (
                 s.get("type") == "application/dash+xml" or ".mpd" in str(s.get("src"))):
-            raise ResolveError("Protected streams are not supported in this build.")
+            src = str(s["src"]).replace("http://", "https://", 1)
+            lic = wv.get("license_url") or ""
+            break
     if not src:
         raise ResolveError("ThreeNow's play data holds no playable stream for that episode")
     show = ep.get("showTitle") or data.get("name") or slug.replace("-", " ").title()
     en = _num(ep.get("episode"))
     label = ("S%02dE%02d - %s" % (season_no or 0, en or 0, ep.get("name") or "Episode")
              if (season_no and en) else (ep.get("name") or "Episode"))
-    stream = StreamVariant(url=src, kind="dash",
+    stream = StreamVariant(url=src, kind="dash", drm="widevine", pssh="",
                            headers={"Referer": "https://www.threenow.co.nz/"}, source="threenow")
     return MediaPlan(
         service="threenow", service_name="ThreeNow",
         title="%s - %s" % (show, label) if show else label, page_url=url,
         streams=[stream], engine="auto",
-        extra={"download_name": _safe("%s - %s" % (show, label)) + " [ThreeNow].mp4"})
+        notes="plays with FTA's key layer (device file in config/cdm/)",
+        extra={"license_url": lic, "content_id": video_id,
+               "download_name": _safe("%s - %s" % (show, label)) + " [ThreeNow].mp4"})
 
 
 # ---------- RNZ -------------------------------------------------------------

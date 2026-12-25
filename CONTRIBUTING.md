@@ -61,8 +61,8 @@ to a throwaway folder so it never touches your real settings.
 ## Reporting bugs and security issues
 
 Use the issue templates for bugs and feature requests. Never paste cookie
-values, tokens, personal paths, or exported logs that have not been redacted
-(use **Tools > Export redacted log...**).
+values, device files, content keys, license URLs with tokens, or exported logs
+that have not been redacted (use **Tools > Export redacted log...**).
 
 For security/privacy problems, follow [SECURITY.md](SECURITY.md) and keep the
 report free of secrets.

@@ -88,8 +88,11 @@ def friendly_error(raw: str, service_name: str = "", service_id: str = "") -> di
         return {"message": "The connection failed. Check your internet "
                           "connection, then press Retry.",
                 "action": "retry", "service_id": service_id or ""}
-    if "protected" in low or "not supported" in low:
-        return {"message": "Protected streams are not supported in this build.",
+    if any(k in low for k in (
+            "protected", "widevine", "drm", "license", "content key",
+            "pssh")):
+        return {"message": "This title is protected and needs extra setup. "
+                          "Open Advanced mode to configure it, or try another link.",
                 "action": "none", "service_id": service_id or ""}
     return {"message": "Download failed. Press Retry; if it fails again, "
                       "Advanced mode shows the technical details.",

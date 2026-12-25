@@ -54,6 +54,7 @@ def main() -> int:
         "--hidden-import", "socks", "--hidden-import", "sockshandler",
         "--hidden-import", "fta.gui.simple", "--hidden-import", "fta.gui.dnd",
         "--collect-all", "requests", "--collect-all", "certifi",
+        "--collect-all", "pywidevine",
         str(ROOT / "fta_app.py"),
     ]
     rc = subprocess.call(cmd)

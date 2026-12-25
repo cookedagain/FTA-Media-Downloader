@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Protected streams**: restored the Widevine key layer. Protected titles
+  crack their content keys with a user-supplied `.wvd`/base64 device file,
+  cached or manual `KID:KEY` entries, learned/configured license endpoints, or
+  an opt-in third-party hosted CDM fallback when no device file is installed.
+  First-run setup installs `pywidevine` alongside the other runtime libraries.
+- **Simple mode polish**: simpler top bar (Paste, Audio only and Watch
+  clipboard stay in Advanced mode; Watch clipboard moves to compact Settings),
+  context-only Follow/Subscribe/Schedule strip, hidden-tab shortcuts ignored
+  in Simple mode, and compact Settings now preserves 2160p and separate-SRT
+  preferences. Refreshed README screenshots.
+
 ## 1.1.2 - 2026-12-24
 
 Security hardening and simpler launchers.
@@ -33,7 +46,11 @@ Security hardening and simpler launchers.
   when the target host changes; TLS verification stays on.
 - **TLS always on**: removed the insecure TLS environment opt-out completely
   from code, docs and tests.
-- Protected streams report a clear not-supported message.
+- **Protected streams**: Widevine key layer with a user-supplied device file
+  (`.wvd` or base64), cached and manual content keys, manifest protection
+  probing, learned/configured license endpoints and an opt-in hosted CDM
+  fallback (Tools > Set up device file, Tools > Content keys, and `fta cdm`,
+  `fta key`, `fta license` commands).
 
 ## 1.1.1 - 2026-12-24
 

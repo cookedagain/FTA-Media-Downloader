@@ -45,6 +45,7 @@ class ServiceSpec:
     engine: str = "auto"
     auth: str = "none"
     access: str = "open"
+    drm: str = ""
     priority: int = 50
     note: str = ""
     status: str = ""
@@ -75,7 +76,7 @@ class ServiceSpec:
             "id": self.id, "name": self.name, "regions": self.regions,
             "hosts": self.hosts, "home": self.home, "category": self.category,
             "resolver": self.resolver, "engine": self.engine, "auth": self.auth,
-            "access": self.access, "priority": self.priority,
+            "access": self.access, "drm": self.drm, "priority": self.priority,
             "note": self.note, "status": self.status, "checked_at": self.checked_at,
         }
 
@@ -131,6 +132,7 @@ def _load():
                     engine=row.get("engine", "auto"),
                     auth=row.get("auth", "none"),
                     access=row.get("access", "open"),
+                    drm=row.get("drm", ""),
                     priority=int(row.get("priority", 50)),
                     note=row.get("note", ""),
                     status=row.get("status", ""),
@@ -206,6 +208,12 @@ def by_region(region: str) -> list:
 def by_category(cat: str) -> list:
     _load()
     return [s for s in _specs if s.category == cat]
+
+
+def drm_services() -> list:
+    """Services whose streams are protected (handled by the key layer)."""
+    _load()
+    return [s for s in _specs if s.drm]
 
 
 def set_statuses(results: list):

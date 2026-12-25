@@ -16,6 +16,8 @@ docs/PLAN-*.md
 # local secrets and credentials (never commit)
 .env
 .env.*
+*.wvd
+*.b64
 *.pem
 *.key
 cookies.txt

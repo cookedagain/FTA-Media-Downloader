@@ -28,8 +28,19 @@ def main():
     assert app.simple_mode is True
     assert app.nb.index(app.nb.select()) == 0
     assert str(app.nb.tab(app.services_frame, "state")) == "hidden"
+    assert not app.adv_bar.winfo_manager()
+    assert not app.detect_btns.winfo_manager()
+    app._show_tab(3)  # hidden expert tab is ignored in simple mode
+    assert app.nb.index(app.nb.select()) == 0
     assert len(app.tile_btns) >= 8, app.tile_btns
     assert hasattr(app, "recent") and hasattr(app, "detect_lbl")
+    # pasting/typing a link reveals the contextual follow/subscribe/schedule strip
+    app.url_var.set("https://www.7plus.com.au/home-and-away?episode-id=HAAW39-702")
+    root.update()
+    assert app.detect_btns.winfo_manager() == "pack"
+    app._set_omni("")
+    root.update()
+    assert not app.detect_btns.winfo_manager()
     # services tab filled, queue empty, fetch adds an item
     n = len(app.svc_tree.get_children())
     assert n >= 120, n
@@ -39,6 +50,7 @@ def main():
         app.on_fetch()
         app._drain()
         root.update()
+        assert app.detect_btns.winfo_manager()
         deadline = __import__("time").time() + 5
         while not app._items and __import__("time").time() < deadline:
             app._drain()
@@ -97,6 +109,10 @@ def main():
     root.update()
     dialogs.relay_dialog(root)
     root.update()
+    dialogs.device_dialog(root)
+    root.update()
+    dialogs.keys_dialog(root)
+    root.update()
     # compact simple settings (default)
     dialogs.settings_dialog(root)
     root.update()
@@ -117,6 +133,7 @@ def main():
     assert "Advanced settings..." in texts, texts
     assert any("Quality" in x for x in labels), labels
     assert any("Include subtitles" in x for x in labels), labels
+    assert any("Watch clipboard" in x for x in labels), labels
     sdlg.destroy()
     # full settings dialog: scrollable body + a fixed footer with visible Save/Cancel
     dialogs.settings_dialog(root, simple=False)
@@ -240,10 +257,12 @@ def main():
     root.update()
     assert app.simple_mode is False
     assert str(app.nb.tab(app.services_frame, "state")) != "hidden"
+    assert app.adv_bar.winfo_manager() == "pack"
     app.toggle_mode()
     root.update()
     assert app.simple_mode is True
     assert str(app.nb.tab(app.services_frame, "state")) == "hidden"
+    assert not app.adv_bar.winfo_manager()
     # first-run wizard constructs cleanly without advancing into tool install
     dialogs.onboarding_dialog(root, start_step=0)
     root.update()

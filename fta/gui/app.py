@@ -235,6 +235,8 @@ class FtaApp:
 
     def _show_tab(self, idx):
         try:
+            if self.nb.tab(idx, "state") == "hidden":
+                return "break"
             self.nb.select(idx)
             if idx == self.nb.index(self._log_frame):
                 self._fill_log()
@@ -366,18 +368,23 @@ class FtaApp:
         self.url_entry.bind("<FocusIn>", self._on_omni_focus_in)
         self.url_entry.bind("<FocusOut>", self._on_omni_focus_out)
         self._show_omni_hint()
-        self.fetch_btn = ttk.Button(bar, text="Fetch", style="Accent.TButton",
+        self.fetch_btn = ttk.Button(bar, text="Download", style="Accent.TButton",
                                     command=self.on_fetch)
         self.fetch_btn.pack(side="left", padx=(8, 0))
-        ttk.Button(bar, text="Paste", command=self.on_paste).pack(side="left", padx=(6, 0))
+        # Advanced-only quick controls; simple mode keeps the top bar minimal.
+        self.adv_bar = ttk.Frame(bar)
+        self.adv_bar.pack(side="left", padx=(6, 0))
+        ttk.Button(self.adv_bar, text="Paste", command=self.on_paste).pack(side="left")
         self.audio_var = tk.BooleanVar(value=bool(config.settings().get("audio_only", False)))
-        self.audio_chk = ttk.Checkbutton(bar, text=self._audio_label(),
+        self.audio_chk = ttk.Checkbutton(self.adv_bar, text=self._audio_label(),
                                          variable=self.audio_var,
                                          command=self._toggle_audio)
         self.audio_chk.pack(side="left", padx=(8, 0))
         self.clip_var = tk.BooleanVar(value=bool(config.settings().get("watch_clipboard", True)))
-        ttk.Checkbutton(bar, text="Watch clipboard", variable=self.clip_var,
-                        command=self._toggle_clip).pack(side="left", padx=(6, 0))
+        self.clip_chk = ttk.Checkbutton(self.adv_bar, text="Watch clipboard",
+                                        variable=self.clip_var,
+                                        command=self._toggle_clip)
+        self.clip_chk.pack(side="left", padx=(6, 0))
         self.dest_lbl = ttk.Label(self.root, text="", style="Muted.TLabel", padding=(20, 0))
         self.dest_lbl.pack(fill="x")
         self._refresh_dest()
@@ -587,6 +594,7 @@ class FtaApp:
         self._fill_library()
         self._fill_log()
         self._update_detected("")
+        self.url_var.trace_add("write", lambda *_: self._update_detected(self._omni_raw()))
 
     def _build_home(self, hf):
         hero = ttk.Frame(hf)
@@ -615,15 +623,14 @@ class FtaApp:
         self.detect_lbl = ttk.Label(self.detect_frame, text="", style="Muted.TLabel",
                                     wraplength=900)
         self.detect_lbl.pack(anchor="w", fill="x")
-        detect_btns = ttk.Frame(self.detect_frame)
-        detect_btns.pack(anchor="w", pady=(4, 0))
-        self.follow_btn = ttk.Button(detect_btns, text="Follow this show",
+        self.detect_btns = ttk.Frame(self.detect_frame)
+        self.follow_btn = ttk.Button(self.detect_btns, text="Follow this show",
                                      command=self.on_follow)
         self.follow_btn.pack(side="left")
-        self.sub_btn = ttk.Button(detect_btns, text="Subscribe",
+        self.sub_btn = ttk.Button(self.detect_btns, text="Subscribe",
                                   command=self.on_subscribe)
         self.sub_btn.pack(side="left", padx=(6, 0))
-        self.sched_btn = ttk.Button(detect_btns, text="Schedule live",
+        self.sched_btn = ttk.Button(self.detect_btns, text="Schedule live",
                                     command=self.on_schedule)
         self.sched_btn.pack(side="left", padx=(6, 0))
 
@@ -720,17 +727,22 @@ class FtaApp:
 
     def _update_detected(self, url):
         url = (url or "").strip()
-        if url and self._looks_like_url(url):
-            svc = registry.match(url)
+        active = url if url and self._looks_like_url(url) else self._last_url
+        if active and self._looks_like_url(active):
+            svc = registry.match(active)
+            prefix = "Detected:" if url else "Last link:"
             if svc:
-                self.detect_lbl.configure(
-                    text="Detected: %s link. Follow, subscribe or schedule it here." % svc.name)
+                text = "%s %s link. Follow, subscribe or schedule it here." % (prefix, svc.name)
             else:
-                self.detect_lbl.configure(
-                    text="Link ready. Press Download, or follow/subscribe below.")
+                text = "%s ready. Press Download, or follow/subscribe below." % prefix
+            self.detect_lbl.configure(text=text)
+            if not self.detect_btns.winfo_manager():
+                self.detect_btns.pack(anchor="w", pady=(4, 0))
         else:
             self.detect_lbl.configure(
                 text="Paste a link above to follow a show, subscribe to a feed or schedule a live recording.")
+            if self.detect_btns.winfo_manager():
+                self.detect_btns.pack_forget()
 
     def _current_url(self) -> str:
         raw = self._omni()
@@ -860,6 +872,13 @@ class FtaApp:
                 self.nb.tab(frame, state="hidden" if simple_on else "normal")
             except Exception:
                 pass
+        try:
+            if simple_on:
+                self.adv_bar.pack_forget()
+            elif not self.adv_bar.winfo_manager():
+                self.adv_bar.pack(side="left", padx=(6, 0))
+        except Exception:
+            pass
         if simple_on:
             try:
                 cur = self.nb.select()
@@ -1110,6 +1129,8 @@ class FtaApp:
 
         def add_advanced_items(menu):
             menu.add_command(label="Import cookies for a service...", command=self.on_cookies)
+            menu.add_command(label="Set up device file...", command=self.on_device)
+            menu.add_command(label="Content keys...", command=self.on_keys)
             menu.add_command(label="Region relays / free relays...", command=self.on_relays)
             menu.add_command(label="Watchlists...", command=self.on_watchlists)
             menu.add_command(label="Subscriptions...", command=self.on_subscriptions)
@@ -1199,11 +1220,21 @@ class FtaApp:
     def on_about(self):
         from tkinter import messagebox
         n = len(registry.all_services())
+        st = "ready"
+        try:
+            from .. import keys
+            k = keys.status()
+            if k["ready"] and not k["device"] and (k.get("remote") or {}).get("enabled"):
+                st = "key layer ready (hosted CDM)"
+            else:
+                st = "key layer ready" if k["ready"] else "key layer waiting for a device file"
+        except Exception:
+            pass
         messagebox.showinfo(
             "About FTA",
-            "FTA - Media Downloader %s\n\n%s services across every region.\n"
+            "FTA - Media Downloader %s\n\n%s services across every region.\n%s\n"
             "Paste a link and press Enter.  F1 lists every keyboard shortcut."
-            % (VERSION, n),
+            % (VERSION, n, st),
             parent=self.root)
 
     def on_shortcuts(self):
@@ -1249,6 +1280,14 @@ class FtaApp:
     def on_cookies(self):
         from . import dialogs
         dialogs.cookie_dialog(self.root)
+
+    def on_device(self):
+        from . import dialogs
+        dialogs.device_dialog(self.root)
+
+    def on_keys(self):
+        from . import dialogs
+        dialogs.keys_dialog(self.root)
 
     def on_relays(self):
         from . import dialogs
@@ -1463,10 +1502,7 @@ class FtaApp:
             self.status_lbl.configure(text="clipboard is empty - copy a link first")
             return
         self._set_omni(text)
-        if any(self._looks_like_url(u) for u in text.splitlines()):
-            self.on_fetch()
-        else:
-            self.on_fetch()  # opens title search for text
+        self.on_fetch()
 
     def on_fetch(self):
         urls = []

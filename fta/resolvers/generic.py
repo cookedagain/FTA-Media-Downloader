@@ -26,6 +26,7 @@ MP4_RX = re.compile(r'https?://[^\s"\'<>\\]+?\.mp4(?:\?[^\s"\'<>\\]*)?')
 LDJSON_RX = re.compile(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', re.S | re.I)
 IFRAME_RX = re.compile(r'<iframe[^>]+src=["\']([^"\']+)["\']', re.I)
 VIDEO_SRC_RX = re.compile(r'<(?:video|source)\b[^>]+src=["\']([^"\']+)["\']', re.I)
+DRM_HINT_RX = re.compile(r'widevine|playready|contentprotection', re.I)
 
 # known embed players -> canonical watch/download page yt-dlp understands
 YT_EMBED_RX = re.compile(

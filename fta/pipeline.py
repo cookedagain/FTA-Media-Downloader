@@ -9,8 +9,9 @@ from pathlib import Path
 
 from . import VERSION
 
-from . import config, engines, registry
-from .model import (MediaPlan, ResolveError, DownloadError, DownloadCanceled)
+from . import config, keys, engines, registry
+from .model import (MediaPlan, ResolveError, DownloadError, DownloadCanceled,
+                    StreamVariant)
 from . import resolvers
 
 PLAYLIST_RX = re.compile(
@@ -150,7 +151,7 @@ def resolve(url: str, log=None, allow_generic=True) -> MediaPlan:
 
 
 def pick_variant(plan: MediaPlan, prefer="", log=None):
-    v = plan.best_stream(prefer=prefer)
+    v = plan.best_stream(prefer=prefer, allow_drm=True)
     if v is None:
         raise DownloadError("this plan has no downloadable stream")
     return v
@@ -195,6 +196,90 @@ def ytdlp_format_for(cap: int) -> str:
     if not cap:
         return ""
     return "bv*[height<=%d]+ba/b[height<=%d]/bv*+ba/b" % (cap, cap)
+
+
+def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
+    if not variant.drm:
+        return None
+    license = (plan.extra.get("license_url") or "")
+    headers = plan.extra.get("license_headers") or None
+    learned = False
+    if not license:
+        try:
+            from . import licenses
+            lic = licenses.for_plan(plan)
+            if lic:
+                license = lic["url"]
+                headers = dict(lic.get("headers") or {})
+                if plan.extra.get("license_headers"):
+                    headers.update(plan.extra["license_headers"])
+        except Exception:
+            lic = None
+    # Auto layer: a manifest that spells out its own protection (PSSH/KID/LaURL)
+    # works with the key layer even when no resolver or license map covers it.
+    if (not license or not variant.pssh) and variant.url:
+        try:
+            probe = keys.probe_protection(variant.url, headers=variant.headers or None,
+                                          log=log)
+        except Exception:
+            probe = {}
+        if probe:
+            if probe.get("license_url") and not license:
+                license = probe["license_url"]
+                learned = True
+            if probe.get("pssh") and not variant.pssh:
+                variant.pssh = probe["pssh"]
+            if probe.get("kid") and not variant.kid:
+                variant.kid = probe["kid"]
+            if probe.get("system") and not variant.drm:
+                variant.drm = probe["system"]
+    if learned and plan.service:
+        try:
+            from . import licenses
+            licenses.learn(plan.service, license)
+            log.info("license endpoint learned for %s (saved for next time)" % plan.service)
+        except Exception:
+            pass
+    if not variant.pssh and variant.kid:
+        variant.pssh = keys.pssh_from_kid(variant.kid)
+    # Bypass: keys already in the cache (added by hand or learned during an
+    # earlier download) decrypt the stream with no device file and no
+    # license exchange at all.
+    got_known = keys.known_keys(variant.pssh or "", variant.kid or "",
+                                plan.extra.get("content_id") or "")
+    if got_known:
+        log.info("known key(s) for this stream - license exchange skipped")
+        return keys.key_strings(got_known)
+    if not license:
+        raise DownloadError(
+            "this stream is protected and no license endpoint is known for this service. "
+            "Add one with Tools > License endpoints (or `fta license set <service> <url>`), "
+            "or add a content key with Tools > Content keys (or `fta key add KID:KEY`).")
+    cookie = plan.extra.get("cookie_file") or ""
+    if not cookie:
+        svc = registry.get(plan.service)
+        cookie = cookie_file_for(svc)
+    content_id = plan.extra.get("content_id") or ""
+    from . import keyserver
+    remote_ok = keyserver.enabled()
+    if keys.key_layer_ready() or not remote_ok:
+        try:
+            got = keys.fetch_keys(
+                variant.pssh, license, service=plan.service, headers=headers,
+                cookie_file=cookie or None, content_id=content_id,
+                kid=variant.kid, log=log)
+            return keys.key_strings(got)
+        except keys.KeyError_:
+            if not remote_ok:
+                raise
+            log.info("local device exchange failed - trying the hosted CDM service")
+    # No device file (or the local one failed): the hosted CDM does the same
+    # license exchange - FTA still talks to the service's own license endpoint.
+    got = keyserver.fetch_keys_remote(
+        variant.pssh, license, service=plan.service, headers=headers,
+        cookie_file=cookie or None, content_id=content_id,
+        kid=variant.kid, log=log)
+    return keys.key_strings(got)
 
 
 def _library_name(plan: MediaPlan, name, episode_naming: bool):
@@ -443,6 +528,13 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
                                            audio_codec=audio_codec, threads=threads,
                                            rate_limit_kbps=rate_limit_kbps,
                                            cancel_event=cancel_event)
+        elif v.drm:
+            keys = _ensure_keys(plan, v, log)
+            stem = engines.safe_stem(name or layout_base or plan.extra.get("download_name") or plan.title or "video")
+            out = engines.nm3u8dl_download(v.url, outdir, stem, headers=v.headers or None,
+                                           keys=keys, progress=progress, log=log, proxy=proxy,
+                                           cancel_event=cancel_event)
+            files = [out]
         elif v.kind in ("hls", "dash"):
             n = _default_file_name()
             if engines.find_tool("N_m3u8DL-RE"):
@@ -585,11 +677,11 @@ def write_sidecar(plan: MediaPlan, result: dict, outdir=None) -> list:
         "notes": plan.notes,
         "tvmaze": plan.extra.get("tvmaze") or None,
         "files": entries,
-        "streams": [{"url": s.url, "kind": s.kind, "quality": s.quality,
+        "streams": [{"url": s.url, "kind": s.kind, "quality": s.quality, "drm": s.drm,
                      "source": s.source, "note": s.note}
                     for s in plan.streams[:12]],
         "extra": {k: v for k, v in plan.extra.items()
-                  if k in ("archive_id", "archive_files", "feed")},
+                  if k in ("archive_id", "archive_files", "feed", "license_url", "content_id")},
     }
     if result.get("capture"):
         doc["capture"] = result["capture"]

@@ -13,9 +13,12 @@ Everything is written under the FTA folder (or `FTA_HOME`):
   that service until the cookies expire. They are never uploaded, never
   bundled, and never sent through a free public relay (FTA strips cookies and
   auth headers when a free relay is selected).
+- `config/cdm/` - the user-supplied device file (`.wvd` or decoded from
+  `device.b64`), plus `FTA_CDM` / `FTA_CDM_B64` if you set them
 - `config/relays.json`, `config/relay_routes.json` - relay profiles you added
-- `data/history.jsonl`, `data/free_relays.json` - history and cached free-relay
-  checks
+- `config/licenses.json` - license endpoints you added
+- `data/history.jsonl`, `data/keys.json`, `data/free_relays.json` - history,
+  cached content keys and cached free-relay checks
 - `logs/fta.log` - plain text log (URLs you opened, no cookie values)
 
 ## Browser cookie import
@@ -43,6 +46,14 @@ headers) through them. Relays you add yourself and `FTA_PROXY` are treated as
 trusted, user-configured routes. For anything you rely on, use your own relay
 (`tools/relay_server.py` on a server you control).
 
+## Hosted CDM service
+
+If you do not supply your own device file (`.wvd` / `device.b64`), Settings
+offers a third-party hosted CDM service, **off by default**. With it enabled, license challenges are
+sent to that third-party endpoint; your cookies still stay on your machine and
+are used directly against the streaming service. Disable it to keep everything
+local, and add your own device file when you can.
+
 ## First-run downloads and updates
 
 - All first-run tool downloads (`yt-dlp`, `ffmpeg`, `N_m3u8DL-RE`, portable
@@ -68,4 +79,5 @@ tokens, proxy credentials and Windows usernames are replaced with `***`.
 
 ## Reporting
 
-Open an issue with reproduction steps (no cookie values or personal paths).
+Open an issue at <https://github.com/cookedagain/FTA-Media-Downloader/issues>
+with reproduction steps (no cookie values, no device files, no keys).

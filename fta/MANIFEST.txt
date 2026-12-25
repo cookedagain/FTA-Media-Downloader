@@ -20,7 +20,10 @@ gui/dnd.py
 gui/simple.py
 gui/theme.py
 health.py
+keys.py
+keyserver.py
 library.py
+licenses.py
 metadata.py
 model.py
 net.py
@@ -44,4 +47,5 @@ subscriptions.py
 updater.py
 versioning.py
 watch.py
+data/licenses.json
 data/services.json

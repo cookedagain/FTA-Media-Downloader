@@ -12,6 +12,7 @@ Commands:
   dvr ...                    scheduled live recordings
   archive ...                Internet Archive search and Wayback lookups
   cookies ...                per-service browser session cookies
+  cdm | license | key ...    key layer, license endpoints and saved keys
   relay ...                  region relays and routing
   backup | restore | log     settings backup, restore and log export
   update | doctor            engine updates, release check and diagnostics
@@ -113,7 +114,7 @@ def _add_download_opts(p):
 
 def cmd_completion(args):
     commands = ("probe get batch services find verify repair organize dupes sub watch "
-                "dvr archive cookies relay backup restore log "
+                "dvr archive cookies cdm license key relay backup restore log "
                 "update doctor completion")
     shell = args.shell
     if shell == "bash":
@@ -442,6 +443,136 @@ def cmd_cookies(args):
             res["written"], res.get("service"), args.service, res["path"]))
         return 0
     print("usage: fta cookies list|import|remove|check|from-browser")
+    return 1
+
+
+def cmd_cdm(args):
+    from . import keys
+    action = args.action or "status"
+    if action == "status":
+        st = keys.status()
+        print("device file:", st["device"] or "not set (put a .wvd in config/cdm/ or run: fta cdm set FILE)")
+        print("key library:", "ready" if st["library"] else "missing")
+        remote = st.get("remote") or {}
+        print("hosted CDM:", "on (%s)" % remote.get("url", "")
+              if remote.get("enabled") else "off (fta cdm remote on)")
+        print("cached titles:", st["cached_titles"])
+        print("ready:", "yes" if st["ready"] else "no")
+        return 0 if st["ready"] else 1
+    if action == "set":
+        val = (args.service or "").strip()
+        if not val:
+            print("usage: fta cdm set <file.wvd | base64-text | @base64-file>")
+            return 2
+        from pathlib import Path
+        if val.startswith("@"):
+            p = Path(val[1:])
+            text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+            ok, msg = keys.install_device_base64(text) if text else (False, "couldn't read " + val[1:])
+        elif Path(val).is_file():
+            ok, msg = keys.install_device(val)
+        else:
+            ok, msg = keys.install_device_base64(val)
+        print(msg)
+        return 0 if ok else 1
+    if action == "remote":
+        val = (args.service or "").strip().lower()
+        if val in ("on", "off"):
+            from . import config
+            config.save_settings({"remote_cdm": val == "on"})
+            print("hosted CDM service:", "on" if val == "on" else "off")
+            return 0
+        if val.startswith("http"):
+            from . import config
+            config.save_settings({"key_service_url": val.rstrip("/")})
+            print("hosted CDM service URL:", val.rstrip("/"))
+            return 0
+        print("usage: fta cdm remote on|off|https://service-url")
+        return 1
+    print("usage: fta cdm status|set FILE|remote on|off|URL")
+    return 1
+
+
+def cmd_license(args):
+    from . import licenses
+    action = args.action or "list"
+    if action == "list":
+        rows = licenses.load_map()
+        if not rows:
+            print("no license endpoints saved (add: fta license set SERVICE URL)")
+        for sid, row in sorted(rows.items()):
+            print("%-16s %s" % (sid, (row or {}).get("url", "")))
+        return 0
+    if action == "set":
+        if not args.service or not args.region:
+            print("usage: fta license set SERVICE URL [--header K=V]...")
+            return 2
+        headers = {}
+        for h in args.header or []:
+            if "=" in h:
+                k, v = h.split("=", 1)
+                headers[k.strip()] = v.strip()
+        licenses.set_entry(args.service, args.region, headers)
+        print("license endpoint saved for", args.service)
+        return 0
+    if action == "remove":
+        print("removed" if licenses.remove_user(args.service or "") else "no user entry for " + str(args.service))
+        return 0
+    print("usage: fta license list|set|remove")
+    return 1
+
+
+def cmd_key(args):
+    from . import keys
+    action = args.action or "list"
+    if action == "list":
+        rows = keys.list_manual_keys()
+        if not rows:
+            print("no saved keys (add one: fta key add KID:KEY)")
+        for r in rows:
+            print("%s  %s" % (r["kid"], r["key"]))
+        return 0
+    if action == "add":
+        if not args.kid_key:
+            print("usage: fta key add KID:KEY")
+            return 2
+        ok, msg = keys.add_manual_key(args.kid_key)
+        print(msg)
+        return 0 if ok else 1
+    if action == "remove":
+        if not args.kid_key:
+            print("usage: fta key remove KID")
+            return 2
+        print("removed" if keys.remove_manual_key(args.kid_key)
+              else "no saved key for " + str(args.kid_key))
+        return 0
+    if action == "fetch":
+        if not args.kid_key:
+            print("usage: fta key fetch <pssh | manifest-url> [license-url]")
+            return 2
+        from . import keyserver
+        target = args.kid_key
+        lic = (args.extra or "").strip()
+        pssh = target
+        if target.startswith("http"):
+            probe = keys.probe_protection(target)
+            pssh = probe.get("pssh") or ""
+            if not lic:
+                lic = probe.get("license_url") or ""
+            if not pssh and probe.get("kid"):
+                pssh = keys.pssh_from_kid(probe["kid"])
+        if not pssh:
+            print("no PSSH/key id found in", target[:80])
+            return 1
+        try:
+            got = keyserver.fetch_keys_remote(pssh, lic)
+        except Exception as ex:
+            print("key fetch failed:", ex)
+            return 1
+        for k in got:
+            print(k["kid"], k["key"])
+        return 0
+    print("usage: fta key list | add KID:KEY | remove KID | fetch <pssh|url> [license-url]")
     return 1
 
 
@@ -933,7 +1064,7 @@ def cmd_find(args):
 
 def cmd_doctor(args):
     import platform
-    from . import cookies, relay, freeproxy, engines
+    from . import cookies, keys, licenses, relay, freeproxy, engines
     print("FTA %s | Python %s | %s" % (VERSION, platform.python_version(), platform.system()))
     print("home:", config.install_dir())
     import importlib
@@ -954,19 +1085,29 @@ def cmd_doctor(args):
             sys.path.insert(0, str(libs_dir))
     except Exception:
         pass
-    for mod in ("requests", "socks"):
+    for mod in ("requests", "socks", "pywidevine"):
         try:
             importlib.import_module(mod)
             libs.append("%s=ok" % mod)
         except Exception:
             libs.append("%s=missing" % mod)
     print("libraries:", ", ".join(libs))
+    try:
+        kst = keys.status()
+        print("key layer:", "ready" if kst["ready"] else "waiting for a device file",
+              "| device:", kst["device"] or "not set")
+    except Exception as ex:
+        print("key layer: error (%s)" % ex)
+    from . import registry as _reg
+    drm_count = len(_reg.drm_services())
+    print("key layer coverage: %d of %d services declare protected streams"
+          % (drm_count, len(_reg.all_services())))
     cfg = config.settings()
     print("relays: user=%d free_pools=%s use_free_relays=%s" % (
         len(relay.load_relays()), ",".join(sorted(freeproxy.load_cache().keys())) or "none",
         cfg.get("use_free_relays", False)))
     print("cookies:", len(cookies.status()), "service session(s)")
-    print("protected streams: not supported in this build")
+    print("license endpoints:", len(licenses.load_map()))
     return 0
 
 
@@ -1037,6 +1178,19 @@ def _main(argv=None):
     c.add_argument("--browser", default="",
                    choices=["", "firefox", "waterfox", "librewolf", "palemoon",
                             "chrome", "edge", "brave", "opera", "vivaldi", "chromium"])
+    d = sub.add_parser("cdm")
+    d.add_argument("action", nargs="?", default="status", choices=["status", "set", "remote"])
+    d.add_argument("service", nargs="?", default="")
+    lic = sub.add_parser("license")
+    lic.add_argument("action", choices=["list", "set", "remove"])
+    lic.add_argument("service", nargs="?", default="")
+    lic.add_argument("region", nargs="?", default="")
+    lic.add_argument("--header", action="append", default=[])
+    kk = sub.add_parser("key",
+                        help="saved content keys (decrypt without a license call)")
+    kk.add_argument("action", nargs="?", default="list", choices=["list", "add", "remove", "fetch"])
+    kk.add_argument("kid_key", nargs="?", default="")
+    kk.add_argument("extra", nargs="?", default="")
     sub.add_parser("doctor")
     u = sub.add_parser("update")
     u.add_argument("--force", action="store_true",
@@ -1127,6 +1281,12 @@ def _main(argv=None):
         return cmd_relay(a)
     if a.cmd == "cookies":
         return cmd_cookies(a)
+    if a.cmd == "cdm":
+        return cmd_cdm(a)
+    if a.cmd == "license":
+        return cmd_license(a)
+    if a.cmd == "key":
+        return cmd_key(a)
     if a.cmd == "watch":
         return cmd_watch(a)
     if a.cmd == "doctor":

@@ -1,8 +1,8 @@
 """Settings state backup/restore.
 
-Only safe configuration/data files are included - never cookies or free-relay
-caches. Existing files are preserved as <name>.pre-restore before being
-overwritten.
+Only safe configuration/data files are included - never cookies, CDM device
+files, cached keys or free-relay caches. Existing files are preserved as
+<name>.pre-restore before being overwritten.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ SAFE_CONFIG = (
     "recordings.json",
     "relays.json",
     "relay_routes.json",
+    "licenses.json",
 )
 SAFE_DATA = (
     "history.jsonl",

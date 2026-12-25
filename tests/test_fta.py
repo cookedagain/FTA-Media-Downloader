@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from fta import config, engines, pipeline, registry  # noqa: E402
+from fta import config, keys as drm, engines, pipeline, registry  # noqa: E402
 from fta.model import MediaPlan, StreamVariant, ResolveError  # noqa: E402
 from fta.queue import DownloadQueue  # noqa: E402
 from fta.resolvers import generic, previews  # noqa: E402
@@ -46,11 +46,11 @@ class BootstrapTests(unittest.TestCase):
     def test_check_libs_reports_runtime_modules(self):
         from fta import bootstrap
         st = bootstrap.check_libs()
-        self.assertEqual(set(st.keys()), {"requests", "socks", "Crypto"})
+        self.assertEqual(set(st.keys()), {"requests", "socks", "Crypto", "pywidevine"})
 
     def test_ensure_libs_installs_only_when_missing(self):
         from fta import bootstrap
-        with mock.patch.object(bootstrap, "check_libs", return_value={"requests": True, "socks": True, "Crypto": True}), \
+        with mock.patch.object(bootstrap, "check_libs", return_value={"requests": True, "socks": True, "Crypto": True, "pywidevine": True}), \
                 mock.patch.object(bootstrap, "install_libs") as il:
             self.assertTrue(bootstrap.ensure_libs(quiet=True))
             il.assert_not_called()
@@ -141,6 +141,13 @@ class RegistryTests(unittest.TestCase):
                 self.assertNotIn("/", h, s.id)
                 self.assertNotIn(" ", h, s.id)
 
+
+    def test_drm_services_flagged(self):
+        flagged = registry.drm_services()
+        self.assertGreaterEqual(len(flagged), 40)
+        self.assertEqual(registry.get("netflix").drm, "widevine")
+        self.assertEqual(registry.get("9now").drm, "widevine")
+        self.assertEqual(registry.get("youtube").drm, "")
 
     def test_registry_services_added(self):
         # the last registry gaps vs the commercial all-in-one module lists
@@ -255,6 +262,14 @@ class RegistryTests(unittest.TestCase):
 
 class ModelTests(unittest.TestCase):
 
+    def test_best_stream_prefers_clear(self):
+        p = MediaPlan(streams=[
+            StreamVariant("https://x/a.m3u8", kind="hls", drm="widevine"),
+            StreamVariant("https://x/b.mp4", kind="mp4"),
+        ])
+        self.assertEqual(p.best_stream(allow_drm=False).url, "https://x/b.mp4")
+        self.assertEqual(p.best_stream(allow_drm=True).url, "https://x/a.m3u8")
+
     def test_roundtrip(self):
         p = MediaPlan(title="T", streams=[StreamVariant("u", kind="hls")])
         q = MediaPlan.from_dict(p.to_dict())
@@ -321,6 +336,7 @@ class PreviewTests(TempHome):
         self.assertEqual(plan.title, "Stranger Things")
         self.assertEqual(plan.streams[0].url, "https://cdn/x.mp4?a=1&b=2")
         self.assertEqual(plan.streams[0].kind, "mp4")
+        self.assertFalse(plan.streams[0].drm)
         self.assertIn("Netflix account", plan.notes)
 
     def test_netflix_no_preview(self):
@@ -556,6 +572,163 @@ class GenericResolverTests(TempHome):
                 generic.resolve_generic("https://example.com/watch/4")
 
 
+
+
+class DrmTests(TempHome):
+    MPD = ('<MPD><ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed">'
+           '<cenc:pssh>AAAA</cenc:pssh></ContentProtection>'
+           '<ContentProtection default_KID="00112233-4455-6677-8899-aabbccddeeff"/></MPD>')
+
+    def test_parse_mpd(self):
+        r = drm.parse_mpd_protection(self.MPD)
+        self.assertEqual(r["pssh"], "AAAA")
+        self.assertEqual(r["kid"], "00112233445566778899aabbccddeeff")
+        self.assertEqual(r["system"], "widevine")
+
+    def test_parse_hls(self):
+        r = drm.parse_hls_protection('#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://abc"')
+        self.assertEqual(r["kid"], "abc")
+
+    def test_key_cache(self):
+        keys = [{"kid": "aa", "key": "bb", "type": "CONTENT"}]
+        drm.put_cached_keys(keys, pssh="P1", service="svc")
+        self.assertEqual(drm.cached_keys("P1")["keys"], keys)
+        self.assertEqual(drm.cached_keys("P2"), [])
+
+    def test_fetch_keys_without_device(self):
+        with self.assertRaises(drm.KeyError_):
+            drm.fetch_keys("P1", "https://lic/x", log=None)
+
+    def test_key_layer_unavailable_message_is_neutral(self):
+        self.assertIn("device file", drm.KEY_LAYER_UNAVAILABLE)
+        self.assertNotIn("DRM", drm.KEY_LAYER_UNAVAILABLE.upper())
+
+    def test_key_strings(self):
+        self.assertEqual(drm.key_strings([{"kid": "aa", "key": "bb"}]), ["aa:bb"])
+        self.assertEqual(drm.key_strings([{"kid": "", "key": "bb"}]), ["bb"])
+
+    def test_manual_key_add_list_remove(self):
+        ok, _msg = drm.add_manual_key(
+            "11223344-5566-7788-99AA-bbccddeeff00:a1b2c3d4e5f60718293a4b5c6d7e8f90")
+        self.assertTrue(ok)
+        rows = drm.list_manual_keys()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kid"], "112233445566778899aabbccddeeff00")
+        self.assertEqual(rows[0]["key"], "a1b2c3d4e5f60718293a4b5c6d7e8f90")
+        # urn:uuid: and = separators are accepted too
+        self.assertTrue(drm.add_manual_key(
+            "urn:uuid:11223344-5566-7788-99aa-bbccddeeff00="
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90")[0])
+        self.assertFalse(drm.add_manual_key("nope")[0])
+        self.assertFalse(drm.add_manual_key("kid:zzzz")[0])
+        self.assertTrue(drm.remove_manual_key("11223344-5566-7788-99AA-bbccddeeff00"))
+        self.assertFalse(drm.list_manual_keys())
+        self.assertFalse(drm.remove_manual_key("deadbeef" * 4))
+
+    def test_known_keys_by_kid_then_pssh(self):
+        drm.put_cached_keys([{"kid": "aa", "key": "bb", "type": "CONTENT"}],
+                            kid="aabb", service="manual")
+        drm.put_cached_keys([{"kid": "cc", "key": "dd", "type": "CONTENT"}],
+                            pssh="PSSH1", service="svc")
+        self.assertEqual(drm.known_keys(kid="aabb")[0]["key"], "bb")
+        self.assertEqual(drm.known_keys(kid="AA-BB")[0]["key"], "bb")
+        self.assertEqual(drm.known_keys(pssh="PSSH1")[0]["key"], "dd")
+        # kid wins over pssh when both match different entries
+        self.assertEqual(drm.known_keys(pssh="PSSH1", kid="aabb")[0]["key"], "bb")
+        self.assertFalse(drm.known_keys(pssh="other", kid="other", content_id="other"))
+
+    def test_remote_cdm_exchange(self):
+        import base64 as b64
+        import json as _json
+        from fta import keyserver
+        chal = b"CHALLENGE-BYTES"
+        gen = _json.dumps({"id": "S1",
+                           "request": b64.b64encode(chal).decode()}).encode()
+        ext = _json.dumps({"keys": [
+            {"type": "SIGNING", "kid": "00", "key": "aa"},
+            {"type": "CONTENT", "kid": "AABB-CCDD", "key": "cc"}]}).encode()
+
+        def fake(url, headers=None, timeout=0, data=None, method="GET",
+                 cookie_file=None):
+            if url.endswith("/v1/generate"):
+                return url, 200, gen
+            if url.endswith("/v1/extract"):
+                body = _json.loads(data.decode())
+                self.assertEqual(body["id"], "S1")
+                self.assertEqual(body["response"],
+                                 b64.b64encode(b"LICBYTES").decode())
+                return url, 200, ext
+            # the license POST itself carries the decoded challenge
+            self.assertEqual(data, chal)
+            self.assertEqual(method, "POST")
+            return url, 200, b"LICBYTES"
+
+        with mock.patch("fta.net.request_bytes", side_effect=fake):
+            got = keyserver.fetch_keys_remote("PSSH", "https://lic/x",
+                                              service="svc", log=None)
+        self.assertEqual(got, [{"kid": "aabbccdd", "key": "cc", "type": "CONTENT"}])
+        # cached like any other key source
+        self.assertEqual(drm.cached_keys("PSSH")["keys"], got)
+        # hosted service answers non-200 -> clean error
+        with mock.patch("fta.net.request_bytes", return_value=("u", 503, b"")):
+            with self.assertRaises(drm.KeyError_):
+                keyserver.fetch_keys_remote("PSSH2", "https://lic/x", log=None)
+
+    def test_keyserver_settings(self):
+        from fta import keyserver
+        self.assertFalse(keyserver.enabled())
+        self.assertEqual(keyserver.service_url(), keyserver.DEFAULT_URL)
+        config.save_settings({"remote_cdm": True, "key_service_url": "https://x.example/"})
+        self.assertTrue(keyserver.enabled())
+        self.assertEqual(keyserver.service_url(), "https://x.example")
+        config.save_settings({"remote_cdm": False})
+
+    def test_cli_key_add_list_remove(self):
+        from fta import cli as fcli
+        import contextlib
+        import io as _io
+        kid = "112233445566778899aabbccddeeff00"
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["key", "add", kid + ":" + "ab" * 16])
+        self.assertEqual(rc, 0)
+        self.assertIn("key saved", buf.getvalue())
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["key", "list"])
+        self.assertEqual(rc, 0)
+        self.assertIn(kid, buf.getvalue())
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["key", "remove", kid])
+        self.assertEqual(rc, 0)
+        self.assertIn("removed", buf.getvalue())
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["key", "add", "not-a-key"])
+        self.assertEqual(rc, 1)
+
+    def test_fetch_keys_with_fake_cdm(self):
+        class K:
+            kid = bytes.fromhex("00112233")
+            key = bytes.fromhex("aabbccdd")
+            type = "CONTENT"
+        class FakeCdm:
+            common_privacy_cert = "CERT"
+            def open(self): return "S1"
+            def set_service_certificate(self, *a): pass
+            def generate_challenge(self, sid, pssh): return b"CHAL"
+            def parse_license(self, sid, body): return [K()]
+            def close(self, sid): pass
+        drm.put_cached_keys([], pssh="")
+        with mock.patch.object(drm, "_load_cdm", return_value=FakeCdm()):
+            with mock.patch("fta.net.request_bytes", return_value=("u", 200, b"LIC")) as rb:
+                keys = drm.fetch_keys("UFBZU1NI", "https://lic/x", service="svc", log=None)
+        self.assertEqual(keys[0]["key"], "aabbccdd")
+        self.assertEqual(rb.call_args.kwargs["data"], b"CHAL")
+        # cached now
+        with mock.patch("fta.net.request_bytes", side_effect=AssertionError("should not call")):
+            self.assertEqual(drm.fetch_keys("UFBZU1NI", "https://lic/x")[0]["key"], "aabbccdd")
 
 
 class PipelineTests(TempHome):
@@ -1157,23 +1330,28 @@ class AustraliaTests(TempHome):
 
 
 class NewZealandTests(TempHome):
-    def test_threenow_protected_stream_refused(self):
+    def test_threenow_episode_resolves_protected_dash(self):
         from fta.resolvers import nz
         import json as _json
         cat = _json.dumps({"name": "Listed Britain", "seasons": [{"seasonNumber": 1, "episodes": [
             {"videoId": "mac_11966262", "episode": 1, "name": "Episode 1",
              "externalMediaId": "6407562520112"}]}]})
         play = _json.dumps({"sources": [
+            {"src": "https://manifest.prod.boltdns.net/x/fairplay/master.m3u8",
+             "type": "application/x-mpegURL", "key_systems": {"com.apple.fps.1_0": {}}},
             {"src": "https://manifest.prod.boltdns.net/x/bccenc/manifest.mpd",
              "type": "application/dash+xml",
-             "key_systems": {"com.example.protected": {}}}]})
+             "key_systems": {"com.widevine.alpha": {"license_url": "https://lic/x"}}}]})
         pages = {"now-api.fullscreen.nz/v5/shows/mac_sh_183687": cat,
                  "www.threenow.co.nz": '<script>window.__policy="BCpkADawqTESTPOLICYKEY012345678901234567890";</script>',
                  "edge.api.brightcove.com": play}
         with MockNet(pages):
-            with self.assertRaises(ResolveError) as cm:
-                nz.threenow("https://www.threenow.co.nz/shows/listed/episode-1/mac_sh_183687/mac_11966262")
-        self.assertIn("not supported", str(cm.exception).lower())
+            plan = nz.threenow("https://www.threenow.co.nz/shows/listed/episode-1/mac_sh_183687/mac_11966262")
+        self.assertEqual(plan.service, "threenow")
+        self.assertEqual(plan.streams[0].kind, "dash")
+        self.assertEqual(plan.streams[0].drm, "widevine")
+        self.assertEqual(plan.extra["license_url"], "https://lic/x")
+        self.assertIn("S01E01", plan.title)
 
     def test_threenow_show_expands(self):
         from fta.resolvers import nz
@@ -1575,6 +1753,214 @@ class CookieTests(TempHome):
 
 
 
+class LicenseTests(TempHome):
+    def test_set_load_remove(self):
+        from fta import licenses
+        licenses.set_entry("svc-a", "https://lic.example/{content_id}", {"X-Key": "1"}, note="n")
+        m = licenses.load_map()
+        self.assertEqual(m["svc-a"]["url"], "https://lic.example/{content_id}")
+        self.assertTrue(licenses.remove_user("svc-a"))
+        self.assertNotIn("svc-a", licenses.load_map())
+
+    def test_for_plan_substitutes_content_id(self):
+        from fta import licenses
+        licenses.set_entry("svc-a", "https://lic.example/{content_id}?t=1", {"X-Key": "1"})
+        plan = MediaPlan(service="svc-a", title="T",
+                         streams=[StreamVariant("https://x", kind="dash", drm="widevine")],
+                         extra={"content_id": "ABC123"})
+        lic = licenses.for_plan(plan)
+        self.assertEqual(lic["url"], "https://lic.example/ABC123?t=1")
+        self.assertEqual(lic["headers"], {"X-Key": "1"})
+        self.assertIsNone(licenses.for_plan(MediaPlan(service="", extra={})))
+
+    def test_pipeline_ensure_keys_uses_license_map(self):
+        from fta import keyserver, licenses, keys as keymod
+        licenses.set_entry("svc-a", "https://lic.example/{content_id}", {"X-Key": "1"})
+        plan = MediaPlan(service="svc-a", title="T", streams=[], extra={"content_id": "CID"})
+        v = StreamVariant("https://x/m.mpd", kind="dash", drm="widevine")
+        with mock.patch.object(keyserver, "enabled", return_value=False), \
+                mock.patch.object(keymod, "probe_protection", return_value={}), \
+                mock.patch.object(keymod, "fetch_keys",
+                                  return_value=[{"kid": "aa", "key": "bb", "type": "CONTENT"}]) as fk:
+            out = pipeline._ensure_keys(plan, v, mock.Mock())
+        self.assertEqual(out, ["aa:bb"])
+        args, kwargs = fk.call_args
+        self.assertEqual(args[1], "https://lic.example/CID")
+        self.assertEqual(kwargs["headers"], {"X-Key": "1"})
+
+    def test_pipeline_ensure_keys_no_endpoint_message(self):
+        from fta.model import DownloadError
+        from fta import keys as keymod
+        plan = MediaPlan(service="unknown-svc", title="T", streams=[], extra={})
+        v = StreamVariant("https://x/m.mpd", kind="dash", drm="widevine")
+        with mock.patch.object(keymod, "probe_protection", return_value={}):
+            with self.assertRaises(DownloadError) as cm:
+                pipeline._ensure_keys(plan, v, mock.Mock())
+        self.assertIn("license set", str(cm.exception))
+        self.assertIn("key add", str(cm.exception))
+
+    def test_pipeline_ensure_keys_bypasses_license_with_known_key(self):
+        from fta import keys as keymod
+        kid = "00112233445566778899aabbccddeeff"
+        plan = MediaPlan(service="unknown-svc", title="T", streams=[], extra={})
+        v = StreamVariant("https://x/m.mpd", kind="dash", drm="widevine", kid=kid)
+        keymod.put_cached_keys(
+            [{"kid": kid, "key": "ab" * 16, "type": "CONTENT"}],
+            kid=kid, service="manual")
+        with mock.patch.object(keymod, "probe_protection", return_value={}):
+            out = pipeline._ensure_keys(plan, v, mock.Mock())
+        self.assertEqual(out, ["%s:%s" % (kid, "ab" * 16)])
+
+    def test_pipeline_ensure_keys_remote_cdm_when_no_device(self):
+        from fta import keyserver, licenses, keys as keymod
+        licenses.set_entry("svc-remote", "https://lic.example/{content_id}", {})
+        plan = MediaPlan(service="svc-remote", title="T", streams=[],
+                         extra={"content_id": "CID"})
+        v = StreamVariant("https://x/m.mpd", kind="dash", drm="widevine")
+        with mock.patch.object(keyserver, "enabled", return_value=True), \
+                mock.patch.object(keymod, "key_layer_ready", return_value=False), \
+                mock.patch.object(keymod, "probe_protection", return_value={}), \
+                mock.patch.object(keyserver, "fetch_keys_remote",
+                                  return_value=[{"kid": "aa", "key": "bb",
+                                                 "type": "CONTENT"}]) as fr:
+            out = pipeline._ensure_keys(plan, v, mock.Mock())
+        self.assertEqual(out, ["aa:bb"])
+        self.assertEqual(fr.call_args.kwargs["content_id"], "CID")
+
+    def test_pipeline_ensure_keys_prefers_local_device(self):
+        from fta import keyserver, licenses, keys as keymod
+        licenses.set_entry("svc-local", "https://lic.example/x", {})
+        plan = MediaPlan(service="svc-local", title="T", streams=[], extra={})
+        v = StreamVariant("https://x/m.mpd", kind="dash", drm="widevine")
+        with mock.patch.object(keyserver, "enabled", return_value=True), \
+                mock.patch.object(keymod, "key_layer_ready", return_value=True), \
+                mock.patch.object(keymod, "probe_protection", return_value={}), \
+                mock.patch.object(keymod, "fetch_keys",
+                                  return_value=[{"kid": "aa", "key": "bb",
+                                                 "type": "CONTENT"}]):
+            out = pipeline._ensure_keys(plan, v, mock.Mock())
+        self.assertEqual(out, ["aa:bb"])
+
+    def test_pipeline_ensure_keys_falls_back_to_remote(self):
+        from fta import keyserver, licenses, keys as keymod
+        from fta.model import KeyError_ as KeyErr
+        licenses.set_entry("svc-fallback", "https://lic.example/x", {})
+        plan = MediaPlan(service="svc-fallback", title="T", streams=[], extra={})
+        v = StreamVariant("https://x/m.mpd", kind="dash", drm="widevine")
+        with mock.patch.object(keyserver, "enabled", return_value=True), \
+                mock.patch.object(keymod, "key_layer_ready", return_value=True), \
+                mock.patch.object(keymod, "probe_protection", return_value={}), \
+                mock.patch.object(keymod, "fetch_keys",
+                                  side_effect=KeyErr("device broke")), \
+                mock.patch.object(keyserver, "fetch_keys_remote",
+                                  return_value=[{"kid": "cc", "key": "dd",
+                                                 "type": "CONTENT"}]) as fr:
+            out = pipeline._ensure_keys(plan, v, mock.Mock())
+        self.assertEqual(out, ["cc:dd"])
+        self.assertTrue(fr.called)
+
+    def test_pipeline_ensure_keys_no_device_no_remote_raises(self):
+        from fta import keyserver, licenses, keys as keymod
+        licenses.set_entry("svc-noremote", "https://lic.example/x", {})
+        plan = MediaPlan(service="svc-noremote", title="T", streams=[], extra={})
+        v = StreamVariant("https://x/m.mpd", kind="dash", drm="widevine")
+        with mock.patch.object(keyserver, "enabled", return_value=False), \
+                mock.patch.object(keymod, "key_layer_ready", return_value=False), \
+                mock.patch.object(keymod, "probe_protection", return_value={}):
+            with self.assertRaises(Exception):
+                pipeline._ensure_keys(plan, v, mock.Mock())
+
+    def test_pssh_from_kid_builds_widevine_box(self):
+        import base64
+        kid = "11223344556677889900aabbccddeeff"
+        pssh = drm.pssh_from_kid(kid)
+        raw = base64.b64decode(pssh)
+        self.assertIn(b"pssh", raw[:8])
+        self.assertIn(bytes.fromhex("edef8ba979d64acea3c827dcd51d21ed"), raw)
+        self.assertIn(bytes.fromhex(kid), raw)
+        # dashed / urn forms work too
+        self.assertEqual(drm.pssh_from_kid("11223344-5566-7788-9900-aabbccddeeff"), pssh)
+        self.assertEqual(drm.pssh_from_kid("urn:uuid:" + kid), pssh)
+        self.assertEqual(drm.pssh_from_kid(""), "")
+
+    def test_parse_mpd_protection_finds_laurl(self):
+        mpd = ('<MPD><Period><AdaptationSet>'
+               '<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" '
+               'cenc:default_KID="01020304-0506-4708-890a-bc0d0e0f1011"/>'
+               '<cenc:pssh>AAAAWBhwFw==</cenc:pssh>'
+               '<LaURL>https://lic.example/widevine</LaURL>'
+               '</ContentProtection></AdaptationSet></Period></MPD>')
+        out = drm.parse_mpd_protection(mpd)
+        self.assertEqual(out["pssh"], "AAAAWBhwFw==")
+        self.assertEqual(out["kid"], "0102030405064708890abc0d0e0f1011")
+        self.assertEqual(out["license_url"], "https://lic.example/widevine")
+        self.assertEqual(out["system"], "widevine")
+
+    def test_parse_mpd_protection_laurl_attribute(self):
+        mpd = ('<ContentProtection laurl="https://lic.example/wv?k=1" '
+               'cenc:default_KID="aabbccddeeff00112233445566778899"/>')
+        out = drm.parse_mpd_protection(mpd)
+        self.assertEqual(out["license_url"], "https://lic.example/wv?k=1")
+        self.assertEqual(out["kid"], "aabbccddeeff00112233445566778899")
+
+    def test_probe_protection_reads_manifest(self):
+        from fta import net as fnet
+        mpd = ('<MPD><cenc:pssh>AAAAWBhwFw==</cenc:pssh>'
+               '<LaURL>https://lic.example/wv</LaURL></MPD>')
+        with mock.patch.object(fnet, "request_bytes",
+                               return_value=("https://cdn/m.mpd", 200, mpd.encode())):
+            out = drm.probe_protection("https://cdn/m.mpd")
+        self.assertEqual(out["pssh"], "AAAAWBhwFw==")
+        self.assertEqual(out["license_url"], "https://lic.example/wv")
+
+    def test_probe_protection_survives_network_error(self):
+        from fta import net as fnet
+        with mock.patch.object(fnet, "request_bytes", side_effect=OSError("no dns")):
+            self.assertEqual(drm.probe_protection("https://cdn/m.mpd"), {})
+
+    def test_ensure_keys_learns_license_from_manifest(self):
+        from fta import keyserver, licenses, keys as keymod
+        plan = MediaPlan(service="svc-learn", title="T", streams=[], extra={})
+        v = StreamVariant("https://cdn/m.mpd", kind="dash", drm="widevine")
+        probe = {"pssh": "AAAAWBhwFw==", "kid": "",
+                 "system": "widevine", "license_url": "https://lic.example/wv"}
+        with mock.patch.object(keyserver, "enabled", return_value=False), \
+                mock.patch.object(keymod, "probe_protection", return_value=probe), \
+                mock.patch.object(keymod, "fetch_keys",
+                                  return_value=[{"kid": "aa", "key": "bb", "type": "CONTENT"}]) as fk:
+            pipeline._ensure_keys(plan, v, mock.Mock())
+        args, kwargs = fk.call_args
+        self.assertEqual(args[0], "AAAAWBhwFw==")
+        self.assertEqual(args[1], "https://lic.example/wv")
+        m = licenses.load_map()
+        self.assertEqual(m["svc-learn"]["url"], "https://lic.example/wv")
+        self.assertIn("learned", m["svc-learn"]["note"])
+
+    def test_ensure_keys_builds_pssh_from_kid(self):
+        from fta import keyserver, keys as keymod
+        plan = MediaPlan(service="svc-kid", title="T", streams=[],
+                         extra={"license_url": "https://lic.example/wv"})
+        v = StreamVariant("https://cdn/m.mpd", kind="dash", drm="widevine",
+                          kid="11223344556677889900aabbccddeeff")
+        with mock.patch.object(keyserver, "enabled", return_value=False), \
+                mock.patch.object(keymod, "probe_protection", return_value={}), \
+                mock.patch.object(keymod, "fetch_keys",
+                                  return_value=[{"kid": "11223344556677889900aabbccddeeff",
+                                                 "key": "bb", "type": "CONTENT"}]) as fk:
+            pipeline._ensure_keys(plan, v, mock.Mock())
+        import base64
+        self.assertIn(bytes.fromhex("11223344556677889900aabbccddeeff"),
+                      base64.b64decode(fk.call_args.args[0]))
+
+    def test_learn_never_clobbers_user_entry(self):
+        from fta import licenses
+        licenses.set_entry("svc-a", "https://user.example/lic")
+        self.assertFalse(licenses.learn("svc-a", "https://other.example/lic"))
+        self.assertEqual(licenses.load_map()["svc-a"]["url"], "https://user.example/lic")
+        self.assertTrue(licenses.learn("svc-new", "https://new.example/lic"))
+        self.assertEqual(licenses.load_map()["svc-new"]["url"], "https://new.example/lic")
+
+
 class RelayHealthTests(TempHome):
     def test_health_pass_marks_dead_and_skips_them(self):
         from fta import relay
@@ -1873,6 +2259,57 @@ class EngineDurationTests(TempHome):
         self.assertIn("00:00:15", calls[0])
 
 
+
+
+class PlayReadyTests(TempHome):
+    PR_SYSID = "9a04f389-62d2-423f-acda-a95f1cbf0e9a"
+
+    @staticmethod
+    def _pr_pssh_b64(guid=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)):
+        """A well-formed PlayReady PSSH box (system id + PRO with one KID)."""
+        import base64
+        import struct
+        g = bytes(guid)
+        kid_b64 = base64.b64encode(g).decode()
+        pro_xml = ("<WRMHEADER><DATA><KID>%s</KID></DATA></WRMHEADER>" % kid_b64).encode()
+        rec = struct.pack("<HH", 1, len(pro_xml)) + pro_xml
+        pro = struct.pack("<IH", len(rec) + 6, 1) + rec
+        sysid = bytes.fromhex(PlayReadyTests.PR_SYSID.replace("-", ""))
+        box = (struct.pack(">I", len(pro) + 32) + b"pssh" + b"\x00" * 4
+               + sysid + struct.pack("<I", len(pro)) + pro)
+        return base64.b64encode(box).decode()
+
+    def test_parse_playready_pssh_kid(self):
+        from fta import keys
+        kid = keys.parse_playready_pssh(self._pr_pssh_b64())
+        # first three GUID fields arrive byte-swapped inside the PRO
+        self.assertEqual(kid, "030201000504070608090a0b0c0d0e0f")
+
+    def test_parse_playready_rejects_other_boxes(self):
+        import base64
+        import struct
+        from fta import keys
+        # a Widevine PSSH box is not PlayReady
+        sysid = bytes.fromhex(keys._WV_SYSTEM_ID.replace("-", ""))
+        box = struct.pack(">I", 36) + b"pssh" + b"\x00" * 4 + sysid + struct.pack("<I", 0)
+        self.assertEqual(keys.parse_playready_pssh(base64.b64encode(box).decode()), "")
+        self.assertEqual(keys.parse_playready_pssh(""), "")
+        self.assertEqual(keys.parse_playready_pssh("!!!not base64!!!"), "")
+
+    def test_mpd_with_playready_pssh(self):
+        from fta import keys
+        mpd = ('<MPD><Period><AdaptationSet><ContentProtection>'
+               '<cenc:pssh>%s</cenc:pssh></ContentProtection>'
+               '</AdaptationSet></Period></MPD>' % self._pr_pssh_b64())
+        out = keys.parse_mpd_protection(mpd)
+        self.assertEqual(out["system"], "playready")
+        self.assertEqual(out["kid"], "030201000504070608090a0b0c0d0e0f")
+        # a widevine pssh still reads as widevine
+        wv = ('<MPD><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011"/>'
+              '<cenc:pssh>%s</cenc:pssh></MPD>'
+              % keys.pssh_from_kid("a" * 32))
+        out2 = keys.parse_mpd_protection(wv)
+        self.assertEqual(out2["system"], "widevine")
 
 
 class LibraryMetadataTests(TempHome):
@@ -2203,6 +2640,98 @@ class HealthSweepTests(TempHome):
         self.assertTrue(all(s.status == "dead" for s in dead))
 
 
+
+
+class KeyLayerTests(TempHome):
+    def test_status_without_device(self):
+        from fta import keys
+        st = keys.status()
+        # hosted CDM is off by default; without a device the key layer isn't ready
+        self.assertFalse(st["ready"])
+        self.assertEqual(st["device"], "")
+        self.assertTrue(st["library"])
+        self.assertFalse(st["remote"]["enabled"])
+        config.save_settings({"remote_cdm": True})
+        st = keys.status()
+        self.assertTrue(st["ready"])
+        self.assertTrue(st["remote"]["enabled"])
+
+    def test_status_without_device_or_remote(self):
+        from fta import keys
+        config.save_settings({"remote_cdm": False})
+        st = keys.status()
+        self.assertFalse(st["ready"])
+        self.assertFalse(st["remote"]["enabled"])
+
+    def test_install_device_validated_and_copied(self):
+        from fta import keys
+        src = Path(self.tmp.name) / "my.wvd"
+        src.write_bytes(b"device-bytes")
+        with mock.patch.object(keys, "_validate_device", return_value=(True, "device file loaded")):
+            ok, msg = keys.install_device(src)
+        self.assertTrue(ok)
+        self.assertIn("device.wvd", msg)
+        self.assertEqual(keys.find_device().read_bytes(), b"device-bytes")
+        self.assertTrue(keys.status()["ready"])
+
+    def test_install_device_rejects_invalid(self):
+        from fta import keys
+        src = Path(self.tmp.name) / "bad.wvd"
+        src.write_bytes(b"nope")
+        with mock.patch.object(keys, "_validate_device", return_value=(False, "bad file")):
+            ok, msg = keys.install_device(src)
+        self.assertFalse(ok)
+        self.assertIsNone(keys.find_device())
+
+    def test_install_device_requires_wvd_suffix(self):
+        from fta import keys
+        src = Path(self.tmp.name) / "device.bin"
+        src.write_bytes(b"x")
+        ok, msg = keys.install_device(src)
+        self.assertFalse(ok)
+        self.assertIn(".wvd", msg)
+
+    def test_install_device_base64(self):
+        import base64
+        from fta import keys
+        blob = b"WVD\x00" + b"device-payload-bytes"
+        text = base64.b64encode(blob).decode()
+        with mock.patch.object(keys, "_validate_device", return_value=(True, "device file loaded")):
+            ok, msg = keys.install_device_base64(text)
+        self.assertTrue(ok, msg)
+        self.assertEqual(keys.find_device().read_bytes(), blob)
+
+    def test_install_device_base64_rejects_garbage(self):
+        from fta import keys
+        ok, msg = keys.install_device_base64("this is not base64 !!!")
+        self.assertFalse(ok)
+        ok2, msg2 = keys.install_device_base64("aGVsbG8gd29ybGQgdGhpcyBpcyBub3QgYSB3dmQ=")
+        self.assertFalse(ok2)
+        self.assertIn("WVD", msg2)
+        self.assertIsNone(keys.find_device())
+
+    def test_base64_via_env_is_materialized(self):
+        import base64
+        from fta import keys
+        blob = b"WVD\x00env-device-bytes"
+        os.environ["FTA_CDM_B64"] = base64.b64encode(blob).decode()
+        try:
+            dev = keys.find_device()
+            self.assertIsNotNone(dev)
+            self.assertEqual(dev.read_bytes(), blob)
+            self.assertTrue(dev.name.endswith(".wvd"))
+        finally:
+            os.environ.pop("FTA_CDM_B64", None)
+
+    def test_base64_device_file_in_config(self):
+        import base64
+        from fta import keys
+        d = keys.cdm_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        blob = b"WVD\x00file-device-bytes"
+        (d / "device.b64").write_text(base64.b64encode(blob).decode(), encoding="utf-8")
+        dev = keys.find_device()
+        self.assertEqual(dev.read_bytes(), blob)
 
 
 class BrowserCookieTests(TempHome):
@@ -2608,7 +3137,7 @@ class SessionCheckTests(TempHome):
         self.assertEqual(rc, 0)
         self.assertIn("FTA " + _fta.VERSION, out)
         self.assertIn("tools:", out)
-        self.assertIn("protected streams: not supported", out)
+        self.assertIn("key layer:", out)
 
 
 class SessionHintTests(TempHome):
@@ -3157,7 +3686,7 @@ class PolishTests(TempHome):
         with zipfile.ZipFile(out) as z:
             names = z.namelist()
         self.assertIn("config/settings.json", names)
-        self.assertFalse(any("cookies" in n for n in names))
+        self.assertFalse(any("cookies" in n or "cdm" in n for n in names))
         (cfg.config_dir() / "settings.json").write_text(
             json.dumps({"download_dir": "D2"}), encoding="utf-8")
         r = backup.restore_backup(out, dry_run=True)
@@ -3965,6 +4494,12 @@ class AuditFixTests(TempHome):
             self.assertNotIn("--write-subs", captured["cmd"])
 
 
+    def test_kid_validation_does_not_raise(self):
+        from fta import keys as k
+        self.assertEqual(k.pssh_from_kid("skd://not-a-kid"), "")
+        self.assertEqual(k._kid_bytes("zzzz"), b"")
+        self.assertEqual(k.normalize_kid("AABB-CCDD"), "aabbccdd")
+
     def test_preview_resolver_failure_falls_back(self):
         page = ('<meta property="og:title" content="Preview Title" />'
                 '<meta property="og:video" content="https://cdn/x.mp4" />')
@@ -3993,6 +4528,22 @@ class AuditFixTests(TempHome):
         self.assertNotIn('"Evil "', cmd)
         self.assertTrue(sc.call_args.kwargs.get("shell"))
 
+
+    def test_atomic_state_and_key_cache_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from fta import keys as k
+        p = Path(self.tmp.name) / "state.json"
+        config.atomic_write_text(p, '{"a": 1}')
+        self.assertEqual(p.read_text(encoding="utf-8"), '{"a": 1}')
+        self.assertEqual([f for f in p.parent.iterdir() if f.name.endswith(".tmp")], [])
+
+        def put(i):
+            kid = "%032x" % (i + 1)
+            k.put_cached_keys([{"kid": kid, "key": "ab" * 16, "type": "CONTENT"}],
+                              kid=kid, service="manual")
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(put, range(20)))
+        self.assertEqual(len(k.load_key_cache()), 20)
 
     def test_log_rotation_and_tail_lines(self):
         logs = config.logs_dir()
@@ -4940,6 +5491,49 @@ class RelayPrivacyTests(TempHome):
 
 
 
+    def test_license_exchange_strips_credentials_on_free_relay(self):
+        from fta import keys, keyserver
+        cookie = Path(self.tmp.name) / "cookies.txt"
+        cookie.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        cap = {}
+        with mock.patch("fta.relay.resolve_proxy_for_url",
+                        return_value=("free", "http://203.0.113.10:80")), \
+                mock.patch.object(keys, "cached_keys", return_value=[]), \
+                mock.patch.object(keyserver, "generate", return_value=("sid", b"chal")), \
+                mock.patch.object(keyserver, "extract",
+                                  return_value=[{"kid": "00", "key": "11", "type": "CONTENT"}]), \
+                mock.patch("fta.net._proxy_libs",
+                           return_value=self._fake_proxy_requests(cap)):
+            keyserver.fetch_keys_remote(
+                "pssh", "https://license.cbc.ca/x", service="cbcgem",
+                headers={"Cookie": "sid=secret", "X-Token": "license-token",
+                         "X-Api-Key": "key", "Referer": "https://www.cbc.ca/"},
+                cookie_file=str(cookie))
+        self.assertIs(cap.get("verify"), True)
+        hs = {k.lower(): v for k, v in cap["headers"].items()}
+        self.assertNotIn("cookie", hs)
+        self.assertNotIn("x-token", hs)
+        self.assertNotIn("x-api-key", hs)
+        self.assertNotIn("cookies", cap)
+        self.assertEqual(hs.get("referer"), "https://www.cbc.ca/")
+
+    def test_probe_strips_credentials_on_free_relay(self):
+        from fta import keys
+        cookie = Path(self.tmp.name) / "cookies.txt"
+        cookie.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        cap = {}
+        with mock.patch("fta.relay.resolve_proxy_for_url",
+                        return_value=("free", "http://203.0.113.10:80")), \
+                mock.patch("fta.net._proxy_libs",
+                           return_value=self._fake_proxy_requests(cap)):
+            keys.probe_protection("https://cdn.cbc.ca/x.m3u8",
+                                  headers={"Cookie": "sid=secret",
+                                           "X-Auth-Token": "auth-token"})
+        hs = {k.lower(): v for k, v in cap["headers"].items()}
+        self.assertNotIn("cookie", hs)
+        self.assertNotIn("x-auth-token", hs)
+        self.assertNotIn("cookies", cap)
+
     def test_ytdlp_download_keeps_credentials_off_free_relay(self):
         from fta import engines
         cookie = Path(self.tmp.name) / "cookies.txt"
@@ -5083,9 +5677,9 @@ class SimpleModeTests(TempHome):
         r = simple.friendly_error("connection timed out", "7plus")
         self.assertEqual(r["action"], "retry")
         self.assertIn("connection", r["message"].lower())
-        r = simple.friendly_error("Protected streams are not supported", "Stan")
+        r = simple.friendly_error("Widevine license failed", "Stan")
         self.assertEqual(r["action"], "none")
-        self.assertIn("not supported", r["message"].lower())
+        self.assertIn("protected", r["message"].lower())
         r = simple.friendly_error("boom", "7plus")
         self.assertEqual(r["action"], "retry")
 

@@ -139,15 +139,11 @@ def parse_ytdlp_info(info: dict, page_url: str = "") -> MediaPlan:
     """Turn `yt-dlp -J` output into a MediaPlan."""
     fmts = info.get("formats") or []
     streams = []
-    saw_protected = False
     for f in fmts:
         url = f.get("url") or ""
         if not url:
             continue
         if f.get("protocol") == "mhtml":
-            continue
-        if f.get("has_drm") or info.get("has_drm"):
-            saw_protected = True
             continue
         kind = _PROTO_KIND.get(f.get("protocol") or "", "mp4")
         ext = f.get("ext") or ""
@@ -159,14 +155,14 @@ def parse_ytdlp_info(info: dict, page_url: str = "") -> MediaPlan:
             kind = "webm" if ext == "webm" else "mp4"
         h = f.get("height")
         quality = ("%dp" % h) if h else (f.get("format_note") or f.get("resolution") or "")
+        has_drm = bool(f.get("has_drm")) or bool(info.get("has_drm"))
         streams.append(StreamVariant(
             url=url, kind=kind, quality=str(quality),
+            drm="widevine" if has_drm else "",
             source="yt-dlp",
             note=f.get("format_id") or "",
             headers={"Referer": page_url} if page_url else {},
         ))
-    if saw_protected and not streams:
-        raise ResolveError("Protected streams are not supported in this build.")
     plan = MediaPlan(
         title=(info.get("title") or "").strip(),
         page_url=page_url or (info.get("webpage_url") or ""),
@@ -250,7 +246,9 @@ def ytdlp_extract(url: str, cookie_file=None, timeout=90, log=None, proxy=None) 
             if "ERROR" in line:
                 err = line.strip()
         if "known to use DRM" in err or "known to use DRM" in (out or ""):
-            raise ResolveError("Protected streams are not supported in this build.")
+            raise ResolveError(
+                "this service's streams are DRM-protected; FTA needs a resolver for it "
+                "(try `fta probe <url>` to see what is available)")
         raise ResolveError(err[:300] or "yt-dlp could not read this link")
     try:
         start = out.find("{")
@@ -524,7 +522,7 @@ def outdir_str(outdir: Path) -> str:
 
 # ---------- N_m3u8DL-RE ----------------------------------------------------
 
-def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None,
+def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None, keys=None,
                      progress=None, log=None, timeout=None, extra_args=None,
                      proxy=None, live_limit=None, cancel_event=None) -> str:
     exe = find_tool("N_m3u8DL-RE")
@@ -545,6 +543,8 @@ def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None,
     _cookie, headers = _safe_engine_creds(proxy, None, headers, log)
     for k, v in (headers or {}).items():
         cmd += ["-H", "%s: %s" % (k, v)]
+    for k in (keys or []):
+        cmd += ["--key", k]
     if extra_args:
         cmd += list(extra_args)
     if cancel_event is not None and cancel_event.is_set():

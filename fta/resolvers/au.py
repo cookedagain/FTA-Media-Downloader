@@ -61,8 +61,9 @@ SBS_AUTH_ASSET_HINTS = ("queries-", "user-store-", "app-config-", "constant-",
                         "root-", "base-", "client-", "entry.")
 SBS_PLAYBACK_BODY = {
     "deviceClass": "web",
+    "drm": {"level": "L3", "type": "widevine"},
     "streamOptions": {"audio": "demuxed"},
-    "streamProviders": ["GoogleDAI_AES_HLS", "AES_HLS"],
+    "streamProviders": ["GoogleDAI_DRM_HLS", "GoogleDAI_AES_HLS", "AES_HLS"],
 }
 
 

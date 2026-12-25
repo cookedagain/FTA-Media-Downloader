@@ -22,10 +22,11 @@ automation.
 - **Home tab** with a big **Paste link and Download** button, popular service
   tiles, recent downloads with **Play** / **Show in folder**, and a
   detected-link strip with **Follow this show**, **Subscribe** and
-  **Schedule live**.
+  **Schedule live** (shown once a link is ready).
 - **Simple / Advanced mode** toggle in the top bar (or Tools). Simple mode is
-  the default and hides the full services table and Log tab; Advanced mode
-  restores every power tool.
+  the default: just the link box and **Download** button, Home/Queue/Library
+  tabs, and compact settings; Advanced mode restores the quick toolbar
+  (Paste, Audio only, Watch clipboard), the full services table and Log tab.
 - **Guided sign-in**: click a service tile to open its sign-in page, then
   import cookies for that one service from your browser, check the saved
   session, or paste cookies manually. Chrome/Edge v20 app-bound cookies are
@@ -115,8 +116,12 @@ automation.
   third parties) are available but **off by default**; enable them explicitly
   in Settings > Behavior. Login cookies and auth headers are never sent through
   free public relays.
-- **Protected streams**: not supported in this build; FTA shows a clear
-  not-supported message when a title is protected.
+- **Protected streams**: Widevine key layer supporting a user-supplied device
+  file (`.wvd` or base64), cached title keys and manual `KID:KEY` entries. A
+  third-party hosted CDM service is available as an **opt-in** fallback when
+  no device file is installed (Tools > Set up device file). Protection data
+  is read from manifests (PSSH, KID, LaURL) and license endpoints can be
+  learned or configured per service.
 - **Generic fallback**: pages outside the registry are scanned for `og:video`,
   JSON-LD video data, `<video>`/`<source>` elements, embedded player iframes
   and linked RSS/Atom feeds.
@@ -139,15 +144,15 @@ automation.
   and Post-download command, with Restore defaults.
 - **Tools menu**: in Simple mode, everyday items (Settings, Find a show or
   movie, download folder, desktop shortcut) with an **Advanced tools** submenu
-  for cookies, relays, watchlists, subscriptions, DVR, library tools, archive
-  search, backup/restore and redacted log export. Advanced mode shows them all
-  directly.
+  for cookies, device file, content keys, relays, watchlists, subscriptions,
+  DVR, library tools, archive search, backup/restore and redacted log export.
+  Advanced mode shows them all directly.
 - **Help menu**: App checkup, Check for updates, Keyboard shortcuts, About FTA
   and Open log file.
 - Completion sound (once when the queue drains), keep-awake during downloads,
   2 MB log rotation with a tailing Log tab, and high-DPI awareness on Windows.
 - **Safety defaults**: all first-run tool downloads are HTTPS + SHA-256
-  verified, log export is redacted, and free relays are opt-in.
+  verified, log export is redacted, and free relays / hosted CDM are opt-in.
   See [`SECURITY.md`](SECURITY.md).
 
 ## Screenshots
@@ -225,6 +230,9 @@ dvr list | remove <id> | cancel <id> | channels [service] | tick | run
 archive search <query> [--rows N] [--mediatype T]
 archive wayback <url> [--timestamp YYYYMMDD] [--download]
 cookies list | import | remove | check | from-browser
+cdm status | set <file|base64|@file> | remote on|off|URL
+key list | add KID:KEY | remove KID | fetch <pssh|url> [license-url]
+license list | set <service> <url> [--header K=V] | remove <service>
 relay add|list|check|remove|route|free|speed|best ...
 backup [--out FILE] | restore <file> [--dry-run]
 log export [FILE]
@@ -246,12 +254,15 @@ Everything is stored under the FTA folder (or the directory named by
 ```
 config/settings.json            preferences
 config/cookies/<service>.txt    per-service browser cookies (sensitive)
+config/cdm/                     device file (device.wvd or device.b64)
 config/relays.json              relay profiles
 config/relay_routes.json        per-service relay routes
+config/licenses.json            license endpoint overrides
 config/watchlists.json          watchlists
 config/subscriptions.json       feed/playlist subscriptions
 config/recordings.json          DVR schedule
 data/history.jsonl              download history
+data/keys.json                  cached content keys
 data/service_status.json        health sweep results
 downloads/                      default download folder
 logs/fta.log                    application log (rotates at 2 MB)
@@ -269,8 +280,9 @@ logs/fta.log                    application log (rotates at 2 MB)
   it needs a sign-in, and set a region relay (Advanced
   `Tools > Region relays / free relays...` or `fta relay add ...`) if it is
   geo-locked. `fta probe <url>` prints service, streams and notes for a link.
-- **A protected stream is refused**: protected streams are not supported in
-  this build; FTA shows a clear not-supported message. Try another link.
+- **A protected stream says a device file is needed**: supply your own device
+  file in `Tools > Set up device file...`, add saved keys in
+  `Tools > Content keys...`, or opt in to the third-party hosted CDM there.
 - **Logs and privacy**: `logs/fta.log` rotates at 2 MB; use the Log tab or
   `Help > Open log file`. Share diagnostics with `Tools > Export redacted
   log...` (or `fta log export`), which strips tokens, cookies and paths.
@@ -278,13 +290,13 @@ logs/fta.log                    application log (rotates at 2 MB)
   see "Files and configuration" above. Copying the folder to a USB drive keeps
   the app portable.
 - **Reset settings**: `Settings... > Restore defaults` resets preferences only;
-  cookies, watchlists and downloads are untouched. Back up first with
-  `Tools > Back up settings...`.
+  cookies, device files, watchlists and downloads are untouched. Back up first
+  with `Tools > Back up settings...`.
 - **"Couldn't read the service list"**: the release folder is incomplete or
   `fta/data/services.json` is damaged; extract the release zip again.
 - **Reporting a problem**: open an issue at
   <https://github.com/cookedagain/FTA-Media-Downloader/issues> with
-  reproduction steps and a redacted log (no cookies or personal paths).
+  reproduction steps and a redacted log (no cookies, device files or keys).
 
 ## Services
 
@@ -302,8 +314,7 @@ resolution path:
    service's hosts, and reports v20 app-bound cookies as unsupported (use
    Firefox or paste manually).
 4. **Generic page reader**: extracts media from pages outside the registry.
-5. **Protected streams**: not supported in this build; FTA shows a clear
-   not-supported message.
+5. **Key layer**: handles protected streams found in manifests.
 
 Adding a service is a data change: add a row to `fta/data/services.json` (id,
 name, regions, hosts, home, category, resolver, engine, auth, access). Custom
@@ -370,8 +381,8 @@ SECURITY.md              security and privacy notes
 
 ## License
 
-GPL-3.0-or-later; see `LICENSE`. Vendored libraries under `libs/` keep their
-own licenses.
+GPL-3.0-or-later; see `LICENSE`. Vendored libraries under `libs/` (including
+`pywidevine`, GPL-3.0) keep their own licenses.
 
 ## Security and privacy
 

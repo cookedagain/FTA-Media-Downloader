@@ -1,5 +1,5 @@
-"""Application dialogs: settings, cookies, relays, library tools, discovery,
-archive search, scheduled recordings and subscriptions."""
+"""Application dialogs: settings, cookies, device file, keys, relays, library
+tools, discovery, archive search, scheduled recordings and subscriptions."""
 from __future__ import annotations
 
 import os
@@ -7,7 +7,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .. import config, cookies, registry, relay
+from .. import config, cookies, keys, registry, relay
 from . import theme
 
 
@@ -495,8 +495,8 @@ def _simple_settings_dialog(root, on_saved=None):
     from . import simple
     win = tk.Toplevel(root)
     win.title("Settings")
-    win.geometry("600x560")
-    win.minsize(540, 480)
+    win.geometry("600x590")
+    win.minsize(540, 500)
     win.configure(bg=theme.col("bg"))
     win.transient(root)
     bind_escape(win)
@@ -523,13 +523,13 @@ def _simple_settings_dialog(root, on_saved=None):
     qrow = ttk.Frame(sec_dl)
     qrow.pack(fill="x", pady=(4, 0))
     ttk.Label(qrow, text="Quality").pack(side="left")
-    qlabels = {"best": "Best available", "1080p": "1080p", "720p": "720p",
-               "480p": "480p"}
+    qlabels = {"best": "Best available", "2160p": "2160p", "1080p": "1080p",
+               "720p": "720p", "480p": "480p"}
     qrev = {v: k for k, v in qlabels.items()}
     cur_q = str(cfg.get("quality_preference") or "best")
     qual_var = tk.StringVar(value=qlabels.get(cur_q, "Best available"))
     ttk.Combobox(qrow, textvariable=qual_var, width=14, state="readonly",
-                 values=["Best available", "1080p", "720p", "480p"]).pack(
+                 values=["Best available", "2160p", "1080p", "720p", "480p"]).pack(
         side="left", padx=(8, 0))
     ttk.Label(qrow, text="Theme").pack(side="left", padx=(16, 0))
     theme_var = tk.StringVar(value=theme.LABELS.get(
@@ -543,9 +543,13 @@ def _simple_settings_dialog(root, on_saved=None):
     audio_var = tk.BooleanVar(value=bool(cfg.get("audio_only", False)))
     ttk.Checkbutton(sec_opt, text="Audio only (extract audio)",
                     variable=audio_var).pack(anchor="w", pady=2)
-    subs_var = tk.BooleanVar(value=str(cfg.get("subtitle_mode") or "embed") != "none")
+    sub_mode_pref = [str(cfg.get("subtitle_mode") or "embed")]
+    subs_var = tk.BooleanVar(value=sub_mode_pref[0] != "none")
     ttk.Checkbutton(sec_opt, text="Include subtitles when available",
                     variable=subs_var).pack(anchor="w", pady=2)
+    watch_var = tk.BooleanVar(value=bool(cfg.get("watch_clipboard", True)))
+    ttk.Checkbutton(sec_opt, text="Watch clipboard for links",
+                    variable=watch_var).pack(anchor="w", pady=2)
     start_var = tk.BooleanVar(value=bool(cfg.get("start_minimized", False)))
     ttk.Checkbutton(sec_opt, text="Start minimized",
                     variable=start_var).pack(anchor="w", pady=2)
@@ -587,7 +591,9 @@ def _simple_settings_dialog(root, on_saved=None):
                                  "Best available"))
         theme_var.set(theme.LABELS.get(str(d.get("theme") or "dark").lower(), "Dark"))
         audio_var.set(bool(d.get("audio_only", False)))
-        subs_var.set(str(d.get("subtitle_mode") or "embed") != "none")
+        sub_mode_pref[0] = str(d.get("subtitle_mode") or "embed")
+        subs_var.set(sub_mode_pref[0] != "none")
+        watch_var.set(bool(d.get("watch_clipboard", True)))
         start_var.set(bool(d.get("start_minimized", False)))
         scale_var.set(scales[1][0])
 
@@ -597,7 +603,9 @@ def _simple_settings_dialog(root, on_saved=None):
             "quality_preference": qrev.get(qual_var.get(), "best"),
             "theme": (theme_var.get() or "Dark").strip().lower(),
             "audio_only": bool(audio_var.get()),
-            "subtitle_mode": "embed" if subs_var.get() else "none",
+            "subtitle_mode": ("embed" if sub_mode_pref[0] == "none" else sub_mode_pref[0])
+                              if subs_var.get() else "none",
+            "watch_clipboard": bool(watch_var.get()),
             "start_minimized": bool(start_var.get()),
             "ui_scale": scale_map.get(scale_var.get(), 1.0),
         }
@@ -616,6 +624,137 @@ def _simple_settings_dialog(root, on_saved=None):
     ttk.Button(btns, text="Restore defaults", command=restore_defaults).pack(side="left")
     ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
     ttk.Button(btns, text="Save", style="Accent.TButton", command=save).pack(side="right", padx=6)
+
+
+def device_dialog(root):
+    """Device setup: choose a .wvd file or paste its base64 text."""
+    from .. import keyserver
+    win = tk.Toplevel(root)
+    win.title("Set up device file")
+    win.geometry("600x440")
+    win.configure(bg=theme.col("bg"))
+    win.transient(root)
+    bind_escape(win)
+    frm = ttk.Frame(win, padding=12)
+    frm.pack(fill="both", expand=True)
+    ttk.Label(frm, text="Option 1: choose a .wvd device file", ).pack(anchor="w")
+    ttk.Label(frm, text="Option 2: paste the device as base64 text (the .wvd bytes encoded)",
+              ).pack(anchor="w", pady=(10, 2))
+    txt = tk.Text(frm, height=8, **theme.text_kw(),
+                  relief="flat", wrap="word")
+    txt.pack(fill="both", expand=True, pady=(0, 6))
+    ks = keyserver.status()
+    remote_var = tk.BooleanVar(value=ks["enabled"])
+    ttk.Checkbutton(
+        frm, variable=remote_var,
+        text="Opt-in: use the third-party hosted CDM service (%s) when no device "
+             "file is installed. Challenge and license data are sent to that "
+             "external service; your cookies stay local."
+             % (ks["url"] or "hosted CDM"),
+        command=lambda: config.save_settings({"remote_cdm": bool(remote_var.get())}),
+    ).pack(anchor="w", pady=(2, 0))
+
+    def save_b64():
+        content = txt.get("1.0", "end").strip()
+        if not content:
+            messagebox.showerror("FTA", "Paste base64 device text first.", parent=win)
+            return
+        ok, msg = keys.install_device_base64(content)
+        if ok:
+            messagebox.showinfo("FTA", msg, parent=win)
+            win.destroy()
+        else:
+            messagebox.showerror("FTA", msg, parent=win)
+
+    def pick_file():
+        p = filedialog.askopenfilename(
+            title="Choose a device file (.wvd)",
+            filetypes=[("Device files", "*.wvd"), ("All files", "*.*")], parent=win)
+        if not p:
+            return
+        ok, msg = keys.install_device(p)
+        if ok:
+            messagebox.showinfo("FTA", msg, parent=win)
+            win.destroy()
+        else:
+            messagebox.showerror("FTA", msg, parent=win)
+
+    btns = ttk.Frame(frm)
+    btns.pack(fill="x")
+    ttk.Button(btns, text="Choose .wvd file...", command=pick_file).pack(side="left")
+    ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
+    ttk.Button(btns, text="Save base64", style="Accent.TButton",
+               command=save_b64).pack(side="right", padx=6)
+
+
+def keys_dialog(root):
+    """Saved content keys: a known KID:KEY decrypts a protected stream with no
+    device file and no license exchange."""
+    win = tk.Toplevel(root)
+    win.title("Content keys")
+    win.geometry("640x420")
+    win.configure(bg=theme.col("bg"))
+    win.transient(root)
+    bind_escape(win)
+    frm = ttk.Frame(win, padding=12)
+    frm.pack(fill="both", expand=True)
+    ttk.Label(frm, text="Saved keys (KID:KEY) - used before any license exchange",
+              ).pack(anchor="w")
+    cols = ("kid", "key")
+    tv = ttk.Treeview(frm, columns=cols, show="headings", height=10)
+    tv.heading("kid", text="Key id (KID)")
+    tv.heading("key", text="Key")
+    tv.column("kid", width=280, anchor="w")
+    tv.column("key", width=300, anchor="w")
+    tv.pack(fill="both", expand=True, pady=(6, 6))
+
+    def refresh():
+        for iid in tv.get_children():
+            tv.delete(iid)
+        for r in keys.list_manual_keys():
+            tv.insert("", "end", values=(r["kid"], r["key"]))
+
+    row = ttk.Frame(frm)
+    row.pack(fill="x")
+    ent_var = tk.StringVar()
+    ent = ttk.Entry(row, textvariable=ent_var)
+    ent.pack(side="left", fill="x", expand=True)
+
+    def do_add():
+        s = ent_var.get().strip()
+        if not s:
+            messagebox.showerror("FTA", "Paste a KID:KEY pair first.", parent=win)
+            return
+        try:
+            ok, msg = keys.add_manual_key(s)
+        except Exception as ex:
+            ok, msg = False, "Couldn't save that key: %s" % ex
+        if ok:
+            ent_var.set("")
+            refresh()
+        else:
+            messagebox.showerror("FTA", msg, parent=win)
+
+    def do_remove():
+        sel = tv.selection()
+        if not sel:
+            messagebox.showerror("FTA", "Select a key to remove.", parent=win)
+            return
+        kid = tv.item(sel[0], "values")[0]
+        try:
+            keys.remove_manual_key(kid)
+        except Exception as ex:
+            messagebox.showerror("FTA", "Couldn't remove that key: %s" % ex, parent=win)
+            return
+        refresh()
+
+    ent.bind("<Return>", lambda _e: do_add())
+    btns = ttk.Frame(frm)
+    btns.pack(fill="x", pady=(6, 0))
+    ttk.Button(btns, text="Add key", command=do_add).pack(side="left")
+    ttk.Button(btns, text="Remove selected", command=do_remove).pack(side="left", padx=(6, 0))
+    ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
+    refresh()
 
 
 def settings_dialog(root, on_saved=None, simple=None):
@@ -1810,7 +1949,7 @@ def maintenance_dialog(root, log_path=None):
         if not p:
             return
         if not messagebox.askyesno("FTA", "Restore settings/history from this "
-                                   "backup? Cookies are never touched.",
+                                   "backup? Cookies and CDM files are never touched.",
                                    parent=root):
             return
 
@@ -1855,7 +1994,7 @@ def maintenance_dialog(root, log_path=None):
     if which == "checkup":
         lines = []
         try:
-            from .. import VERSION, engines, relay, cookies
+            from .. import VERSION, engines, keys, licenses, relay, cookies
             import platform
             lines.append("FTA %s | Python %s | %s" % (
                 VERSION, platform.python_version(), platform.system()))
@@ -1863,10 +2002,17 @@ def maintenance_dialog(root, log_path=None):
             tool_txt = ", ".join("%s=%s" % (t, "ok" if engines.find_tool(t) else "MISSING")
                                  for t in ("yt-dlp", "ffmpeg", "ffprobe", "N_m3u8DL-RE"))
             lines.append("tools: " + tool_txt)
+            kst = keys.status()
+            rmt = kst.get("remote") or {}
+            lines.append("key layer: %s | device: %s | hosted CDM: %s" % (
+                "ready" if kst["ready"] else "waiting for a device file",
+                kst["device"] or "not set",
+                ("on (%s)" % rmt.get("url", "")) if rmt.get("enabled") else "off"))
             lines.append("relays: user=%d use_free=%s" % (
                 len(relay.load_relays()),
                 config.settings().get("use_free_relays", False)))
             lines.append("cookies: %d service session(s)" % len(cookies.status()))
+            lines.append("license endpoints: %d" % len(licenses.load_map()))
         except Exception as ex:
             lines.append("checkup error: %s" % ex)
         messagebox.showinfo("FTA app checkup", "\n".join(lines), parent=root)

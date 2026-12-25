@@ -21,12 +21,19 @@ class DownloadCanceled(FtaError):
     """The download was canceled by the user."""
 
 
+class KeyError_(FtaError):
+    """Content keys could not be obtained."""
+
+
 @dataclass
 class StreamVariant:
     url: str
     kind: str = "page"          # hls | dash | mp4 | webm | page | embed
     quality: str = ""           # "1080p", "auto", ...
     headers: dict = field(default_factory=dict)
+    drm: str = ""               # "" | "widevine" | "playready" | "fairplay"
+    pssh: str = ""              # base64 PSSH box if known
+    kid: str = ""               # hex KID if known
     source: str = ""            # how this URL was found (og:video, recipe, yt-dlp...)
     note: str = ""
 
@@ -66,8 +73,8 @@ class MediaPlan:
         keep = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
         return cls(**keep)
 
-    def best_stream(self, prefer=""):
-        """Pick the best variant; page/embed fall last."""
+    def best_stream(self, prefer="", allow_drm=True):
+        """Pick the best variant. Prefer clear streams unless allow_drm."""
         if not self.streams:
             return None
         cands = list(self.streams)
@@ -75,8 +82,14 @@ class MediaPlan:
             pref = [s for s in cands if s.kind == prefer]
             if pref:
                 cands = pref
+        if not allow_drm:
+            clear = [s for s in cands if not s.drm]
+            if clear:
+                cands = clear
+        # page/embed fall last
         order = {"hls": 0, "dash": 1, "mp4": 2, "webm": 3, "embed": 4, "page": 5}
-        return sorted(cands, key=lambda s: order.get(s.kind, 9))[0]
+        return sorted(cands, key=lambda s: (0 if not s.drm or allow_drm else 1,
+                                            order.get(s.kind, 9)))[0]
 
 
 @dataclass

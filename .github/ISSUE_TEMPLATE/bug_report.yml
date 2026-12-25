@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. Please do **not** include cookie values, tokens,
-        or unredacted logs.
+        Thanks for reporting. Please do **not** include cookie values, device
+        files, content keys, or unredacted logs.
   - type: textarea
     id: what
     attributes:
@@ -48,6 +48,6 @@ body:
     attributes:
       label: Checks
       options:
-        - label: I removed cookies, tokens and personal paths from everything pasted.
+        - label: I removed cookies, tokens, device files and personal paths from everything pasted.
           required: true
         - label: I tried the latest release or the current `main` branch.

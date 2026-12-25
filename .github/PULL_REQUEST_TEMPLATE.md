@@ -11,7 +11,7 @@
 
 ## Checklist
 
-- [ ] No secrets, cookies, personal paths or binaries included.
+- [ ] No secrets, cookies, device files, personal paths or binaries included.
 - [ ] Runtime changes stay standard-library only; new `fta/` modules are in
       `fta/MANIFEST.txt`.
 - [ ] US spelling in UI and docs (`behavior`, `canceled`, `color`, ...).

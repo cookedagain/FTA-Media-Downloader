@@ -3,12 +3,12 @@
 Downloads the helper binaries into bin/ if they are missing:
   yt-dlp.exe        stock extractor engine (1,700+ sites)
   ffmpeg/ffprobe    muxing, remuxing and checking
-  N_m3u8DL-RE.exe   streaming engine (HLS/DASH muxing)
+  N_m3u8DL-RE.exe   streaming engine (HLS/DASH, key-aware muxing)
 
 and installs the Python runtime libraries into libs/ from PyPI using
-requirements.txt (requests, PySocks, pycryptodome - for relays, proxies and
-browser-cookie decryption). Nothing binary is shipped in the repository or the
-zip; everything is fetched on first run.
+requirements.txt (requests, PySocks, pycryptodome, pywidevine - for relays,
+proxies, browser-cookie decryption and the key layer). Nothing binary is
+shipped in the repository or the zip; everything is fetched on first run.
 
 Run by the GUI setup wizard; can be run by hand: python -m fta.bootstrap
 """
@@ -29,7 +29,7 @@ from pathlib import Path
 
 from . import VERSION, config
 
-LIBS_MODULES = ("requests", "socks", "Crypto")
+LIBS_MODULES = ("requests", "socks", "Crypto", "pywidevine")
 
 UA = {"User-Agent": "FTA/%s" % VERSION}
 GH_API = "https://api.github.com/repos/%s/releases/latest"
@@ -259,7 +259,8 @@ def install_libs():
     base = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
             "--no-warn-script-location", "--target", str(libs)]
     args = base + (["-r", str(req)] if req.is_file()
-                   else ["requests>=2.32.5", "pycryptodome>=3.23.0", "PySocks>=1.7.1"])
+                   else ["requests>=2.32.5", "pycryptodome>=3.23.0",
+                         "pywidevine>=1.9.0,<2", "PySocks>=1.7.1"])
     # pip unpacks wheels under TEMP and then moves them into --target. On
     # Windows an app on another drive (e.g. a USB stick) makes that move fail
     # with WinError 17, so keep pip's temp folder beside libs on the same drive.

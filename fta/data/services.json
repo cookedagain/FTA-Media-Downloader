@@ -54,7 +54,8 @@
     "auth": "none",
     "access": "geo",
     "priority": 50,
-    "note": "UK geo-gated"
+    "note": "UK geo-gated",
+    "drm": "widevine"
   },
   {
     "id": "channel4",
@@ -72,7 +73,8 @@
     "auth": "none",
     "access": "geo",
     "priority": 50,
-    "note": "UK geo-gated"
+    "note": "UK geo-gated",
+    "drm": "widevine"
   },
   {
     "id": "my5",
@@ -198,7 +200,8 @@
     "auth": "none",
     "access": "preview",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "disneyplus",
@@ -218,7 +221,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "hulu",
@@ -236,7 +240,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "max",
@@ -256,7 +261,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "primevideo",
@@ -286,7 +292,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "appletv",
@@ -304,7 +311,8 @@
     "auth": "none",
     "access": "preview",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "paramountplus",
@@ -323,7 +331,8 @@
     "auth": "none",
     "access": "preview",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "peacock",
@@ -341,7 +350,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "tubi",
@@ -452,7 +462,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "viki",
@@ -471,7 +482,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "pbs",
@@ -562,7 +574,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "shudder",
@@ -580,7 +593,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "starz",
@@ -747,7 +761,8 @@
     "auth": "none",
     "access": "geo",
     "priority": 50,
-    "note": "VOD geo-gated (yt-dlp extractor); live channels stream worldwide - FTA reads the lineup JSON + media validation API directly"
+    "note": "VOD geo-gated (yt-dlp extractor); live channels stream worldwide - FTA reads the lineup JSON + media validation API directly",
+    "drm": "widevine"
   },
   {
     "id": "cbc",
@@ -934,7 +949,8 @@
     "auth": "cookies",
     "access": "open",
     "priority": 50,
-    "note": "episode lists are public; playback needs a free SBS session cookie (config/cookies/sbs.txt)"
+    "note": "episode lists are public; playback needs a free SBS session cookie (config/cookies/sbs.txt)",
+    "drm": "widevine"
   },
   {
     "id": "7plus",
@@ -952,7 +968,8 @@
     "auth": "none",
     "access": "open",
     "priority": 50,
-    "note": "episode pages via yt-dlp; show pages expand via the site CDN API"
+    "note": "episode pages via yt-dlp; show pages expand via the site CDN API",
+    "drm": "widevine"
   },
   {
     "id": "9now",
@@ -971,7 +988,8 @@
     "auth": "none",
     "access": "open",
     "priority": 50,
-    "note": "episode pages via yt-dlp; show pages expand via the 9Now API"
+    "note": "episode pages via yt-dlp; show pages expand via the 9Now API",
+    "drm": "widevine"
   },
   {
     "id": "10play",
@@ -1045,7 +1063,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "full episodes need a TVNZ+ account session (config/cookies/tvnz.txt)"
+    "note": "full episodes need a TVNZ+ account session (config/cookies/tvnz.txt)",
+    "drm": "widevine"
   },
   {
     "id": "threenow",
@@ -1063,7 +1082,8 @@
     "auth": "none",
     "access": "open",
     "priority": 50,
-    "note": "catalog is public; protected streams are not supported in this build"
+    "note": "catalog is public; streams use the key layer",
+    "drm": "widevine"
   },
   {
     "id": "maoriplus",
@@ -1176,7 +1196,8 @@
     "auth": "none",
     "access": "preview",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "binge",
@@ -1195,7 +1216,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "kayo",
@@ -1214,7 +1236,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "foxtelnow",
@@ -1233,7 +1256,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "optus-sport",
@@ -1252,7 +1276,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "arte",
@@ -1533,7 +1558,8 @@
     "auth": "none",
     "access": "open",
     "priority": 50,
-    "note": "yt-dlp extractor (vrtmax) covers episode pages"
+    "note": "yt-dlp extractor (vrtmax) covers episode pages",
+    "drm": "widevine"
   },
   {
     "id": "svtplay",
@@ -2047,7 +2073,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": ""
+    "note": "",
+    "drm": "widevine"
   },
   {
     "id": "wetv",
@@ -2885,7 +2912,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "hidive",
@@ -2904,7 +2932,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "dropout",
@@ -2940,7 +2969,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "fubo",
@@ -2959,7 +2989,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "sling",
@@ -2977,7 +3008,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "philo",
@@ -3014,7 +3046,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "hallmarkplus",
@@ -3321,7 +3354,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "acorn",
@@ -3344,7 +3378,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "docplay",
@@ -4764,7 +4799,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "trueid",
@@ -5138,7 +5174,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "fancode",
@@ -5348,7 +5385,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "dstv",
@@ -6866,7 +6904,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "wikimedia",
@@ -7107,7 +7146,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "timvision",
@@ -7198,7 +7238,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "screambox",
@@ -7547,7 +7588,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "altbalaji",
@@ -7675,7 +7717,8 @@
     "auth": "cookies",
     "access": "signin",
     "priority": 50,
-    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply"
+    "note": "registry coverage - yt-dlp extractor / generic resolver / region resolver apply",
+    "drm": "widevine"
   },
   {
     "id": "telasa",

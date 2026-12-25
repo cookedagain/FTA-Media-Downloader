@@ -2,4 +2,5 @@
 # Kept out of the repository/zip: scripts only, no binaries.
 requests>=2.32.5
 pycryptodome>=3.23.0
+pywidevine>=1.9.0,<2
 PySocks>=1.7.1
