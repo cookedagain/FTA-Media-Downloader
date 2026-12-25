@@ -41,7 +41,8 @@ class QueueItem:
             "status": self.status, "progress": self.progress, "error": self.error,
             "files": self.files, "created": self.created, "started": self.started,
             "finished": self.finished, "duration": self.duration,
-            "job_id": self.job_id, "speed": self.speed, "eta": self.eta,
+            "job_id": self.job_id, "sub_id": self.sub_id,
+            "speed": self.speed, "eta": self.eta,
         }
 
 
@@ -60,6 +61,7 @@ class DownloadQueue:
         self._lock = threading.Lock()
         self._pending = queue_mod.Queue()
         self._workers = []
+        self._worker_stops = {}
         self._listeners = []
         self._stopping = False
         self._canceled = set()
@@ -86,6 +88,10 @@ class DownloadQueue:
         with self._lock:
             for it in self.items:
                 if it.url == url and it.status in ("queued", "resolving", "downloading"):
+                    same_job = not job_id or not it.job_id or it.job_id == job_id
+                    same_sub = not sub_id or not it.sub_id or it.sub_id == sub_id
+                    if not (same_job and same_sub):
+                        continue
                     if sub_id and not it.sub_id:
                         it.sub_id, it.sub_entry = sub_id, sub_entry
                     if job_id and not it.job_id:
@@ -166,16 +172,26 @@ class DownloadQueue:
         return not self._pause.is_set()
 
     def start(self):
-        if self._workers:
-            return
-        for i in range(self.max_workers):
-            self._spawn()
+        with self._lock:
+            self._stopping = False
+            live = []
+            for t in self._workers:
+                if t.is_alive():
+                    live.append(t)
+                else:
+                    self._worker_stops.pop(t, None)
+            self._workers = live
+            while len(self._workers) < self.max_workers:
+                self._spawn()
 
     def _spawn(self):
-        t = threading.Thread(target=self._worker, name="fta-worker-%d" % len(self._workers),
+        stop = threading.Event()
+        t = threading.Thread(target=self._worker, args=(stop,),
+                             name="fta-worker-%d" % len(self._workers),
                              daemon=True)
-        t.start()
+        self._worker_stops[t] = stop
         self._workers.append(t)
+        t.start()
 
     def set_max_workers(self, n: int):
         """Change the live worker count (settings apply immediately)."""
@@ -185,32 +201,70 @@ class DownloadQueue:
             return
         with self._lock:
             self.max_workers = n
-            live = [t for t in self._workers if t.is_alive()]
-            self._workers = live
+            for t in list(self._workers):
+                if not t.is_alive():
+                    self._worker_stops.pop(t, None)
+            self._workers = [t for t in self._workers if t.is_alive()]
+            while len(self._workers) > n:
+                t = self._workers.pop()
+                ev = self._worker_stops.pop(t, None)
+                if ev is not None:
+                    ev.set()
             while len(self._workers) < n:
                 self._spawn()
-            while len(self._workers) > n:
-                self._workers.pop()
-                self._pending.put(None)
 
     def stop(self):
-        self._stopping = True
-        self._pause.set()
-        for it in list(self.items):
-            if it.status in ("queued", "resolving", "downloading"):
-                it.cancel_event.set()
-        for _ in self._workers:
-            self._pending.put(None)
+        canceled = []
+        with self._lock:
+            self._stopping = True
+            self._pause.set()
+            for it in list(self.items):
+                if it.status == "queued":
+                    it.cancel_event.set()
+                    it.status = "canceled"
+                    it.error = "canceled"
+                    it.finished = time.time()
+                    canceled.append(it)
+                elif it.status in ("resolving", "downloading"):
+                    it.cancel_event.set()
+            workers = list(self._workers)
+            for t in workers:
+                ev = self._worker_stops.pop(t, None)
+                if ev is not None:
+                    ev.set()
+                self._pending.put(None)
+            self._workers = []
+        for it in canceled:
+            self._emit("update", it)
+            self._emit("done", it)
 
     # ---- worker ----
-    def _worker(self):
+    def _worker(self, stop=None):
+        stop = stop or threading.Event()
         while True:
-            self._pause.wait()
-            item_id = self._pending.get()
-            if item_id is None or self._stopping:
+            while not self._pause.wait(0.2):
+                if self._stopping or stop.is_set():
+                    return
+            if self._stopping or stop.is_set():
                 return
-            self._pause.wait()
-            if self._stopping:
+            try:
+                item_id = self._pending.get(timeout=0.2)
+            except queue_mod.Empty:
+                continue
+            if item_id is None:
+                if self._stopping or stop.is_set():
+                    return
+                continue
+            if self._stopping or stop.is_set():
+                if not self._stopping:
+                    self._pending.put(item_id)
+                return
+            while not self._pause.wait(0.2):
+                if self._stopping or stop.is_set():
+                    break
+            if self._stopping or stop.is_set():
+                if not self._stopping:
+                    self._pending.put(item_id)
                 return
             item = self._by_id.get(item_id)
             if not item or item.status == "canceled" or item_id in self._canceled:

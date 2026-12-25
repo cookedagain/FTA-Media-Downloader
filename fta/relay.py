@@ -177,6 +177,20 @@ def healthy_relays():
     return rows if rows else all_rows
 
 
+def _region_ok(region: str, country: str) -> bool:
+    """True when an exit country matches the relay's configured region."""
+    region = (region or "").strip().upper()
+    country = (country or "").strip().upper()
+    if not country:
+        return False
+    if not region:
+        return True
+    if country == region:
+        return True
+    aliases = {"UK": "GB", "GB": "UK"}
+    return aliases.get(region) == country
+
+
 def health_pass(timeout: int = 20, log=None) -> list:
     """Check every user relay's exit; mark it healthy/dead with timestamps.
     Dead relays are skipped for routing until they pass again. -> results."""
@@ -190,7 +204,7 @@ def health_pass(timeout: int = 20, log=None) -> list:
         try:
             info = check_relay(r["url"], timeout=timeout)
             country = (info or {}).get("country") or ""
-            ok = bool(country)
+            ok = _region_ok(r.get("region") or "", country)
         except Exception:
             ok = False
         updates[r.get("id")] = {"healthy": bool(ok), "last_checked": now,
@@ -361,17 +375,23 @@ def benchmark_relays(relay_id: str = "", region: str = "", timeout: int = 15,
     updates = {}
     for r in targets:
         res = benchmark_relay(r.get("url") or "", timeout=timeout)
+        matched = bool(res.get("ok")) and _region_ok(
+            r.get("region") or "", res.get("country") or "")
+        err = res.get("error") or ""
+        if res.get("ok") and not matched:
+            err = "exit country %s does not match region %s" % (
+                (res.get("country") or "unknown"), (r.get("region") or "unknown"))
         updates[r.get("id")] = {
-            "healthy": bool(res.get("ok")), "last_checked": now,
+            "healthy": matched, "last_checked": now,
             "latency": res.get("latency", 0), "latency_at": now,
             "ok": bool(res.get("ok")), "country": res.get("country") or "",
             "ip": res.get("ip") or "",
         }
         results.append({
             "id": r.get("id"), "region": r.get("region") or "",
-            "url": r.get("url") or "", "ok": bool(res.get("ok")),
+            "url": r.get("url") or "", "ok": matched,
             "latency": res.get("latency", 0), "country": res.get("country") or "",
-            "ip": res.get("ip") or "", "error": res.get("error") or "",
+            "ip": res.get("ip") or "", "error": err,
         })
         if log:
             log.info("relay %s: %s in %.2fs%s" % (

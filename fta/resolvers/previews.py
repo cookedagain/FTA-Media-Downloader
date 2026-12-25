@@ -16,6 +16,29 @@ from ..model import MediaPlan, StreamVariant, ResolveError
 
 OG_TITLE_RX = re.compile(r'property="og:title" content="([^"]+)"')
 OG_VIDEO_RX = re.compile(r'property="og:video(?::url|:secure_url)?" content="([^"]+)"')
+_META_TAG_RX = re.compile(r"<meta\b[^>]*>", re.I)
+_META_ATTR_RX = re.compile(r'([a-zA-Z0-9:_-]+)\s*=\s*("([^"]*)"|\'([^\']*)\')')
+
+
+def _meta_content(text: str, keys: tuple) -> str:
+    """Content of the first og: meta tag matching |keys|, regardless of
+    attribute order or quote style."""
+    for tag in _META_TAG_RX.findall(text or ""):
+        attrs = {}
+        for m in _META_ATTR_RX.finditer(tag):
+            attrs[m.group(1).lower()] = m.group(3) if m.group(3) is not None else m.group(4)
+        prop = (attrs.get("property") or attrs.get("name") or "").strip().lower()
+        if prop in keys and attrs.get("content") is not None:
+            return attrs["content"]
+    return ""
+
+
+def _og_title(text: str) -> str:
+    return _meta_content(text, ("og:title",))
+
+
+def _og_video(text: str) -> str:
+    return _meta_content(text, ("og:video", "og:video:url", "og:video:secure_url"))
 
 PPLUS_PREVIEW_RX = re.compile(
     r"https://splice\.paramountplus\.com/api/sas/show/\d+/[A-Z]{2}/[a-z-]+/previewhls")
@@ -110,8 +133,7 @@ def pplus_preview(url, log=None):
             region, lang = pplus_region(url)
             media = ("https://splice.paramountplus.com/api/sas/show/%s/%s/%s/previewhls"
                      % (sid.group(1), region, lang))
-    og = OG_TITLE_RX.search(text)
-    raw_title = html.unescape(og.group(1)) if og else ""
+    raw_title = _og_title(text)
     title = clean_title(raw_title)
     me = PPLUS_EP_RE.match(title)
     if me:
@@ -126,9 +148,9 @@ def apple_preview(url, log=None):
         text = net.fetch_text(url, timeout=30)
     except Exception as e:
         raise ResolveError("couldn't read the Apple TV+ page: %s" % e)
-    og = OG_TITLE_RX.search(text)
-    m = OG_VIDEO_RX.search(text)
-    if not m:
+    raw_title = _og_title(text)
+    media = _og_video(text)
+    if not media:
         shows = APPLE_SHOW_LINK_RX.search(text)
         if not shows:
             raise ResolveError("Apple TV+ hasn't put a public preview on that page - its "
@@ -140,14 +162,17 @@ def apple_preview(url, log=None):
             text = net.fetch_text(show_url, timeout=30)
         except Exception as e:
             raise ResolveError("couldn't read the Apple TV+ show page: %s" % e)
-        m = OG_VIDEO_RX.search(text)
-        if not m:
+        media = _og_video(text)
+        if not media:
             raise ResolveError("Apple TV+ hasn't put a public preview on that page - its "
                                "full episodes and films need an Apple account.")
-    raw_title = html.unescape(og.group(1)) if og else ""
+        # the trailer belongs to the show page, so prefer its title too
+        show_title = _og_title(text)
+        if show_title:
+            raw_title = show_title
     title = clean_title(raw_title)
-    return _plan("appletv", "Apple TV+", url, title, html.unescape(m.group(1)),
-                 "hls" if ".m3u8" in m.group(1) else "mp4", log,
+    return _plan("appletv", "Apple TV+", url, title, html.unescape(media),
+                 "hls" if ".m3u8" in media else "mp4", log,
                  label="public preview only; the full title needs an Apple account",
                  prove=False)
 
@@ -157,13 +182,12 @@ def netflix_preview(url, log=None):
         text = _read_page(url)
     except Exception as e:
         raise ResolveError("couldn't read the Netflix page: %s" % e)
-    m = OG_VIDEO_RX.search(text)
-    if not m:
+    media = _og_video(text)
+    if not media:
         raise ResolveError("Netflix hasn't put a public preview on that page - its "
                            "full titles need a Netflix account.")
-    og = OG_TITLE_RX.search(text)
-    title = clean_title(og.group(1) if og else "")
-    return _plan("netflix", "Netflix", url, title, html.unescape(m.group(1)), "mp4", log,
+    title = clean_title(_og_title(text))
+    return _plan("netflix", "Netflix", url, title, html.unescape(media), "mp4", log,
                  label="public preview only; the full title needs a Netflix account")
 
 
@@ -200,8 +224,7 @@ def plex_preview(url, log=None):
     media = ("https://vod.provider.plex.tv/library/metadata/%s/extras/%s/parts/hls.m3u8"
              "?includeAllStreams=1&x-plex-product=Plex+Mediaverse&x-plex-token=%s"
              % (m.group(1), m.group(2), tok))
-    og = OG_TITLE_RX.search(text)
-    title = clean_title(og.group(1) if og else "")
+    title = clean_title(_og_title(text))
     return _plan("plex", "Plex", url, title, media, "hls", log,
                  label="public trailer only; Plex's free films and shows need a Plex account")
 
@@ -216,8 +239,7 @@ def stan_preview(url, log=None):
         raise ResolveError("Stan hasn't put a public trailer on that page - its shows "
                            "and films need a Stan account.")
     label = html.unescape(m.group(2)).strip()
-    og = OG_TITLE_RX.search(text)
-    title = clean_title(og.group(1) if og else "", stan=True)
+    title = clean_title(_og_title(text), stan=True)
     name = "%s - %s" % (title or "Stan", label) if label else (title or "Stan trailer")
     plan = MediaPlan(
         service="stan", service_name="Stan", title=name, page_url=url,

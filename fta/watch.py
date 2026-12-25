@@ -136,6 +136,7 @@ def check(watch_id: str, queue=None, resolve=None, log=None, download=None) -> d
     new_urls = list(url_by_key.values())
     files = []
     delivered = set()
+    last_error = ""
     if new_urls and download is not None:
         for k, u in url_by_key.items():
             try:
@@ -148,13 +149,18 @@ def check(watch_id: str, queue=None, resolve=None, log=None, download=None) -> d
                 if got or (isinstance(res, dict) and res.get("ok", True)):
                     delivered.add(k)
                     files.extend(got)
+                else:
+                    last_error = "download produced no file"
             except Exception as ex:
+                last_error = str(ex)[:120]
                 if log:
                     log.warn("watch download failed for %s: %s" % (u[:90], ex))
     else:
         if new_urls and queue is not None:
             if _enqueue(new_urls, queue, log=log):
                 delivered.update(url_by_key.keys())
+            else:
+                last_error = "couldn't queue new episodes"
         elif not new_urls:
             pass
         elif queue is None:
@@ -167,20 +173,22 @@ def check(watch_id: str, queue=None, resolve=None, log=None, download=None) -> d
         items = load()
         cur = next((i for i in items if i.get("id") == watch_id), None)
         if cur is None:
-            cur = item
-            items.append(cur)
+            # removed while resolving - never resurrect it
+            return {"ok": False, "error": "watch item was removed",
+                    "item": item.get("title") or "", "new": len(new_urls),
+                    "urls": new_urls, "files": files}
         merged = list(cur.get("episodes") or [])
         for k in now_keys:
             if k in delivered and k not in merged:
                 merged.append(k)
         cur["episodes"] = merged
         cur["last_checked"] = int(time.time())
-        cur["last_error"] = ""
+        cur["last_error"] = last_error
         cur["title"] = cur.get("title") or plan.title or cur["title"]
         save(items)
-    item = cur
-    return {"ok": True, "item": item["title"], "new": len(new_urls),
-            "urls": new_urls, "files": files}
+        title = cur["title"]
+    return {"ok": True, "item": title, "new": len(new_urls),
+            "urls": new_urls, "files": files, "error": last_error}
 
 
 def check_all(queue=None, resolve=None, log=None, download=None) -> list:

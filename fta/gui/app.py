@@ -53,6 +53,10 @@ ACCESS_LABEL = {
 class FtaApp:
     def __init__(self, root: tk.Tk, smoke=False):
         self.root = root
+        try:
+            root._fta_app = self
+        except Exception:
+            pass
         self.smoke = smoke
         self.events = qmod.Queue()
         self._ui_q = qmod.Queue()
@@ -1106,19 +1110,31 @@ class FtaApp:
                     text="checking services... %d/%d" % (d, t)))
 
         def work():
-            res = health.sweep(targets, workers=8, store=True,
-                               stop_event=stop, progress=progress)
-            counts = health.summary(res)
+            res = []
+            counts = {}
+            err = None
+            try:
+                res = health.sweep(targets, workers=8, store=True,
+                                   stop_event=stop, progress=progress)
+                counts = health.summary(res)
+            except Exception as ex:
+                err = ex
 
             def done():
                 self._checking = False
                 self._svc_stop = None
-                self.check_btn.configure(text="Check listed (live sweep)")
-                self._fill_services()
-                txt = "sweep stopped: %d checked" % len(res) if stop.is_set() else "sweep done"
-                if counts:
-                    txt += ": " + ", ".join("%s=%d" % kv for kv in sorted(counts.items()))
-                self.status_lbl.configure(text=txt)
+                try:
+                    self.check_btn.configure(text="Check listed (live sweep)")
+                    self._fill_services()
+                    if err is not None:
+                        self.status_lbl.configure(text="sweep failed: %s" % str(err)[:100])
+                        return
+                    txt = "sweep stopped: %d checked" % len(res) if stop.is_set() else "sweep done"
+                    if counts:
+                        txt += ": " + ", ".join("%s=%d" % kv for kv in sorted(counts.items()))
+                    self.status_lbl.configure(text=txt)
+                except Exception:
+                    pass
             self._ui_call(done)
         threading.Thread(target=work, daemon=True).start()
 
@@ -1279,7 +1295,7 @@ class FtaApp:
 
     def on_cookies(self):
         from . import dialogs
-        dialogs.cookie_dialog(self.root)
+        dialogs.cookie_dialog(self.root, on_changed=self._refresh_tiles)
 
     def on_device(self):
         from . import dialogs
@@ -1328,7 +1344,14 @@ class FtaApp:
 
     def on_restore(self):
         from . import dialogs
-        dialogs.maintenance_dialog(self.root, log_path="restore")
+        dialogs.maintenance_dialog(self.root, log_path="restore",
+                                   on_restored=self._after_restore)
+
+    def _after_restore(self):
+        self._after_settings()
+        self._fill_library()
+        self._fill_services()
+        self.status_lbl.configure(text="backup restored")
 
     def on_export_log(self):
         from . import dialogs
@@ -1474,6 +1497,8 @@ class FtaApp:
         items = [it for it in self._sel_items() if it.status in ("error", "canceled")]
         for item in items:
             self.q.add(item.url)
+            if getattr(self, "_last_error_item", None) is item:
+                self._hide_error()
         if items:
             self.status_lbl.configure(text="retrying %d item(s)..." % len(items))
 
@@ -1482,6 +1507,8 @@ class FtaApp:
                  if it.status in ("error", "canceled")]
         for item in items:
             self.q.add(item.url)
+            if getattr(self, "_last_error_item", None) is item:
+                self._hide_error()
         self.status_lbl.configure(
             text=("retrying %d failed item(s)" % len(items)) if items
             else "no failed items to retry")
@@ -1505,19 +1532,22 @@ class FtaApp:
         self.on_fetch()
 
     def on_fetch(self):
-        urls = []
+        lines = []
         raw = self._omni()
         if not raw:
             return
         for part in raw.replace("\r", "\n").split("\n"):
             part = part.strip()
             if part:
-                urls.append(part)
-        if urls and not any(self._looks_like_url(u) for u in urls):
+                lines.append(part)
+        if not lines:
+            return
+        urls = [u for u in lines if self._looks_like_url(u)]
+        if not urls:
             self._set_omni("")
             self._update_detected("")
             from . import dialogs
-            dialogs.discover_dialog(self.root, query=" ".join(urls), queue=self.q)
+            dialogs.discover_dialog(self.root, query=" ".join(lines), queue=self.q)
             self.status_lbl.configure(text="searching titles...")
             return
         self._clear_omni()
@@ -1559,6 +1589,8 @@ class FtaApp:
             self._items.pop(item.id, None)
             if item.id in self._q_all_order:
                 self._q_all_order.remove(item.id)
+            if getattr(self, "_last_error_item", None) is item:
+                self._hide_error()
             try:
                 self.tree.delete(item.id)
             except tk.TclError:
@@ -1751,9 +1783,11 @@ class FtaApp:
     def _apply(self, kind, item):
         iid = item.id
         if kind == "remove":
-            self._items.pop(iid, None)
+            gone = self._items.pop(iid, None)
             if iid in self._q_all_order:
                 self._q_all_order.remove(iid)
+            if getattr(self, "_last_error_item", None) is gone:
+                self._hide_error()
             try:
                 self.tree.delete(iid)
             except tk.TclError:
@@ -1845,7 +1879,8 @@ class FtaApp:
         except OSError:
             sig = (str(hp), 0, 0)
         cache = getattr(self, "_lib_hist_cache", None)
-        if cache and cache[0] == sig:
+        fresh_hist = not (cache and cache[0] == sig)
+        if not fresh_hist:
             recs = list(cache[1])
         else:
             try:
@@ -1887,7 +1922,8 @@ class FtaApp:
             shown += 1
         if hasattr(self, "lib_lbl"):
             self.lib_lbl.configure(text="%d shown / %d" % (shown, len(recs)))
-        self._fill_recent()
+        if fresh_hist:
+            self._fill_recent()
 
     def _schedule_services(self):
         if self._search_after is not None:

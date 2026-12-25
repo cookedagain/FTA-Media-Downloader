@@ -118,6 +118,11 @@ def resolve_feed(url: str, log=None, page_text=None):
     """Resolve a page that links a feed, or a feed URL directly. None if none found."""
     feed_url = ""
     if page_text is not None:
+        if FEED_START_RX.search(page_text[:2000]):
+            plan = _plan_from_feed(url, url, page_text, log)
+            if plan is None:
+                raise ResolveError("that feed carries no media items")
+            return plan
         feed_url = find_feed_url(page_text, url)
         if not feed_url:
             return None

@@ -33,7 +33,7 @@ KEY_LAYER_UNAVAILABLE = (
 _PSSH_RE = re.compile(r"<cenc:pssh[^>]*>\s*([A-Za-z0-9+/=\s]+?)\s*</cenc:pssh>")
 _MPD_KID_RE = re.compile(r'default_KID="([0-9a-fA-F-]{32,36})"')
 _WV_SYSTEM_ID = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
-_PR_SYSTEM_ID = "9a04f389-62d2-423f-acda-a95f1cbf0e9a"
+_PR_SYSTEM_ID = "9a04f379-89d6-4d57-b7ce-8c2a9a57e7b4"
 # License endpoint spelled out in the manifest itself: LaURL attribute
 # (older MPDs) / <LaURL> element / drm:license element.
 _MPD_LAURL_RE = re.compile(
@@ -50,7 +50,28 @@ def _kid_bytes(kid: str) -> bytes:
     return bytes.fromhex(k)
 
 
-_PR_KID_RE = re.compile(rb"<KID[^>]*>([^<]+)</KID>")
+_PR_KID_RE = re.compile(r"<KID[^>]*>\s*([^<]+?)\s*</KID>", re.I)
+_PR_KID_ATTR_RE = re.compile(r"<KID[^>]*\bVALUE\s*=\s*[\"']([^\"']+)[\"']", re.I)
+
+
+def _pr_record_text(data: bytes) -> str:
+    """Decode a PlayReady PRO record (normally UTF-16LE XML, sometimes UTF-8)."""
+    if not data:
+        return ""
+    encodings = []
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings = ["utf-16"]
+    elif b"\x00" in data:
+        encodings = ["utf-16le", "utf-16be", "utf-16"]
+    encodings.append("utf-8")
+    for enc in encodings:
+        try:
+            text = data.decode(enc)
+        except Exception:
+            continue
+        if "<" in text:
+            return text.lstrip("\ufeff")
+    return data.decode("utf-8", errors="replace").lstrip("\ufeff")
 
 
 def parse_playready_pssh(pssh_b64: str) -> str:
@@ -86,10 +107,11 @@ def parse_playready_pssh(pssh_b64: str) -> str:
             data = raw[pos + 4:pos + 4 + size]
             pos += 4 + size
             if _type == 1:
-                m = _PR_KID_RE.search(data)
+                text = _pr_record_text(data)
+                m = _PR_KID_RE.search(text) or _PR_KID_ATTR_RE.search(text)
                 if not m:
                     return ""
-                guid = base64.b64decode(m.group(1))
+                guid = base64.b64decode("".join(m.group(1).split()))
                 if len(guid) != 16:
                     return ""
                 std = (bytes((guid[3], guid[2], guid[1], guid[0]))
@@ -364,31 +386,52 @@ def parse_mpd_protection(mpd_text: str) -> dict:
 def parse_hls_protection(m3u8_text: str) -> dict:
     out = {"pssh": "", "kid": "", "system": ""}
     for line in m3u8_text.splitlines():
-        if line.startswith("#EXT-X-KEY") or line.startswith("#EXT-X-SESSION-KEY"):
-            m = re.search(r"METHOD=([A-Z0-9-]+)", line)
-            if m and m.group(1) not in ("NONE",):
-                out["system"] = "widevine" if "WIDEVINE" in line.upper() or "SAMPLE-AES" in line.upper() else m.group(1).lower()
-            km = re.search(r"URI=\"skd://([^\"]+)\"", line)
-            if km:
-                out["kid"] = km.group(1)
-            dm = re.search(r'URI="data:[^",]*;base64,([^"]+)"', line, re.I)
-            if dm:
-                import base64
-                try:
-                    raw = base64.b64decode(dm.group(1))
-                except Exception:
-                    raw = b""
-                if len(raw) >= 32 and raw[4:8] == b"pssh":
-                    size = int.from_bytes(raw[:4], "big")
-                    if 0 < size <= len(raw):
-                        raw = raw[:size]
+        if not (line.startswith("#EXT-X-KEY") or line.startswith("#EXT-X-SESSION-KEY")):
+            continue
+        mm = re.search(r"METHOD=([A-Z0-9-]+)", line)
+        method = mm.group(1).upper() if mm else ""
+        if method in ("", "NONE", "AES-128"):
+            continue
+        kfm = re.search(r'KEYFORMAT="([^"]+)"', line, re.I)
+        keyformat = kfm.group(1) if kfm else ""
+        km = re.search(r'URI="skd://([^"]+)"', line, re.I)
+        data_uri = re.search(r'URI="data:[^",]*;base64,([^"]+)"', line, re.I)
+        system = ""
+        if ("WIDEVINE" in keyformat.upper()
+                or "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" in keyformat.lower()):
+            system = "widevine"
+        elif ("FAIRPLAY" in keyformat.upper()
+              or "com.apple.streamingkeydelivery" in keyformat.lower()
+              or km):
+            system = "fairplay"
+        elif "PLAYREADY" in keyformat.upper():
+            system = "playready"
+        else:
+            system = "widevine"
+        if data_uri:
+            import base64
+            try:
+                raw = base64.b64decode(data_uri.group(1))
+            except Exception:
+                raw = b""
+            if len(raw) >= 32 and raw[4:8] == b"pssh":
+                size = int.from_bytes(raw[:4], "big")
+                if 0 < size <= len(raw):
+                    raw = raw[:size]
+                if not out["pssh"]:
                     out["pssh"] = base64.b64encode(raw).decode("ascii")
-                    out["system"] = "widevine"
+                    out["system"] = system or "widevine"
+        if km and not out["kid"]:
+            out["kid"] = km.group(1)
+            if not out["system"]:
+                out["system"] = "fairplay"
+        if not out["system"]:
+            out["system"] = system
     return out
 
 
 def probe_protection(manifest_url: str, headers=None, timeout: int = 20,
-                     log=None, route=None) -> dict:
+                     log=None, route=None, cookie_file=None) -> dict:
     """Fetch a manifest and extract protection data from it (auto layer).
 
     Returns {"pssh", "kid", "system", "license_url"} (any field may be "")
@@ -397,8 +440,9 @@ def probe_protection(manifest_url: str, headers=None, timeout: int = 20,
     """
     from . import net
     try:
-        kw = {"headers": headers, "timeout": timeout}
-        if route:
+        kw = {"headers": headers, "timeout": timeout,
+              "cookie_file": cookie_file or None}
+        if route is not None:
             kw["route"] = route
         _url, _st, body = net.request_bytes(manifest_url, **kw)
         text = body.decode("utf-8", errors="replace")
@@ -521,7 +565,7 @@ def fetch_keys(pssh_b64: str, license_url: str, service: str = "",
         kw = {"data": challenge, "method": "POST",
               "headers": build_license_headers(service, headers),
               "timeout": timeout, "cookie_file": cookie_file}
-        if route:
+        if route is not None:
             kw["route"] = route
         _url, _st, body = net.request_bytes(license_url, **kw)
         keys = sess.parse_license(body)
@@ -583,6 +627,8 @@ def add_manual_key(text: str, service: str = "") -> tuple:
         return False, ("expected KID:KEY (32-hex key id, 32-hex key), "
                        "e.g. 11223344556677889900aabbccddeeff:a1b2...")
     kid = normalize_kid(m.group(1))
+    if not re.fullmatch(r"[0-9a-f]{32}", kid):
+        return False, "invalid key id: expected 32 hex digits"
     put_cached_keys([{"kid": kid, "key": m.group(2), "type": "CONTENT"}],
                     kid=kid, service=service or "manual")
     return True, "key saved for %s" % kid
@@ -620,7 +666,8 @@ def remove_manual_key(kid: str) -> bool:
     with config.STATE_LOCK:
         cache = load_key_cache()
         cid = cache_id_for(kid=kid)
-        if cid in cache and cache[cid].get("service") == "manual":
+        hit = cache.get(cid)
+        if isinstance(hit, dict) and hit.get("service") == "manual":
             del cache[cid]
             save_key_cache(cache)
             return True

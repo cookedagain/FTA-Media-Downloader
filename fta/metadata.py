@@ -22,7 +22,12 @@ TVMAZE_SEARCH = "https://api.tvmaze.com/search/shows?q={q}"
 
 _EP_RX = re.compile(r"\b[Ss](\d{1,2})\s*[.\- ]?[Ee](\d{1,3})\b")
 _YEAR_RX = re.compile(r"\b(19\d{2}|20\d{2})\b")
-_BAD = re.compile(r'[\\/:*?"<>|]+')
+_BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]+')
+_WIN_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(("COM%d" % i) for i in range(1, 10)),
+    *(("LPT%d" % i) for i in range(1, 10)),
+}
 
 
 def _cache_path():
@@ -69,7 +74,10 @@ def safe_component(text: str, fallback: str = "Untitled") -> str:
     """A safe single file/folder name component (Windows rules)."""
     s = _BAD.sub(" ", str(text or ""))
     s = re.sub(r"\s+", " ", s).strip(" .")
-    return s[:100] or fallback
+    if s and s.split(".", 1)[0].strip().upper() in _WIN_RESERVED:
+        s = s + "_"
+    s = s[:100].strip(" .")
+    return s or fallback
 
 
 def library_target_parts(title: str, layout: str = "flat"):
@@ -100,9 +108,10 @@ def tvmaze_lookup(title: str, timeout: int = 15) -> dict:
     q = split_series_title(title)["show"].strip().lower()
     if not q:
         return {}
-    cache = _load_cache()
-    if q in cache:
-        return cache[q]
+    with config.STATE_LOCK:
+        cache = _load_cache()
+        if q in cache:
+            return cache[q]
     from . import net
     try:
         from urllib.parse import quote
@@ -111,23 +120,25 @@ def tvmaze_lookup(title: str, timeout: int = 15) -> dict:
     except Exception:
         return {}
     if not isinstance(rows, list) or not rows:
-        cache[q] = {}
+        out = {}
+    else:
+        show = (rows[0] or {}).get("show") or {}
+        out = {
+            "tvmaze_id": show.get("id"),
+            "name": show.get("name") or "",
+            "premiered": show.get("premiered") or "",
+            "year": int(str(show.get("premiered") or "0")[:4] or 0) or None,
+            "network": ((show.get("network") or {}).get("name")
+                        or ((show.get("webChannel") or {}).get("name") or "")),
+            "genres": list((show.get("genres") or [])),
+            "summary": re.sub(r"<[^>]+>", "", str(show.get("summary") or "")).strip()[:1200],
+            "url": show.get("url") or "",
+        }
+    # re-read under the lock so concurrent lookups don't overwrite each other
+    with config.STATE_LOCK:
+        cache = _load_cache()
+        cache[q] = out
         _save_cache(cache)
-        return {}
-    show = (rows[0] or {}).get("show") or {}
-    out = {
-        "tvmaze_id": show.get("id"),
-        "name": show.get("name") or "",
-        "premiered": show.get("premiered") or "",
-        "year": int(str(show.get("premiered") or "0")[:4] or 0) or None,
-        "network": ((show.get("network") or {}).get("name")
-                    or ((show.get("webChannel") or {}).get("name") or "")),
-        "genres": list((show.get("genres") or [])),
-        "summary": re.sub(r"<[^>]+>", "", str(show.get("summary") or "")).strip()[:1200],
-        "url": show.get("url") or "",
-    }
-    cache[q] = out
-    _save_cache(cache)
     return out
 
 
@@ -147,7 +158,7 @@ def write_nfo(path, plan, meta=None, kind: str = "movie") -> str:
     root = ET.Element("episodedetails" if kind == "episode" else "movie")
     if kind == "episode":
         _sub(root, "showtitle", info.get("name") or split["show"])
-        _sub(root, "title", plan.title or p.stem)
+        _sub(root, "title", split.get("after") or plan.title or p.stem)
         _sub(root, "season", split["season"])
         _sub(root, "episode", split["episode"])
         if info.get("tvmaze_id"):
@@ -173,7 +184,7 @@ def write_nfo(path, plan, meta=None, kind: str = "movie") -> str:
     ET.indent(root)
     xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n' + \
         ET.tostring(root, encoding="unicode")
-    nfo.write_text(xml, encoding="utf-8")
+    config.atomic_write_text(nfo, xml)
     return str(nfo)
 
 

@@ -1,8 +1,26 @@
 """Core data model: what FTA resolved and how to fetch it."""
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field, asdict
+
+_QUALITY_P_RE = re.compile(r"(\d{3,4})\s*p\b", re.I)
+_QUALITY_WXH_RE = re.compile(r"(\d{3,4})\s*[x×]\s*(\d{3,4})", re.I)
+_QUALITY_NUM_RE = re.compile(r"^\s*(\d{3,4})\s*$")
+
+
+def quality_height(text: str) -> int:
+    """Height in pixels from a quality label ('1080p', '1920x1080', '720')."""
+    s = str(text or "")
+    m = _QUALITY_WXH_RE.search(s)
+    if m:
+        return int(m.group(2))
+    m = _QUALITY_P_RE.search(s)
+    if m:
+        return int(m.group(1))
+    m = _QUALITY_NUM_RE.match(s)
+    return int(m.group(1)) if m else 0
 
 
 class FtaError(Exception):
@@ -86,10 +104,11 @@ class MediaPlan:
             clear = [s for s in cands if not s.drm]
             if clear:
                 cands = clear
-        # page/embed fall last
+        # page/embed fall last; within a protocol prefer the highest quality
         order = {"hls": 0, "dash": 1, "mp4": 2, "webm": 3, "embed": 4, "page": 5}
         return sorted(cands, key=lambda s: (0 if not s.drm or allow_drm else 1,
-                                            order.get(s.kind, 9)))[0]
+                                            order.get(s.kind, 9),
+                                            -quality_height(s.quality)))[0]
 
 
 @dataclass

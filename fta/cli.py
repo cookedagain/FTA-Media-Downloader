@@ -126,9 +126,9 @@ def cmd_completion(args):
         print("    return 0")
         print("  fi")
         print("  case \"${COMP_WORDS[1]}\" in")
-        print("    get|batch) COMPREPLY=( $(compgen -W \"--out --audio --quality "
-              "--container --audio-format --audio-codec --audio-lang --subs "
-              "--sub-langs --threads --rate-limit --hook --archive\" -- \"$cur\") ) ;;")
+        print("    get|batch) COMPREPLY=( $(compgen -W \"--out --audio --duration "
+              "--quality --container --audio-format --audio-codec --audio-lang "
+              "--subs --sub-langs --threads --rate-limit --hook --archive\" -- \"$cur\") ) ;;")
         print("  esac")
         print("}")
         print("complete -F _fta_complete fta")
@@ -354,6 +354,7 @@ def cmd_batch(args):
     audio = True if args.audio else None
     hook = args.hook or None
     arch = True if getattr(args, "archive", False) else None
+    duration = int(getattr(args, "duration", 0) or 0)
     opts = _dl_opts(args)
     for i, u in enumerate(urls, 1):
         print("[%d/%d] %s" % (i, len(urls), u[:110]))
@@ -368,8 +369,8 @@ def cmd_batch(args):
                         p2 = pipeline.resolve(eu, log=log)
                         r = pipeline.download(p2, outdir=args.out, log=log,
                                               progress=lambda *a: None, audio_only=audio,
-                                              post_hook=hook, archive_mode=arch,
-                                              **opts)
+                                              post_hook=hook, duration=duration,
+                                              archive_mode=arch, **opts)
                         print("  ep %d/%d -> %s" % (j, len(eps),
                                                     ", ".join(r.get("files", [])) or "(nothing)"))
                         ok += 1
@@ -379,8 +380,8 @@ def cmd_batch(args):
                 continue
             res = pipeline.download(plan, outdir=args.out, log=log,
                                     progress=lambda *a: None, audio_only=audio,
-                                    post_hook=hook, archive_mode=arch,
-                                    **opts)
+                                    post_hook=hook, duration=duration,
+                                    archive_mode=arch, **opts)
             print("  saved:", ", ".join(res.get("files", [])) or "(nothing)")
             ok += 1
         except Exception as ex:
@@ -706,29 +707,26 @@ def cmd_update(args):
     out = ((p.stdout or "") + (p.stderr or "")).strip()
     for line in out.splitlines()[-3:]:
         print("  " + line)
-    if p.returncode != 0:
+    failed = p.returncode != 0
+    if failed:
         print("  yt-dlp update exited with status %d" % p.returncode)
     if args.force:
         from . import bootstrap
-        b = config.bin_dir()
-        for name in ("ffmpeg.exe", "ffprobe.exe", "N_m3u8DL-RE.exe"):
-            try:
-                (b / name).unlink()
-            except OSError:
-                pass
         try:
-            bootstrap.install_ffmpeg()
+            bootstrap.install_ffmpeg(force=True)
             print("  ffmpeg/ffprobe: latest build installed")
         except Exception as ex:
+            failed = True
             print("  ffmpeg reinstall failed: %s" % str(ex)[:120])
         try:
-            bootstrap.install_nm3u8dl()
+            bootstrap.install_nm3u8dl(force=True)
             print("  N_m3u8DL-RE: latest build installed")
         except Exception as ex:
+            failed = True
             print("  N_m3u8DL-RE reinstall failed: %s" % str(ex)[:120])
     for t in ("yt-dlp", "ffmpeg", "N_m3u8DL-RE"):
         print("%-12s %s" % (t, "ok" if engines.find_tool(t) else "MISSING"))
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_verify(args):
@@ -1094,7 +1092,7 @@ def cmd_doctor(args):
             sys.path.insert(0, str(libs_dir))
     except Exception:
         pass
-    for mod in ("requests", "socks", "pywidevine"):
+    for mod in ("requests", "socks", "Crypto", "pywidevine"):
         try:
             importlib.import_module(mod)
             libs.append("%s=ok" % mod)
@@ -1151,6 +1149,8 @@ def _main(argv=None):
     b.add_argument("--out", default=None)
     b.add_argument("--audio", action="store_true",
                    help="extract audio only (format from Settings > Audio)")
+    b.add_argument("--duration", type=int, default=0,
+                   help="cap each recording at N seconds (live taping)")
     b.add_argument("--hook", default="", help="post-download command ({file} {title} {service})")
     b.add_argument("--archive", action="store_true",
                    help="archive mode: save the source page snapshot + metadata hash")

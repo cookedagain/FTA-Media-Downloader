@@ -141,7 +141,12 @@ def import_text(service_id: str, text: str, domain: str = "") -> dict:
         sc = parse_set_cookie_lines(text) if "set-cookie:" in text.lower() else []
         if sc:
             for name, val, attrs in sc:
-                dom = attrs.get("domain") or ("." + (domain or (hosts[0] if hosts else "localhost")))
+                raw_dom = (attrs.get("domain") or domain
+                           or (hosts[0] if hosts else "localhost"))
+                dom = "." + str(raw_dom).strip().lstrip(".")
+                if hosts and not _domain_matches(dom, hosts):
+                    skipped += 1
+                    continue
                 path = attrs.get("path") or "/"
                 exp = 0
                 if attrs.get("max-age"):
@@ -270,8 +275,10 @@ def check(service_id: str, timeout: int = 25) -> dict:
         return {"ok": False, "expired": False, "sent": len(matched),
                 "message": ("saved cookies present (%d) but the check request failed: %s"
                             % (len(matched), str(ex)[:120]))}
-    low = (final or "").lower()
-    expired = any(h in low for h in login_hints)
+    from urllib.parse import urlsplit
+    path = urlsplit(final or url).path.lower()
+    segments = [seg for seg in path.split("/") if seg]
+    expired = any(h.strip("/").lower() in segments for h in login_hints)
     if expired:
         return {"ok": False, "expired": True, "sent": len(matched), "status": status,
                 "final": final,

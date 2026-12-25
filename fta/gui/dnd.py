@@ -19,7 +19,21 @@ def _read_dropped(path: str) -> str:
             for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.strip().lower().startswith("url="):
                     return line.split("=", 1)[1].strip()
-        if low.endswith((".txt", ".webloc")):
+        if low.endswith(".webloc"):
+            # macOS .webloc is a plist: <key>URL</key><string>https://...</string>
+            import html as _html
+            import re as _re
+            text = p.read_text(encoding="utf-8", errors="replace")
+            m = _re.search(
+                r"<key>\s*URL\s*</key>\s*<string>\s*(.*?)\s*</string>",
+                text, _re.S | _re.I)
+            if m:
+                return _html.unescape(m.group(1)).strip()
+            m = _re.search(r"<string>\s*(https?://.*?)\s*</string>",
+                           text, _re.S | _re.I)
+            if m:
+                return _html.unescape(m.group(1)).strip()
+        if low.endswith(".txt"):
             text = p.read_text(encoding="utf-8", errors="replace").strip()
             if text:
                 return text.splitlines()[0].strip()

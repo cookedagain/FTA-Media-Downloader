@@ -105,7 +105,7 @@ def fetch_keys_remote(pssh_b64: str, license_url: str, service: str = "",
     kw = {"data": challenge, "method": "POST", "timeout": timeout,
           "headers": keys.build_license_headers(service, headers),
           "cookie_file": cookie_file}
-    if route:
+    if route is not None:
         kw["route"] = route
     _u, _st, body = net.request_bytes(license_url, **kw)
     got = extract(session_id, body, timeout=timeout)

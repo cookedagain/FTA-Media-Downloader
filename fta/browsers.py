@@ -251,8 +251,8 @@ def read_chromium_hosts(hosts, db_path=None, root_dir=None, key=None,
                     stats["in_use"] = 1
                 continue
             try:
-                if key is None and root is not None:
-                    key = _chromium_master_key(root)
+                db_key = key if key is not None else (
+                    _chromium_master_key(root) if root is not None else b"")
                 con = sqlite3.connect(str(copy))
                 try:
                     cur = con.execute(
@@ -265,7 +265,7 @@ def read_chromium_hosts(hosts, db_path=None, root_dir=None, key=None,
                         if not plain and enc:
                             encb = bytes(enc)
                             try:
-                                plain = _decrypt_chromium(encb, key or b"", host)
+                                plain = _decrypt_chromium(encb, db_key or b"", host)
                             except Exception:
                                 plain = ""
                             if (not plain and encb[:3] == b"v20"

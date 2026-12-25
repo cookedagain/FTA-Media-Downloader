@@ -68,10 +68,10 @@ def make_headers(headers=None, referer=None):
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Drop user-supplied credentials before a redirect to another host."""
+    """Drop user-supplied credentials before a redirect to another origin."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and host_of(newurl) != host_of(req.full_url):
+        if new is not None and origin_of(newurl) != origin_of(req.full_url):
             for h in ("cookie", "authorization", "proxy-authorization"):
                 for container in (new.headers, new.unredirected_hdrs):
                     for k in list(container):
@@ -235,7 +235,7 @@ def _proxy_request(url, req_headers, data, method, timeout, proxy,
                 loc = (getattr(r, "headers", None) or {}).get("Location")
                 if loc:
                     nxt = urllib.parse.urljoin(current, loc)
-                    if host_of(nxt) != host_of(current):
+                    if origin_of(nxt) != origin_of(current):
                         headers = strip_credentials(headers)
                     if status == 303 or (status in (301, 302)
                                          and verb.upper() not in ("GET", "HEAD")):
@@ -390,3 +390,20 @@ def host_of(url):
         return (urllib.parse.urlsplit(url).hostname or "").lower()
     except ValueError:
         return ""
+
+
+def origin_of(url):
+    """(scheme, hostname, effective port) for redirect credential scoping."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        scheme = (p.scheme or "").lower()
+        host = (p.hostname or "").lower()
+        try:
+            port = p.port
+        except ValueError:
+            port = None
+        if port is None:
+            port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+        return scheme, host, port
+    except ValueError:
+        return "", "", None

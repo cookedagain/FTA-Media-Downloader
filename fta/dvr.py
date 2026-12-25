@@ -320,6 +320,9 @@ def tick(now=None, queue=None, download=None, log=None) -> dict:
                                          "ok" if entry.get("ok") else entry.get("error", "failed")))
         else:
             entry["queued"] = False
+            entry["ok"] = False
+            entry["error"] = "no delivery target"
+            mark_finished(job["id"], ok=False, error="no delivery target", now=now)
     if log:
         for jid in missed:
             log.warn("DVR missed scheduled window: %s" % jid)
@@ -327,12 +330,14 @@ def tick(now=None, queue=None, download=None, log=None) -> dict:
 
 
 def mark_finished(job_id: str, ok: bool = True, error: str = "", now=None) -> bool:
-    """Finish a running job: schedule recurrence or mark done/failed."""
+    """Finish a running job: schedule recurrence or mark done/failed.
+    Idempotent: a late/duplicate completion for a job that is no longer
+    running is ignored so it can't advance a recurrence twice."""
     now = time.time() if now is None else float(now)
     with config.STATE_LOCK:
         items = load()
         job = next((i for i in items if i.get("id") == job_id), None)
-        if not job:
+        if not job or job.get("status") != "running":
             return False
         job["last_run"] = int(now)
         job["last_error"] = error or ""

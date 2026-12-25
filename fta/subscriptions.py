@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -59,18 +62,32 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
 
 
-def _entry_url(block: str) -> str:
+def _resolve_url(value: str, base: str = "") -> str:
+    u = html.unescape(str(value or "")).strip()
+    if not u:
+        return ""
+    if u.startswith("//"):
+        return "https:" + u
+    if base:
+        try:
+            u = urllib.parse.urljoin(base, u)
+        except ValueError:
+            pass
+    return u
+
+
+def _entry_url(block: str, base: str = "") -> str:
     m = ENCL_RX.search(block)
     if m:
-        u = html.unescape(m.group(1)).strip()
+        u = _resolve_url(m.group(1), base)
         if u:
-            return "https:" + u if u.startswith("//") else u
+            return u
     alt = ""
     for tag in LINK_TAG_RX.findall(block):
         h = HREF_RX.search(tag)
         if not h:
             continue
-        u = html.unescape(h.group(1)).strip()
+        u = _resolve_url(h.group(1), base)
         if not u.startswith(("http://", "https://")):
             continue
         low = tag.lower()
@@ -82,21 +99,22 @@ def _entry_url(block: str) -> str:
         return alt
     m = LINK_BODY_RX.search(block)
     if m:
-        u = _clean(m.group(1))
+        u = _resolve_url(_clean(m.group(1)), base)
         if u.startswith(("http://", "https://")):
             return u
     m = GUID_RX.search(block)
     if m:
-        u = _clean(m.group(1))
+        u = _resolve_url(_clean(m.group(1)), base)
         if u.startswith(("http://", "https://")):
             return u
     return ""
 
 
-def parse_subscription_feed(text: str) -> dict:
+def parse_subscription_feed(text: str, base_url: str = "") -> dict:
     """{'title', 'items': [{'title', 'url'}]} from RSS/Atom text. Keeps feed
     order (usually newest first) and accepts both media enclosures and page
-    links (YouTube channel/playlist Atom feeds)."""
+    links (YouTube channel/playlist Atom feeds). Relative links resolve
+    against ``base_url`` (the feed URL)."""
     out = {"title": "", "items": []}
     if not text:
         return out
@@ -108,7 +126,7 @@ def parse_subscription_feed(text: str) -> dict:
     for block in ITEM_RX.findall(text):
         t = TITLE_RX.search(block)
         title = _clean(t.group(1)) if t else ""
-        url = _entry_url(block)
+        url = _entry_url(block, base_url)
         if not url or url in seen:
             continue
         seen.add(url)
@@ -129,7 +147,7 @@ def fetch_entries(url: str, log=None) -> dict:
     except Exception as ex:
         err = ex
     if text and FEED_START_RX.search(text[:3000]):
-        info = parse_subscription_feed(text)
+        info = parse_subscription_feed(text, base_url=url)
         if info["items"]:
             return info
     if text:
@@ -141,7 +159,7 @@ def fetch_entries(url: str, log=None) -> dict:
             except Exception as ex:
                 err = err or ex
             else:
-                info = parse_subscription_feed(feed_text)
+                info = parse_subscription_feed(feed_text, base_url=feed_url)
                 if info["items"]:
                     info["feed_url"] = feed_url
                     return info
@@ -288,14 +306,24 @@ def _prune_files(item: dict, keep_latest: int, log=None) -> int:
     if keep <= 0 or len(records) <= keep:
         return 0
     old, recent = records[:-keep], records[-keep:]
+
+    def _norm(path):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+    kept_paths = {_norm(f) for rec in recent for f in (rec.get("files") or [])}
     removed = 0
     removed_paths = []
     for rec in old:
         for f in (rec.get("files") or []):
+            if _norm(f) in kept_paths:
+                continue  # the same file is still referenced by a kept record
             p = Path(str(f))
-            extras = [p, Path(str(p) + ".fta.json"), Path(str(p) + ".source.html"),
-                      p.with_suffix(".nfo"), p.with_suffix(".info.json")]
-            for target in extras:
+            extras = [p, Path(str(p) + ".fta.json"), p.with_suffix(".fta.json"),
+                      Path(str(p) + ".source.html"), p.with_suffix(".nfo"),
+                      Path(str(p) + ".info.json"), p.with_suffix(".info.json")]
+            for sub in (".srt", ".vtt", ".ass", ".ssa"):
+                extras.append(Path(str(p) + sub))
+            for target in dict.fromkeys(extras):
                 try:
                     if target.is_file():
                         target.unlink()
@@ -337,8 +365,26 @@ def record_download(sub_id: str, entry, files) -> int:
     return pruned
 
 
+_check_guard = threading.Lock()
+_active_checks = set()
+
+
 def check(sub_id: str, queue=None, download=None, fetch=None, log=None) -> dict:
     """Re-fetch one subscription; queue or download unseen entries. -> report."""
+    with _check_guard:
+        if sub_id in _active_checks:
+            return {"ok": False, "id": sub_id,
+                    "error": "subscription check already running"}
+        _active_checks.add(sub_id)
+    try:
+        return _check_one(sub_id, queue=queue, download=download, fetch=fetch,
+                          log=log)
+    finally:
+        with _check_guard:
+            _active_checks.discard(sub_id)
+
+
+def _check_one(sub_id: str, queue=None, download=None, fetch=None, log=None) -> dict:
     items = load()
     item = next((i for i in items if i.get("id") == sub_id), None)
     if not item:
@@ -392,7 +438,11 @@ def check(sub_id: str, queue=None, download=None, fetch=None, log=None) -> dict:
                 got = [str(x) for x in res]
             if got:
                 files.extend(got)
-                pruned += record_download(sub_id, e, got)
+                try:
+                    pruned += record_download(sub_id, e, got)
+                except Exception as ex:
+                    if log:
+                        log.warn("couldn't record subscription download: %s" % ex)
                 delivered_keys.add(_key(e))
             else:
                 failed_keys.add(_key(e))
@@ -412,11 +462,17 @@ def check(sub_id: str, queue=None, download=None, fetch=None, log=None) -> dict:
         items = load()
         cur = next((i for i in items if i.get("id") == sub_id), None)
         if cur is None:
-            cur = item
-            items.append(cur)
+            # removed while the feed was being fetched - never resurrect it
+            return {"ok": False, "id": item["id"],
+                    "item": item.get("title") or item["url"],
+                    "new": len(selected), "urls": urls, "files": files,
+                    "pruned": pruned, "error": "subscription was removed"}
+        # merge against the freshest stored seen list (another process/check
+        # may have stored entries while this fetch was in flight)
+        cur_seen = set(cur.get("seen") or []) | seen
         # only entries that were actually queued/downloaded are marked seen:
         # entries skipped by `limit` stay fresh for the next check
-        cur["seen"] = sorted(seen | (delivered_keys - failed_keys))
+        cur["seen"] = sorted(cur_seen | (delivered_keys - failed_keys))
         cur["last_checked"] = int(time.time())
         cur["last_error"] = last_err
         if not cur.get("title") and info.get("title"):
@@ -424,8 +480,9 @@ def check(sub_id: str, queue=None, download=None, fetch=None, log=None) -> dict:
         if info.get("feed_url") and not cur.get("feed_url"):
             cur["feed_url"] = info["feed_url"]
         save(items)
+        title = cur.get("title") or item["url"]
     return {"ok": True, "id": item["id"],
-            "item": cur.get("title") or item["url"],
+            "item": title,
             "new": len(selected), "urls": urls,
             "files": files, "pruned": pruned,
             "error": last_err}

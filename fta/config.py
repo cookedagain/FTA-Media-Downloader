@@ -73,7 +73,13 @@ def libs_dir() -> Path:
 
 
 def downloads_dir() -> Path:
-    return Path(settings().get("download_dir") or (install_dir() / "downloads"))
+    raw = str(settings().get("download_dir") or "").strip()
+    if not raw:
+        return install_dir() / "downloads"
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = install_dir() / p
+    return p
 
 
 DEFAULTS = {
@@ -120,22 +126,120 @@ DEFAULTS = {
 
 _lock = threading.Lock()
 _cache: dict = {}
-# Re-entrant lock for read-modify-write cycles over user-state JSON files
-# (keys.json, watchlists, subscriptions, recordings, relays ...). Modules
-# wrap each load->change->save in `with config.STATE_LOCK:` and save through
-# atomic_write_text so concurrent threads/processes never see half a file.
-STATE_LOCK = threading.RLock()
+
+
+class _StateLock:
+    """Re-entrant thread + cross-process lock for user-state JSON files.
+
+    Modules wrap each load->change->save in `with config.STATE_LOCK:` and
+    save through atomic_write_text so concurrent threads/processes never see
+    half a file or overwrite each other's read-modify-write cycle.
+    """
+
+    def __init__(self):
+        self._thread_lock = threading.RLock()
+        self._local = threading.local()
+
+    @staticmethod
+    def _lock_path() -> Path:
+        return config_dir() / ".state.lock"
+
+    def _acquire_file(self):
+        path = self._lock_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                while True:
+                    fh.seek(0)
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.02)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            fh.close()
+            raise
+        return fh
+
+    @staticmethod
+    def _release_file(fh):
+        try:
+            if fh.closed:
+                return
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    def __enter__(self):
+        depth = getattr(self._local, "depth", 0)
+        if depth:
+            self._local.depth = depth + 1
+            return self
+        self._thread_lock.acquire()
+        self._local.depth = 1
+        try:
+            self._local.fh = self._acquire_file()
+        except Exception:
+            self._local.depth = 0
+            self._local.fh = None
+            self._thread_lock.release()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        depth = getattr(self._local, "depth", 0)
+        if depth > 1:
+            self._local.depth = depth - 1
+            return False
+        fh = getattr(self._local, "fh", None)
+        self._local.fh = None
+        self._local.depth = 0
+        try:
+            if fh is not None:
+                self._release_file(fh)
+        finally:
+            self._thread_lock.release()
+        return False
+
+
+# Re-entrant thread + file lock for read-modify-write cycles over user-state
+# JSON files (keys.json, watchlists, subscriptions, recordings, relays ...).
+STATE_LOCK = _StateLock()
 LOG_MAX_BYTES = 2 * 1024 * 1024
 _log_lock = threading.Lock()
 
 
-def atomic_write_text(path, text: str):
-    """Write a text file atomically (temp sibling + os.replace)."""
+def atomic_write_bytes(path, data: bytes):
+    """Write binary data atomically (temp sibling + os.replace)."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name("%s.%d.%d.tmp" % (p.name, os.getpid(), threading.get_ident()))
     try:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_bytes(data)
         os.replace(str(tmp), str(p))
     finally:
         try:
@@ -143,6 +247,11 @@ def atomic_write_text(path, text: str):
                 tmp.unlink()
         except OSError:
             pass
+
+
+def atomic_write_text(path, text: str):
+    """Write a text file atomically (temp sibling + os.replace)."""
+    atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def atomic_write_json(path, obj, **kw):
@@ -183,8 +292,17 @@ def settings_path() -> Path:
     return config_dir() / "settings.json"
 
 
+def _settings_sig():
+    try:
+        st = settings_path().stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def _load_settings_unlocked() -> dict:
-    if "settings" in _cache:
+    sig = _settings_sig()
+    if "settings" in _cache and _cache.get("settings_sig") == sig:
         return _cache["settings"]
     out = dict(DEFAULTS)
     try:
@@ -194,6 +312,7 @@ def _load_settings_unlocked() -> dict:
     except (OSError, ValueError):
         pass
     _cache["settings"] = out
+    _cache["settings_sig"] = sig
     return out
 
 
@@ -211,6 +330,7 @@ def save_settings(new: dict | None = None) -> dict:
         atomic_write_text(settings_path(),
                           json.dumps(cur, indent=2, ensure_ascii=False))
         _cache["settings"] = cur
+        _cache["settings_sig"] = _settings_sig()
         return dict(cur)
 
 

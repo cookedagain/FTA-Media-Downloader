@@ -42,6 +42,10 @@ def check(current: str = "", timeout: int = 12) -> dict:
             msg = "GitHub rate limit reached - try again later"
         return {"ok": False, "current": cur, "latest": "",
                 "update_available": False, "error": msg[:160]}
+    if not isinstance(data, dict):
+        return {"ok": False, "current": cur, "latest": "",
+                "update_available": False,
+                "error": "release metadata is not a JSON object"}
     tag = str(data.get("tag_name") or data.get("name") or "")
     latest = tag.lstrip("vV")
     if not latest:

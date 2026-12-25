@@ -50,7 +50,7 @@ def direct_media_plan(url: str):
     without any page fetch: works even with no extractor installed."""
     from urllib.parse import unquote, urlsplit
     path = urlsplit(url).path or ""
-    m = DIRECT_MEDIA_RX.search(path) or DIRECT_MEDIA_RX.search(url)
+    m = DIRECT_MEDIA_RX.search(path)
     if not m:
         return None
     ext = m.group(1).lower()
@@ -127,8 +127,6 @@ def _page_title(text: str) -> str:
 def _feed_fallback(url, text, log):
     try:
         from . import feeds
-        if feeds.FEED_START_RX.search(text[:2000]):
-            return feeds.resolve_feed(url, log)
         return feeds.resolve_feed(url, log, page_text=text)
     except ResolveError:
         raise

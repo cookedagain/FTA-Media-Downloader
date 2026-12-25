@@ -7,6 +7,7 @@ files, cached keys or free-relay caches. Existing files are preserved as
 from __future__ import annotations
 
 import json
+import os
 import time
 import zipfile
 from pathlib import Path
@@ -38,22 +39,31 @@ def default_path() -> Path:
 def create_backup(out_path=None) -> dict:
     out = Path(out_path) if out_path else default_path()
     out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name("%s.%d.%d.tmp" % (out.name, os.getpid(), time.time_ns()))
     included = []
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for name in SAFE_CONFIG:
-            src = config.config_dir() / name
-            if src.is_file():
-                z.write(src, "config/" + name)
-                included.append("config/" + name)
-        for name in SAFE_DATA:
-            src = config.data_dir() / name
-            if src.is_file():
-                z.write(src, "data/" + name)
-                included.append("data/" + name)
-        manifest = {"tool": "FTA", "version": VERSION,
-                    "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "files": included}
-        z.writestr("manifest.json", json.dumps(manifest, indent=1))
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for name in SAFE_CONFIG:
+                src = config.config_dir() / name
+                if src.is_file():
+                    z.write(src, "config/" + name)
+                    included.append("config/" + name)
+            for name in SAFE_DATA:
+                src = config.data_dir() / name
+                if src.is_file():
+                    z.write(src, "data/" + name)
+                    included.append("data/" + name)
+            manifest = {"tool": "FTA", "version": VERSION,
+                        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "files": included}
+            z.writestr("manifest.json", json.dumps(manifest, indent=1))
+        os.replace(str(tmp), str(out))
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
     return {"ok": True, "path": str(out), "files": included,
             "size": out.stat().st_size}
 
@@ -67,33 +77,56 @@ def restore_backup(path, dry_run: bool = False) -> dict:
     out = {"ok": True, "path": str(p), "dry_run": bool(dry_run),
            "restored": [], "skipped": []}
     try:
-        zf = zipfile.ZipFile(p)
-    except zipfile.BadZipFile as ex:
-        raise ResolveError("that backup file is not a valid zip archive: %s" % ex)
-    with zf as z:
-        for name in z.namelist():
-            if name == "manifest.json":
-                continue
-            parts = name.split("/")
-            if len(parts) != 2 or parts[0] not in ("config", "data"):
-                out["skipped"].append(name)
-                continue
-            ready = cfg_names if parts[0] == "config" else data_names
-            if parts[1] not in ready or ".." in parts[1] or "\\" in parts[1]:
-                out["skipped"].append(name)
-                continue
-            dest = (config.config_dir() if parts[0] == "config"
-                    else config.data_dir()) / parts[1]
-            if dry_run:
-                out["restored"].append(str(dest))
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.is_file():
-                try:
-                    dest.with_name(dest.name + ".pre-restore").write_bytes(dest.read_bytes())
-                except OSError:
-                    pass
-            dest.write_bytes(z.read(name))
-            out["restored"].append(str(dest))
-    config.reset_cache()
+        try:
+            zf = zipfile.ZipFile(p)
+        except zipfile.BadZipFile as ex:
+            raise ResolveError("that backup file is not a valid zip archive: %s" % ex)
+        with config.STATE_LOCK:
+            with zf as z:
+                pending = []
+                for name in z.namelist():
+                    if name == "manifest.json":
+                        continue
+                    parts = name.split("/")
+                    if len(parts) != 2 or parts[0] not in ("config", "data"):
+                        out["skipped"].append(name)
+                        continue
+                    ready = cfg_names if parts[0] == "config" else data_names
+                    if parts[1] not in ready or ".." in parts[1] or "\\" in parts[1]:
+                        out["skipped"].append(name)
+                        continue
+                    dest = (config.config_dir() if parts[0] == "config"
+                            else config.data_dir()) / parts[1]
+                    if dry_run:
+                        out["restored"].append(str(dest))
+                        continue
+                    pending.append((dest, z.read(name)))
+                if not dry_run:
+                    prepared = []
+                    try:
+                        for dest, data in pending:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            if dest.is_file():
+                                try:
+                                    config.atomic_write_bytes(
+                                        dest.with_name(dest.name + ".pre-restore"),
+                                        dest.read_bytes())
+                                except OSError:
+                                    pass
+                            tmp = dest.with_name("%s.%d.restore.tmp" % (
+                                dest.name, os.getpid()))
+                            config.atomic_write_bytes(tmp, data)
+                            prepared.append((tmp, dest))
+                        for tmp, dest in prepared:
+                            os.replace(str(tmp), str(dest))
+                    finally:
+                        for tmp, _dest in prepared:
+                            try:
+                                if tmp.exists():
+                                    tmp.unlink()
+                            except OSError:
+                                pass
+                    out["restored"] = [str(dest) for dest, _data in pending]
+    finally:
+        config.reset_cache()
     return out

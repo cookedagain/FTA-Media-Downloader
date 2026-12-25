@@ -165,8 +165,8 @@ def install_ytdlp():
               expected_sha256=digest)
 
 
-def install_ffmpeg():
-    if _find("ffmpeg") and _find("ffprobe"):
+def install_ffmpeg(force: bool = False):
+    if not force and _find("ffmpeg") and _find("ffprobe"):
         return
     b = config.bin_dir()
     b.mkdir(parents=True, exist_ok=True)
@@ -182,6 +182,11 @@ def install_ffmpeg():
         _download_file(gyan, tmp_zip, "ffmpeg", expected_sha256=want, timeout=600)
     except Exception as ex:
         errors.append("gyan.dev: %s" % ex)
+        if tmp_zip is not None:
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
         tmp_zip = None
     # 2) BtbN GitHub release asset (digest from the GitHub API)
     if tmp_zip is None:
@@ -201,6 +206,11 @@ def install_ffmpeg():
                            timeout=600)
         except Exception as ex:
             errors.append("BtbN: %s" % ex)
+            if tmp_zip is not None:
+                try:
+                    tmp_zip.unlink()
+                except OSError:
+                    pass
             tmp_zip = None
     if tmp_zip is None:
         raise RuntimeError("could not download ffmpeg (%s)" % "; ".join(errors))
@@ -228,12 +238,16 @@ def install_ffmpeg():
                 tmp_zip.unlink()
         except OSError:
             pass
-    if not (_find("ffmpeg") and _find("ffprobe")):
+    if force:
+        local_ok = (b / "ffmpeg.exe").is_file() and (b / "ffprobe.exe").is_file()
+    else:
+        local_ok = bool(_find("ffmpeg") and _find("ffprobe"))
+    if not local_ok:
         raise RuntimeError("ffmpeg download did not contain ffmpeg.exe and ffprobe.exe")
 
 
-def install_nm3u8dl():
-    if _find("N_m3u8DL-RE"):
+def install_nm3u8dl(force: bool = False):
+    if not force and _find("N_m3u8DL-RE"):
         return
     b = config.bin_dir()
     b.mkdir(parents=True, exist_ok=True)
@@ -276,7 +290,9 @@ def install_nm3u8dl():
                 tmp_zip.unlink()
         except OSError:
             pass
-    if not _find("N_m3u8DL-RE"):
+    local_ok = ((b / "N_m3u8DL-RE.exe").is_file() if force
+                else bool(_find("N_m3u8DL-RE")))
+    if not local_ok:
         raise RuntimeError("N_m3u8DL-RE download did not contain the engine")
 
 

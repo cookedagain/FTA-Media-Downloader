@@ -37,6 +37,17 @@ CORE_FILES = (
 )
 
 BAT_MARKER_RE = re.compile(r"^(rem FTA-bat-version: ).*$", re.M)
+# Fixed member timestamp: rebuilding the same source tree must give the same
+# zip bytes (and therefore the same SHA-256) instead of hashing the clock.
+ZIP_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+def _zip_info(name, is_dir=False):
+    info = zipfile.ZipInfo(name, date_time=ZIP_DATE_TIME)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3
+    info.external_attr = (0o40755 if is_dir else 0o100644) << 16
+    return info
 
 
 def version_of(src_text):
@@ -102,11 +113,12 @@ def make_release(outdir=None, log=lambda t: None):
     os.makedirs(outdir, exist_ok=True)
     zip_path = os.path.join(outdir, "%s-v%s.zip" % (PREFIX, version))
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("%s/" % PREFIX, b"")
+        z.writestr(_zip_info("%s/" % PREFIX, is_dir=True), b"")
         for d in _zip_dirs_for(files):
-            z.writestr("%s/%s/" % (PREFIX, d), b"")
+            z.writestr(_zip_info("%s/%s/" % (PREFIX, d), is_dir=True), b"")
         for rel in files:
-            z.writestr("%s/%s" % (PREFIX, rel), _stage_and_stamp(rel))
+            z.writestr(_zip_info("%s/%s" % (PREFIX, rel)),
+                       _stage_and_stamp(rel))
     log("wrote %s (%d files)" % (zip_path, len(files)))
     with open(zip_path, "rb") as f:
         digest = hashlib.sha256(f.read()).hexdigest()

@@ -72,8 +72,8 @@ def _match_item(data: dict, slug: str, num: str):
         key = str(it.get("key") or "")
         if slug and (url.rstrip("/").endswith("/" + slug) or key == slug):
             return it
-        if num and (key.partition("-")[0] == num or url.endswith("/" + num)
-                    or url.endswith(num)
+        if num and (key.partition("-")[0] == num
+                    or url.rstrip("/").rsplit("/", 1)[-1] == num
                     or str(it.get("formattedIdMedia")) == num):
             return it
     return None

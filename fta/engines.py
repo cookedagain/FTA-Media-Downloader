@@ -236,7 +236,8 @@ def ytdlp_extract(url: str, cookie_file=None, timeout=90, log=None, proxy=None) 
     exe = ytdlp_path()
     if not exe:
         raise ResolveError("yt-dlp is not installed (run the Setup wizard or FTA.bat again)")
-    proxy = proxy or _relay_proxy(url)
+    if proxy is None:
+        proxy = _relay_proxy(url)
     cookie_file, _ = _safe_engine_creds(proxy, cookie_file, None, log)
     cmd = [exe, "--ignore-config", "--no-warnings", "--no-playlist", "--dump-single-json",
            "--skip-download", "--socket-timeout", "20", "--retries", "1"]
@@ -387,7 +388,8 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
         raise DownloadError("yt-dlp is not installed")
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    proxy = proxy or _relay_proxy(url)
+    if proxy is None:
+        proxy = _relay_proxy(url)
     cookie_file, headers = _safe_engine_creds(proxy, cookie_file, headers, log)
     cmd = [exe, "--ignore-config", "--newline", "--no-warnings", "--no-playlist",
            "--ignore-errors",

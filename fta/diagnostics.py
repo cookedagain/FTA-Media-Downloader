@@ -8,12 +8,15 @@ from pathlib import Path
 from . import config
 
 TOKEN_RX = re.compile(
-    r"(?i)([?&](?:token|sig|signature|key|api[_-]?key|apikey|auth|password|passwd|"
-    r"pwd|session|sessionid|hdnts|expires|policy|refresh_token|cookie)=)([^&\s\"']+)")
+    r"(?i)([?&](?:token|access[_-]?token|id[_-]?token|auth[_-]?token|refresh_token|"
+    r"x-plex-token|plex[_-]?token|sig|signature|key|api[_-]?key|apikey|auth|"
+    r"password|passwd|pwd|session|sessionid|hdnts|hdnea|expires|policy|cookie)=)"
+    r"([^&\s\"']+)")
 COOKIE_RX = re.compile(r"(?i)(\b(?:Cookie|Set-Cookie):\s*).*")
 AUTH_HEADER_RX = re.compile(
     r"(?i)(\b(?:Proxy-Authorization|Authorization|X-Api-Key|X-Auth-Token|"
-    r"X-Session-Token)\s*:\s*).*")
+    r"X-Session-Token|X-Access-Token|X-Plex-Token|X-Csrf-Token|X-Xsrf-Token|"
+    r"X-Amz-Security-Token|X-Amz-Credential)\s*:\s*).*")
 BEARER_RX = re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]+=*")
 USERPATH_RX = re.compile(r"(?i)\b([A-Z]:\\Users\\)[^\\\s\"']+")
 PROXY_CRED_RX = re.compile(r"(?i)\b((?:https?|socks5h?|socks4a?)://)[^/@\s]+@")

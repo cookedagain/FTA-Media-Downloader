@@ -54,10 +54,13 @@ def sidecar_paths(path) -> list:
 def sidecar_for(path):
     for sc in sidecar_paths(path):
         try:
-            if sc.is_file():
-                return sc, json.loads(sc.read_text(encoding="utf-8"))
+            if not sc.is_file():
+                continue
+            doc = json.loads(sc.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if isinstance(doc, dict):
+            return sc, doc
     return None, {}
 
 
@@ -98,6 +101,31 @@ def _in_root(path, root) -> bool:
         return False
 
 
+MEDIA_EXTS = (".mp4", ".mkv", ".webm", ".ts", ".mov", ".avi", ".m4v",
+              ".mpg", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac")
+
+
+def _media_for_sidecar(sc: Path):
+    """Find the media file a sidecar documents, including legacy
+    ``<stem>.fta.json`` sidecars (media ``<stem>.mp4``)."""
+    name = sc.name[:-len(SIDECAR_SUFFIX)]
+    try:
+        siblings = [p for p in sc.parent.iterdir() if p.is_file()]
+    except OSError:
+        return None
+    matches = []
+    for p in siblings:
+        if p == sc or p.name.endswith(SIDECAR_SUFFIX):
+            continue
+        if (p.name == name or p.name + SIDECAR_SUFFIX == sc.name
+                or p.stem + SIDECAR_SUFFIX == sc.name):
+            matches.append(p)
+    if not matches:
+        return None
+    matches.sort(key=lambda p: (p.suffix.lower() not in MEDIA_EXTS, p.name.lower()))
+    return matches[0]
+
+
 def _library_entries(root=None):
     """Yield (path, title, url, service) from history and sidecars (deduped)."""
     seen = set()
@@ -115,8 +143,7 @@ def _library_entries(root=None):
     scan_root = Path(root) if root else config.downloads_dir()
     if scan_root.is_dir():
         for sc in scan_root.rglob("*" + SIDECAR_SUFFIX):
-            name = sc.name[:-len(SIDECAR_SUFFIX)]
-            media = sc.parent / name if name else None
+            media = _media_for_sidecar(sc)
             if media is None or not media.is_file():
                 continue
             key = _norm(media)
@@ -126,6 +153,8 @@ def _library_entries(root=None):
             try:
                 doc = json.loads(sc.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                doc = {}
+            if not isinstance(doc, dict):
                 doc = {}
             yield media, str(doc.get("title") or ""), str(doc.get("page_url") or ""), \
                 str(doc.get("service") or "")
@@ -159,9 +188,12 @@ def verify(root=None) -> dict:
     }
 
 
+SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".sub", ".idx")
+
+
 def _related_paths(p: Path) -> list:
-    """Media file plus the sidecars FTA/yt-dlp write beside it."""
-    return [
+    """Media file plus the sidecars/subtitles/images written beside it."""
+    out = [
         p,
         Path(str(p) + SIDECAR_SUFFIX),
         p.with_suffix(SIDECAR_SUFFIX),
@@ -173,6 +205,15 @@ def _related_paths(p: Path) -> list:
         p.with_suffix(".webp"),
         p.with_suffix(".png"),
     ]
+    try:
+        for f in sorted(p.parent.iterdir()):
+            if (f.is_file() and f != p and f not in out
+                    and f.name.startswith(p.stem + ".")
+                    and f.suffix.lower() in SUBTITLE_EXTS):
+                out.append(f)
+    except OSError:
+        pass
+    return out
 
 
 def _remove_related(p: Path) -> list:
@@ -188,7 +229,9 @@ def _remove_related(p: Path) -> list:
 
 
 def update_history_paths(mapping: dict) -> bool:
-    """Rewrite history file paths after organize moves (exact string keys)."""
+    """Rewrite history file paths after organize/repair moves. Matches exact
+    strings first, then normalized path keys (case/slashes)."""
+    norm_map = {_norm(k): v for k, v in (mapping or {}).items()}
     with config.STATE_LOCK:
         rows = load_history_raw()
         changed = False
@@ -196,7 +239,7 @@ def update_history_paths(mapping: dict) -> bool:
             files = rec.get("files") or []
             new = []
             for f in files:
-                nf = mapping.get(str(f))
+                nf = mapping.get(str(f)) or norm_map.get(_norm(f))
                 if nf:
                     changed = True
                     new.append(nf)
@@ -243,12 +286,13 @@ def repair(root=None, dry_run: bool = False, downloader=None, log=None) -> dict:
     history_by_file = {}
     for rec in load_history_raw():
         for f in (rec.get("files") or []):
-            history_by_file[str(f)] = rec
+            history_by_file[_norm(f)] = rec
     out = {"dry_run": bool(dry_run), "planned": len(bad), "repaired": 0,
            "failed": 0, "skipped": 0, "rows": []}
+    path_updates = {}
     for r in bad:
         p = Path(r["file"])
-        rec = history_by_file.get(str(p)) or {}
+        rec = history_by_file.get(_norm(p)) or {}
         url = r.get("url") or ""
         side, doc = sidecar_for(p)
         if not url and doc:
@@ -302,6 +346,9 @@ def repair(root=None, dry_run: bool = False, downloader=None, log=None) -> dict:
                 entry["action"] = "repaired"
                 entry["files"] = [str(x) for x in files]
                 out["repaired"] += 1
+                new_path = str(files[0])
+                if _norm(new_path) != _norm(p):
+                    path_updates[str(p)] = new_path
             else:
                 entry["action"] = "failed"
                 entry["error"] = "re-download produced no file"
@@ -311,7 +358,47 @@ def repair(root=None, dry_run: bool = False, downloader=None, log=None) -> dict:
             entry["error"] = str(ex)[:200]
             out["failed"] += 1
         out["rows"].append(entry)
+    if path_updates:
+        update_history_paths(path_updates)
     return out
+
+
+def _rewrite_sidecar_after_move(old_media: Path, new_media: Path,
+                                sidecar: Path) -> None:
+    """Keep sidecar file references in sync with a renamed media file."""
+    try:
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(doc, dict):
+        return
+    changed = False
+    old_name, new_name = old_media.name, new_media.name
+    for entry in (doc.get("files") or []):
+        if not isinstance(entry, dict):
+            continue
+        fname = str(entry.get("file") or "")
+        if fname == old_name:
+            entry["file"] = new_name
+            changed = True
+    cap = doc.get("capture")
+    if isinstance(cap, dict):
+        old_snap = old_name + ".source.html"
+        if cap.get("snapshot") == old_snap:
+            cap["snapshot"] = new_name + ".source.html"
+            changed = True
+    if not changed:
+        return
+    try:
+        from . import archiver
+        doc["metadata_sha256"] = archiver.metadata_sha256(doc)
+    except Exception:
+        pass
+    try:
+        config.atomic_write_text(sidecar, json.dumps(doc, indent=1,
+                                                     ensure_ascii=False))
+    except OSError:
+        pass
 
 
 def organize(layout: str = "plex", root=None, dry_run: bool = False, log=None) -> dict:
@@ -340,6 +427,7 @@ def organize(layout: str = "plex", root=None, dry_run: bool = False, log=None) -
         if dry_run:
             out["planned"].append({"file": str(p), "target": str(target)})
             continue
+        moved_sidecars = []
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             srcs = [(p, target)]
@@ -363,6 +451,10 @@ def organize(layout: str = "plex", root=None, dry_run: bool = False, log=None) -
                     # later sidecar failure can't leave history stale
                     mapping[str(p)] = str(target)
                     out["moved"] += 1
+                elif src.name.endswith(SIDECAR_SUFFIX):
+                    moved_sidecars.append(dst)
+            for side in moved_sidecars:
+                _rewrite_sidecar_after_move(p, target, side)
         except OSError as ex:
             out["errors"].append({"file": str(p), "target": str(target),
                                   "error": str(ex)[:160]})
@@ -388,20 +480,33 @@ def find_duplicates(root=None) -> list:
 
 def remove_duplicates(root=None, dry_run: bool = False, log=None) -> dict:
     out = {"dry_run": bool(dry_run), "kept": [], "removed": [], "planned": []}
+    seen_files = set()
     for group in find_duplicates(root):
-        files = group["files"]
-        keep = files[0]
-        out["kept"].append(keep)
-        for dup in files[1:]:
-            if dry_run:
-                out["planned"].append(dup)
+        files = [f for f in group["files"] if Path(f).is_file()]
+        # never trust sidecar hashes for deletion: confirm actual bytes match
+        by_actual = {}
+        for f in files:
+            digest = sha256_file(f)
+            if digest:
+                by_actual.setdefault(digest, []).append(f)
+        for _digest, same in by_actual.items():
+            if len(same) <= 1:
                 continue
-            removed = _remove_related(Path(dup))
-            if removed:
-                out["removed"].append(dup)
-                remove_history_paths([dup])
-                if log:
-                    log.info("removed duplicate: %s (kept %s)" % (dup, keep))
+            keep = same[0]
+            out["kept"].append(keep)
+            for dup in same[1:]:
+                if dup in seen_files:
+                    continue
+                seen_files.add(dup)
+                if dry_run:
+                    out["planned"].append(dup)
+                    continue
+                removed = _remove_related(Path(dup))
+                if removed:
+                    out["removed"].append(dup)
+                    remove_history_paths([dup])
+                    if log:
+                        log.info("removed duplicate: %s (kept %s)" % (dup, keep))
     return out
 
 def export_history_csv(out_path) -> int:

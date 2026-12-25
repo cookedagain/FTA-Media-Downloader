@@ -87,7 +87,8 @@ def cookie_dialog(root, service_id=None, on_changed=None):
                 pass
         try:
             if root.winfo_exists():
-                refresh_tiles = getattr(root, "_refresh_tiles", None)
+                app = getattr(root, "_fta_app", None)
+                refresh_tiles = getattr(app or root, "_refresh_tiles", None)
                 if callable(refresh_tiles):
                     refresh_tiles()
         except Exception:
@@ -425,15 +426,27 @@ def onboarding_dialog(root, start_step=0, on_done=None):
         text="Paste a link in the box at the top and press Download. "
              "Open a service tile on Home to sign in or copy a link.",
         style="Muted.TLabel", wraplength=590).pack(anchor="w", pady=(4, 14))
-    simple_var = tk.BooleanVar(value=True)
+    cfg0 = dict(config.settings())
+    simple_var = tk.BooleanVar(value=bool(cfg0.get("simple_mode", True)))
     ttk.Checkbutton(p2, text="Use Simple mode (recommended; Advanced tools stay one click away)",
                     variable=simple_var).pack(anchor="w", pady=3)
     shortcut_var = tk.BooleanVar(value=False)
     ttk.Checkbutton(p2, text="Create a desktop shortcut",
                     variable=shortcut_var).pack(anchor="w", pady=3)
 
+    def dismiss():
+        """Not now / X: mark the wizard done without resetting preferences."""
+        try:
+            config.save_settings({"onboarded": True, "first_run": False})
+        except Exception:
+            pass
+        try:
+            win.destroy()
+        except Exception:
+            pass
+
     back_btn = ttk.Button(footer, text="Back")
-    skip_btn = ttk.Button(footer, text="Not now", command=win.destroy)
+    skip_btn = ttk.Button(footer, text="Not now", command=dismiss)
     next_btn = ttk.Button(footer, text="Next", style="Accent.TButton")
     skip_btn.pack(side="left")
     next_btn.pack(side="right")
@@ -486,7 +499,7 @@ def onboarding_dialog(root, start_step=0, on_done=None):
 
     next_btn.configure(command=next_step)
     back_btn.configure(command=lambda: show_step(max(0, state["step"] - 1)))
-    win.protocol("WM_DELETE_WINDOW", win.destroy)
+    win.protocol("WM_DELETE_WINDOW", dismiss)
     show_step(state["step"])
 
 
@@ -790,7 +803,9 @@ def settings_dialog(root, on_saved=None, simple=None):
             pass
     frm.bind("<Configure>", _fit)
     canvas.bind("<Configure>", lambda e: canvas.itemconfigure(cwin, width=e.width))
-    canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(
+    # bind on the toplevel so the wheel works over every child widget, not just
+    # the canvas background
+    win.bind("<MouseWheel>", lambda e: canvas.yview_scroll(
         -1 if getattr(e, "delta", 0) > 0 else 1, "units"))
 
     def section(title):
@@ -985,7 +1000,7 @@ def settings_dialog(root, on_saved=None, simple=None):
         thr_var.set(str(d.get("download_threads") or 4))
         hook_var.set(str(d.get("post_hook") or ""))
         sched_var.set(bool(d.get("schedule_enabled", False)))
-        hour_var.set(str(d.get("schedule_hour", 3)))
+        hour_var.set(str(d.get("schedule_hour", 3)).zfill(2))
         watch_var.set(str(d.get("watch_interval_minutes", 240)))
         rate_var.set(str(d.get("bandwidth_limit_kbps") or 0))
         retry_var.set(str(d.get("auto_retry") or 0))
@@ -1482,7 +1497,7 @@ def dvr_dialog(root, url_provider=None, queue=None):
             return
         try:
             at = at_value or at_var.get().strip()
-            rec = recur_var.get().strip()
+            rec = "" if at_value == "now" else recur_var.get().strip()
             job = dvr.add(url, at, duration=int(mins * 60),
                           pad_start=pad_start, pad_end=pad_end,
                           recur="" if rec == "once" else rec,
@@ -1696,10 +1711,14 @@ def discover_dialog(root, query="", region="", queue=None):
         detail.insert("1.0", "\n".join(lines))
         detail.configure(state="disabled")
 
+    search_seq = {"n": 0}
+
     def do_search(_e=None):
         q = q_var.get().strip()
         if not q:
             return
+        search_seq["n"] += 1
+        seq = search_seq["n"]
         status.configure(text="searching...")
 
         def work():
@@ -1710,6 +1729,8 @@ def discover_dialog(root, query="", region="", queue=None):
                         "error": str(ex)}
 
         def done(ok, res):
+            if seq != search_seq["n"]:
+                return  # a newer search already started; drop the stale reply
             if not ok:
                 res = {"shows": [], "local": [], "search_links": [],
                        "error": str(res)}
@@ -1896,11 +1917,15 @@ def archive_dialog(root):
                 return {"error": str(ex)}
 
         def done(ok, docs):
+            if not ok:
+                log("search failed: %s" % docs)
+                return
             if isinstance(docs, dict) and docs.get("error"):
                 log("search failed: %s" % docs["error"])
                 return
             if not docs:
                 log("no items found")
+                return
             for d in docs:
                 log("%-42s %s" % ((d["title"] or d["identifier"])[:42], d["url"]))
             log("%d item(s) - paste a details URL into the omnibox to download" % len(docs))
@@ -1956,7 +1981,7 @@ def shortcuts_dialog(root):
         ("Ctrl+1 … Ctrl+5", "Switch tabs: Home, Queue, Library, Services, Log"),
         ("F5", "Refresh Library and Services"),
         ("Delete", "Remove the selected queue item"),
-        ("Enter / double-click", "Open the selected file or service site"),
+        ("Enter / double-click", "Reveal the selected file in Explorer or open the service site"),
         ("Ctrl+C", "Copy the selected service link or library source link"),
         ("Ctrl+,", "Open Settings"),
         ("Ctrl+O", "Open the downloads folder"),
@@ -1977,7 +2002,7 @@ def shortcuts_dialog(root):
                command=win.destroy).pack(side="right")
 
 
-def maintenance_dialog(root, log_path=None):
+def maintenance_dialog(root, log_path=None, on_restored=None):
     """Backup/restore, redacted log export, update check, app checkup."""
     which = (log_path or "").lower()
     if which == "backup":
@@ -2014,6 +2039,11 @@ def maintenance_dialog(root, log_path=None):
                 return
             messagebox.showinfo("FTA", "Restored %d file(s)" % len(res["restored"]),
                                 parent=root)
+            if on_restored:
+                try:
+                    on_restored()
+                except Exception:
+                    pass
         _run_bg(root, lambda: restore_mod.restore_backup(p), done)
         return
     if which == "log":

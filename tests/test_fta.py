@@ -270,6 +270,11 @@ class ModelTests(unittest.TestCase):
         ])
         self.assertEqual(p.best_stream(allow_drm=False).url, "https://x/b.mp4")
         self.assertEqual(p.best_stream(allow_drm=True).url, "https://x/a.m3u8")
+        hq = MediaPlan(streams=[
+            StreamVariant("https://x/low", kind="hls", quality="720p"),
+            StreamVariant("https://x/high", kind="hls", quality="1080p"),
+        ])
+        self.assertEqual(hq.best_stream().url, "https://x/high")
 
     def test_roundtrip(self):
         p = MediaPlan(title="T", streams=[StreamVariant("u", kind="hls")])
@@ -946,6 +951,9 @@ class QualityTests(TempHome):
         # single-stream plans never get filtered
         single = MediaPlan(streams=[s720])
         self.assertIs(pipeline.pick_variant_quality(single, 480), s720)
+        # best (no cap) is by height, not the order the resolver listed streams
+        self.assertIs(pipeline.pick_variant_quality(
+            MediaPlan(streams=[s720, s1080, s2160]), 0), s2160)
 
     def test_audio_format_setting_reaches_ytdlp(self):
         from fta import engines
@@ -2333,7 +2341,7 @@ class EngineDurationTests(TempHome):
 
 
 class PlayReadyTests(TempHome):
-    PR_SYSID = "9a04f389-62d2-423f-acda-a95f1cbf0e9a"
+    PR_SYSID = "9a04f379-89d6-4d57-b7ce-8c2a9a57e7b4"
 
     @staticmethod
     def _pr_pssh_b64(guid=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)):
@@ -5095,12 +5103,14 @@ class HardeningTests(TempHome):
                 mock.patch.object(pipeline, "download", side_effect=fake_dl), \
                 contextlib.redirect_stdout(buf):
             rc = fcli.main(["batch", str(lst), "--container", "auto",
-                            "--audio-codec", "auto", "--quality", "1080p"])
+                            "--audio-codec", "auto", "--quality", "1080p",
+                            "--duration", "120"])
         self.assertEqual(rc, 0)
         kw = calls[-1]
         self.assertEqual(kw.get("container"), "")
         self.assertEqual(kw.get("audio_track"), "")
         self.assertEqual(kw.get("quality"), "1080p")
+        self.assertEqual(kw.get("duration"), 120)
 
     def test_cli_completion_scripts(self):
         import contextlib
@@ -5934,6 +5944,9 @@ class AuditRegressionTests(TempHome):
         out = Path(self.tmp.name) / "rel"
         zip_path, sums = mr.make_release(outdir=str(out))
         self.assertTrue(mr.verify_release(zip_path))
+        first = Path(zip_path).read_bytes()
+        mr.make_release(outdir=str(out))
+        self.assertEqual(Path(zip_path).read_bytes(), first)
         with zipfile.ZipFile(zip_path, "a") as z:
             z.writestr("FTA/extra.txt", b"x")
         digest = hashlib.sha256(Path(zip_path).read_bytes()).hexdigest()
@@ -5953,6 +5966,357 @@ class AuditRegressionTests(TempHome):
             "%s  %s\n" % ("0" * 64, z2.name), encoding="ascii")
         with self.assertRaises(SystemExit):
             sr._check_sums(z2)
+
+
+class HardeningBatchTwoTests(TempHome):
+    """Regressions for the second hardening pass (state, pipeline, GUI helpers)."""
+
+    def test_state_lock_reentrant_and_relative_download_dir(self):
+        with config.STATE_LOCK:
+            with config.STATE_LOCK:
+                pass
+        config.save_settings({"download_dir": "mydl"})
+        self.assertEqual(
+            config.downloads_dir().resolve(),
+            (config.install_dir() / "mydl").resolve())
+        config.reset_cache()
+
+    def test_settings_cache_invalidates_after_external_write(self):
+        config.save_settings({"simple_mode": False})
+        self.assertFalse(config.settings().get("simple_mode", True))
+        p = config.settings_path()
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["simple_mode"] = True
+        data["_pad"] = "x" * 64
+        p.write_text(json.dumps(data), encoding="utf-8")
+        self.assertTrue(config.settings().get("simple_mode", False))
+
+    def test_subscription_feed_relative_links_resolve_against_base(self):
+        from fta import subscriptions
+        feed = ('<rss><channel><title>Pod</title><item><title>Ep</title>'
+                '<enclosure url="/media/ep1.mp3" type="audio/mpeg"/></item>'
+                '</channel></rss>')
+        info = subscriptions.parse_subscription_feed(
+            feed, base_url="https://example.com/feeds/pod.xml")
+        self.assertEqual(info["items"][0]["url"],
+                         "https://example.com/media/ep1.mp3")
+
+    def test_subscription_prune_keeps_shared_files_and_removes_subtitles(self):
+        from fta import subscriptions
+        d = Path(self.tmp.name) / "dl"
+        d.mkdir()
+        shared = d / "shared.mp4"
+        shared.write_bytes(b"x")
+        sub = d / "shared.mp4.srt"
+        sub.write_text("s", encoding="utf-8")
+        item = {"downloads": [{"files": [str(shared)]},
+                              {"files": [str(shared)]}]}
+        self.assertEqual(subscriptions._prune_files(item, 1), 0)
+        self.assertTrue(shared.exists())
+        self.assertTrue(sub.exists())
+        old = d / "old.mp4"
+        old.write_bytes(b"o")
+        old_sub = d / "old.mp4.srt"
+        old_sub.write_text("s", encoding="utf-8")
+        item = {"downloads": [{"files": [str(old)]},
+                              {"files": [str(shared)]}]}
+        self.assertEqual(subscriptions._prune_files(item, 1), 1)
+        self.assertFalse(old.exists())
+        self.assertFalse(old_sub.exists())
+        self.assertTrue(shared.exists())
+
+    def test_subscription_removed_during_fetch_not_resurrected(self):
+        from fta import subscriptions
+        item = subscriptions.add("https://feed.test/x", fetch=False)
+
+        def fetch(url, log=None):
+            subscriptions.remove(item["id"])
+            return {"title": "F", "items": [
+                {"title": "A", "url": "https://cdn/a.mp3"}]}
+        res = subscriptions.check(item["id"], fetch=fetch)
+        self.assertFalse(res["ok"])
+        self.assertEqual(subscriptions.load(), [])
+
+    def test_subscription_check_guard_blocks_double_checks(self):
+        from fta import subscriptions
+        item = subscriptions.add("https://feed.test/y", fetch=False)
+        entered, release = threading.Event(), threading.Event()
+
+        def fetch(url, log=None):
+            entered.set()
+            release.wait(3)
+            return {"items": []}
+        t = threading.Thread(
+            target=lambda: subscriptions.check(item["id"], fetch=fetch))
+        t.start()
+        self.assertTrue(entered.wait(2))
+        second = subscriptions.check(item["id"], fetch=fetch)
+        self.assertFalse(second["ok"])
+        self.assertIn("already running", second["error"])
+        release.set()
+        t.join(3)
+        # guard released afterwards
+        third = subscriptions.check(item["id"], fetch=lambda url, log=None: {"items": []})
+        self.assertTrue(third["ok"])
+
+    def test_dvr_mark_finished_idempotent_and_no_target_fails(self):
+        from fta import dvr
+        now = time.time()
+        job = dvr.add("https://x.test/live", "now", duration=60, now=now)
+        dvr.tick(now=now + 1)
+        jobs = {j["id"]: j for j in dvr.load()}
+        self.assertEqual(jobs[job["id"]]["status"], "failed")
+        self.assertFalse(dvr.mark_finished(job["id"], ok=True, now=now + 2))
+        job2 = dvr.add("https://x.test/live2", "now", duration=60, now=now)
+        res = dvr.tick(now=now + 1, download=lambda url, **kw: {"files": ["a"]})
+        self.assertTrue(res["started"])
+        self.assertFalse(dvr.mark_finished(job2["id"], ok=True, now=now + 3))
+        jobs = {j["id"]: j for j in dvr.load()}
+        self.assertEqual(jobs[job2["id"]]["status"], "done")
+
+    def test_library_organize_moves_subtitles_and_rewrites_sidecar(self):
+        from fta import library
+        root = Path(self.tmp.name) / "lib"
+        root.mkdir()
+        media = root / "Show S01E01.mp4"
+        media.write_bytes(b"data")
+        srt = root / "Show S01E01.srt"
+        srt.write_text("subs", encoding="utf-8")
+        sc = root / "Show S01E01.mp4.fta.json"
+        sc.write_text(json.dumps({
+            "title": "Show S01E01",
+            "files": [{"file": media.name, "sha256": hashlib.sha256(b"data").hexdigest()}],
+            "capture": {"snapshot": media.name + ".source.html"},
+        }), encoding="utf-8")
+        res = library.organize("plex", root=root)
+        self.assertEqual(res["moved"], 1)
+        moved = list(root.rglob("*.mp4"))
+        self.assertEqual(len(moved), 1)
+        new_media = moved[0]
+        self.assertNotEqual(new_media, media)
+        self.assertTrue(new_media.with_suffix(".srt").is_file())
+        new_sc = Path(str(new_media) + ".fta.json")
+        self.assertTrue(new_sc.is_file())
+        doc = json.loads(new_sc.read_text(encoding="utf-8"))
+        self.assertEqual(doc["files"][0]["file"], new_media.name)
+        self.assertEqual(doc["capture"]["snapshot"], new_media.name + ".source.html")
+
+    def test_library_legacy_sidecar_discovery_and_duplicate_bytes(self):
+        from fta import library
+        root = Path(self.tmp.name) / "lib2"
+        root.mkdir()
+        media = root / "film.mp4"
+        media.write_bytes(b"aaa")
+        digest = hashlib.sha256(b"aaa").hexdigest()
+        (root / "film.fta.json").write_text(json.dumps({
+            "title": "Film", "files": [{"file": "film.mp4", "sha256": digest}],
+        }), encoding="utf-8")
+        report = library.verify(root=root)
+        self.assertEqual(report["checked"], 1)
+        self.assertEqual(report["ok"], 1)
+        # two files whose sidecars claim the same hash but bytes differ: keep both
+        a = root / "a.mp4"
+        b = root / "b.mp4"
+        a.write_bytes(b"one")
+        b.write_bytes(b"two")
+        for p in (a, b):
+            Path(str(p) + ".fta.json").write_text(json.dumps({
+                "title": "Dup", "files": [{"file": p.name, "sha256": "f" * 64}],
+            }), encoding="utf-8")
+        groups = library.find_duplicates(root=root)
+        self.assertTrue(any(len(g["files"]) >= 2 for g in groups))
+        res = library.remove_duplicates(root=root)
+        self.assertTrue(a.exists())
+        self.assertTrue(b.exists())
+        self.assertEqual(res["removed"], [])
+
+    def test_library_repair_updates_history_path(self):
+        from fta import library
+        root = Path(self.tmp.name) / "lib3"
+        root.mkdir()
+        old = root / "old.mp4"
+        new = root / "new.mp4"
+        library.save_history_raw([{
+            "title": "T", "url": "https://x.test/v", "files": [str(old)],
+            "ok": True,
+        }])
+
+        def dl(url, outdir):
+            new.write_bytes(b"fresh")
+            return {"ok": True, "files": [str(new)]}
+        res = library.repair(root=root, downloader=dl)
+        self.assertEqual(res["repaired"], 1)
+        rows = library.load_history_raw()
+        self.assertEqual(rows[0]["files"], [str(new)])
+
+    def test_metadata_safe_component_and_nfo_episode_title(self):
+        from fta import metadata
+        self.assertEqual(metadata.safe_component("CON"), "CON_")
+        self.assertEqual(metadata.safe_component("a\x01b"), "a b")
+        plan = MediaPlan(service="tvnz", service_name="TVNZ+",
+                         title="Show S01E02 Episode Title",
+                         page_url="https://x.test/ep")
+        out = Path(self.tmp.name) / "ep.mp4"
+        nfo = metadata.write_nfo(out, plan, kind="episode")
+        xml = Path(nfo).read_text(encoding="utf-8")
+        self.assertIn("<title>Episode Title</title>", xml)
+        self.assertIn("<season>1</season>", xml)
+        self.assertIn("<episode>2</episode>", xml)
+
+    def test_backup_restore_atomic_and_resets_cache(self):
+        from fta import backup
+        config.save_settings({"theme": "dark"})
+        config.data_dir().mkdir(parents=True, exist_ok=True)
+        (config.data_dir() / "history.jsonl").write_text('{"n":1}\n', encoding="utf-8")
+        path = Path(self.tmp.name) / "backup.zip"
+        backup.create_backup(path)
+        config.save_settings({"theme": "light"})
+        (config.data_dir() / "history.jsonl").write_text('{"n":2}\n', encoding="utf-8")
+        res = backup.restore_backup(path)
+        self.assertTrue(res["ok"])
+        self.assertEqual(config.settings().get("theme"), "dark")
+        self.assertEqual((config.data_dir() / "history.jsonl").read_text(encoding="utf-8"),
+                         '{"n":1}\n')
+        self.assertEqual(list(Path(self.tmp.name).glob("*.tmp")), [])
+        self.assertEqual(list(config.config_dir().glob("*.restore.tmp")), [])
+
+    def test_cookies_set_cookie_domains_and_check_path_segments(self):
+        from fta import cookies, net
+        res = cookies.import_text(
+            "netflix",
+            "Set-Cookie: session=abc; Domain=.netflix.com; Path=/\n"
+            "Set-Cookie: x=1; Domain=.evil.com; Path=/")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["written"], 1)
+        self.assertEqual(res["skipped"], 1)
+        with mock.patch.object(net, "request_bytes",
+                               return_value=("https://www.netflix.com/login-help",
+                                             200, b"")):
+            chk = cookies.check("netflix")
+        self.assertTrue(chk["ok"])
+        self.assertFalse(chk["expired"])
+        with mock.patch.object(net, "request_bytes",
+                               return_value=("https://www.netflix.com/catalog/login",
+                                             200, b"")):
+            chk = cookies.check("netflix")
+        self.assertFalse(chk["ok"])
+        self.assertTrue(chk["expired"])
+
+    def test_diagnostics_redacts_query_tokens_and_auth_headers(self):
+        from fta import diagnostics
+        raw = ("GET https://x.test/v?token=abc&sig=123&foo=bar\n"
+               "Authorization: Bearer secret123\n"
+               "X-Plex-Token: plexsecret\n")
+        clean = diagnostics.redact_text(raw)
+        self.assertNotIn("abc", clean)
+        self.assertNotIn("123", clean)
+        self.assertNotIn("secret123", clean)
+        self.assertNotIn("plexsecret", clean)
+        self.assertIn("foo=bar", clean)
+
+    def test_previews_meta_attr_order_and_apple_show_title(self):
+        with mock.patch.object(previews.net, "fetch_text",
+                               return_value="<meta content='Silo &amp; Co | Netflix' "
+                                            "property='og:title'>"
+                                            "<meta content='https://x.test/v.mp4' "
+                                            "property='og:video'>"):
+            plan = previews.netflix_preview("https://www.netflix.com/title/1")
+        self.assertEqual(plan.title, "Silo & Co")
+        self.assertEqual(plan.streams[0].url, "https://x.test/v.mp4")
+        episode = ("<meta property=\"og:title\" content=\"Episode 1 - Apple TV+\">"
+                   "<link href=\"https://tv.apple.com/us/show/silo/umc.cmc.abc\">")
+        show = ("<meta property=\"og:title\" content=\"Silo - Apple TV+\">"
+                "<meta property=\"og:video\" content=\"https://x.test/t.m3u8\">")
+
+        def fetch(url, timeout=30):
+            return show if "/show/" in url else episode
+        with mock.patch.object(previews.net, "fetch_text", side_effect=fetch):
+            plan = previews.apple_preview(
+                "https://tv.apple.com/us/episode/ep/umc.cmc.zzz")
+        self.assertEqual(plan.title, "Silo")
+
+    def test_archiver_capture_page_status_and_outdir(self):
+        from fta import archiver, net
+        outdir = Path(self.tmp.name) / "arc"
+        outdir.mkdir()
+        plan = MediaPlan(service="x", service_name="X", title="T",
+                         page_url="https://x.test/page")
+        with mock.patch.object(net, "request_bytes",
+                               return_value=("https://x.test/page", 404, b"no")):
+            rec = archiver.capture_page(plan, {"files": ["out.mp4"]}, outdir=outdir)
+        self.assertFalse(rec["ok"])
+        self.assertEqual(rec["error"], "HTTP 404")
+        self.assertFalse((outdir / "out.mp4.source.html").exists())
+        with mock.patch.object(net, "request_bytes",
+                               return_value=("https://x.test/page", 200, b"<html>")):
+            rec = archiver.capture_page(plan, {"files": ["out.mp4"]}, outdir=outdir)
+        self.assertTrue(rec["ok"])
+        snap = outdir / "out.mp4.source.html"
+        self.assertTrue(snap.is_file())
+        self.assertEqual(snap.read_bytes(), b"<html>")
+
+    def test_queue_restart_shrink_and_provenance_dedupe(self):
+        q = DownloadQueue()
+        try:
+            q.pause()
+            self.assertEqual(len(q._workers), q.max_workers)
+            q.set_max_workers(1)
+            self.assertEqual(len(q._workers), 1)
+            url = "https://x.test/v1"
+            a = q.add(url, job_id="j1")
+            b = q.add(url, job_id="j1")
+            self.assertIs(a, b)
+            c = q.add(url, job_id="j2")
+            self.assertIsNot(a, c)
+            url2 = "https://x.test/v2"
+            d = q.add(url2, sub_id="s1")
+            e = q.add(url2, sub_id="s2")
+            self.assertIsNot(d, e)
+            q.stop()
+            self.assertEqual(a.status, "canceled")
+            q.start()
+            self.assertEqual(q.max_workers, 1)
+            self.assertEqual(len([t for t in q._workers if t.is_alive()]), 1)
+        finally:
+            q.stop()
+
+    def test_watch_failure_records_error_and_removed_not_resurrected(self):
+        from fta import watch
+        plan = MediaPlan(service="x", service_name="X", title="Show",
+                         page_url="https://x.test/show")
+        item = watch.add("https://x.test/show", resolve=lambda url, log=None: plan)
+
+        def boom(url, log=None):
+            raise RuntimeError("nope")
+        res = watch.check(item["id"], resolve=boom)
+        self.assertFalse(res["ok"])
+        self.assertEqual(watch.load()[0]["last_error"], "nope")
+
+        def resolve_and_remove(url, log=None):
+            watch.remove(item["id"])
+            return plan
+        res = watch.check(item["id"], resolve=resolve_and_remove)
+        self.assertFalse(res["ok"])
+        self.assertEqual(watch.load(), [])
+
+    def test_keys_hls_classification_skips_aes128_plain(self):
+        from fta import keys
+        plain = keys.parse_hls_protection(
+            '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://x/k"\n')
+        self.assertEqual(plain["pssh"], "")
+        self.assertEqual(plain["system"], "")
+        fair = keys.parse_hls_protection(
+            '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,'
+            'KEYFORMAT="com.apple.streamingkeydelivery",URI="skd://abc"\n')
+        self.assertEqual(fair["system"], "fairplay")
+        self.assertEqual(fair["kid"], "abc")
+
+    def test_relay_region_ok_country_aliases(self):
+        from fta import relay
+        self.assertTrue(relay._region_ok("UK", "GB"))
+        self.assertTrue(relay._region_ok("GB", "UK"))
+        self.assertFalse(relay._region_ok("UK", "US"))
+        self.assertFalse(relay._region_ok("AU", ""))
 
 
 class RelayPrivacyTests(TempHome):

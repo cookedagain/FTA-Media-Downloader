@@ -110,7 +110,7 @@ window unless noted.
 | `Ctrl+1` … `Ctrl+5` | Switch tabs: Home, Queue, Library, Services, Log |
 | `F5` | Refresh Library and Services |
 | `Delete` | Remove the selected queue item |
-| `Enter` / double-click | Open the selected file or service site |
+| `Enter` / double-click | Reveal the selected file in Explorer or open the service site |
 | `Ctrl+C` | Copy the selected service link or library source link |
 | `Ctrl+,` | Open Settings |
 | `Ctrl+O` | Open the downloads folder |

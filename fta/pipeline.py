@@ -12,7 +12,7 @@ from . import VERSION
 
 from . import config, keys, engines, registry
 from .model import (MediaPlan, ResolveError, DownloadError, DownloadCanceled,
-                    StreamVariant)
+                    StreamVariant, quality_height)
 from . import resolvers
 
 PLAYLIST_RX = re.compile(
@@ -52,7 +52,7 @@ def resolve(url: str, log=None, allow_generic=True) -> MediaPlan:
         log.warn("free public relay in use - cookies are not sent through it")
         cookies = ""
     from . import relay
-    proxy_route = relay.ProxyRoute()
+    proxy_route = None
     proxy_kind, proxy_url = None, None
     if svc and getattr(svc, "access", "") == "geo":
         try:
@@ -81,7 +81,7 @@ def resolve(url: str, log=None, allow_generic=True) -> MediaPlan:
     if plan is None and engines.ytdlp_path() and PLAYLIST_RX.search(url):
         try:
             pl = engines.ytdlp_playlist_entries(url, cookie_file=cookies or None,
-                                                log=log, proxy=proxy_route or None)
+                                                log=log, proxy=proxy_route)
             entries = pl.get("entries") or []
             if len(entries) > 1:
                 plan = MediaPlan(
@@ -96,7 +96,7 @@ def resolve(url: str, log=None, allow_generic=True) -> MediaPlan:
         for attempt in range(attempts):
             try:
                 plan = engines.ytdlp_extract(url, cookie_file=cookies or None, log=log,
-                                             proxy=proxy_route or None)
+                                             proxy=proxy_route)
                 break
             except Exception as ex:
                 errs.append("yt-dlp: %s" % ex)
@@ -140,7 +140,7 @@ def resolve(url: str, log=None, allow_generic=True) -> MediaPlan:
         purl = plan.extra.get("proxy") or ""
         plan.extra["proxy_route"] = (relay.untrusted_route(purl, "resolver")
                                      if purl else relay.ProxyRoute())
-    elif proxy_route.url:
+    elif proxy_route and proxy_route.url:
         plan.extra["proxy_route"] = proxy_route
     if cookies:
         plan.auth = "cookies"
@@ -158,9 +158,6 @@ def pick_variant(plan: MediaPlan, prefer="", log=None):
     return v
 
 
-_QUALITY_RE = re.compile(r"(\d{3,4})\s*p?", re.I)
-
-
 def quality_cap(pref: str) -> int:
     """Settings quality preference -> max height (0 = best, no cap)."""
     s = str(pref or "").strip().lower()
@@ -168,10 +165,7 @@ def quality_cap(pref: str) -> int:
         return 0
     if s in ("4k", "uhd", "2160p"):
         return 2160
-    m = _QUALITY_RE.search(s)
-    if not m:
-        return 0
-    h = int(m.group(1))
+    h = quality_height(s)
     if h < 144 or h > 4320:
         return 0
     return h
@@ -182,9 +176,10 @@ def pick_variant_quality(plan: MediaPlan, cap: int):
     the overall best when nothing under the cap exists."""
     if not cap or len(plan.streams) < 2:
         return pick_variant(plan)
+
     def _h(s):
-        m = _QUALITY_RE.search(s.quality or "")
-        return int(m.group(1)) if m else 0
+        return quality_height(s.quality)
+
     under = [s for s in plan.streams if _h(s) and _h(s) <= cap]
     if under:
         return max(under, key=_h)
@@ -200,19 +195,21 @@ def ytdlp_format_for(cap: int) -> str:
 
 
 def _plan_proxy_route(plan: MediaPlan, log=None):
-    """Relay route for license/manifest requests (carries trust with it)."""
+    """Relay route for license/manifest requests (carries trust with it).
+    An empty ProxyRoute means "explicit direct" (not auto routing)."""
     try:
         from . import relay
         if "proxy_route" in plan.extra:
             stored = plan.extra.get("proxy_route")
-            if not stored:
-                return None
+            if stored is None:
+                return relay.ProxyRoute()
             if isinstance(stored, relay.ProxyRoute):
                 return stored
-            return relay.untrusted_route(str(stored), "unknown")
+            text = str(stored).strip()
+            return relay.untrusted_route(text, "unknown") if text else relay.ProxyRoute()
         elif "proxy" in plan.extra:
-            purl = plan.extra.get("proxy") or ""
-            return relay.untrusted_route(purl, "resolver") if purl else None
+            purl = str(plan.extra.get("proxy") or "").strip()
+            return relay.untrusted_route(purl, "resolver") if purl else relay.ProxyRoute()
         route = relay.ProxyRoute()
         if plan.service:
             route = relay.route_proxy(plan.service, log=log)
@@ -224,11 +221,17 @@ def _plan_proxy_route(plan: MediaPlan, log=None):
 
 
 def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
-    if not variant.drm:
+    url_path = urllib.parse.urlsplit(variant.url or "").path.lower()
+    is_manifest = variant.kind in ("hls", "dash") or url_path.endswith((".mpd", ".m3u8"))
+    if not variant.drm and not is_manifest:
         return None
     license = (plan.extra.get("license_url") or "")
     headers = plan.extra.get("license_headers") or None
     route = _plan_proxy_route(plan, log=log)
+    cookie = plan.extra.get("cookie_file") or ""
+    if not cookie:
+        svc = registry.get(plan.service)
+        cookie = cookie_file_for(svc)
     learned = False
     if not license:
         try:
@@ -243,10 +246,11 @@ def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
             lic = None
     # Auto layer: a manifest that spells out its own protection (PSSH/KID/LaURL)
     # works with the key layer even when no resolver or license map covers it.
-    if (not license or not variant.pssh) and variant.url:
+    if (not license or not variant.pssh or not variant.drm) and variant.url:
         try:
-            probe = keys.probe_protection(variant.url, headers=variant.headers or None,
-                                          log=log, route=route)
+            probe = keys.probe_protection(
+                variant.url, headers=variant.headers or None, log=log,
+                route=route, cookie_file=cookie or None)
         except Exception:
             probe = {}
         if probe:
@@ -258,13 +262,27 @@ def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
             if probe.get("kid") and not variant.kid:
                 variant.kid = probe["kid"]
             if probe.get("system") and not variant.drm:
-                variant.drm = probe["system"]
+                sysname = str(probe["system"]).strip().lower()
+                if sysname and sysname != "aes-128":
+                    variant.drm = sysname
+    if not variant.drm:
+        return None
     if learned and plan.service:
         try:
             from . import licenses
-            licenses.learn(plan.service, license)
-            if log:
-                log.info("license endpoint learned for %s (saved for next time)" % plan.service)
+            content_id = str(plan.extra.get("content_id") or "")
+            try:
+                parts = urllib.parse.urlsplit(license)
+                generic = (not parts.query and not parts.fragment
+                           and not (content_id and content_id in license))
+            except Exception:
+                generic = False
+            if generic:
+                licenses.learn(plan.service, license)
+                if log:
+                    log.info("license endpoint learned for %s (saved for next time)" % plan.service)
+            elif log:
+                log.info("license endpoint learned for this title only (not saved service-wide)")
         except Exception:
             pass
     if not variant.pssh and variant.kid:
@@ -283,10 +301,6 @@ def _ensure_keys(plan: MediaPlan, variant: StreamVariant, log):
             "this stream is protected and no license endpoint is known for this service. "
             "Add one with Tools > License endpoints (or `fta license set <service> <url>`), "
             "or add a content key with Tools > Content keys (or `fta key add KID:KEY`).")
-    cookie = plan.extra.get("cookie_file") or ""
-    if not cookie:
-        svc = registry.get(plan.service)
-        cookie = cookie_file_for(svc)
     content_id = plan.extra.get("content_id") or ""
     from . import keyserver
     remote_ok = keyserver.enabled()
@@ -463,28 +477,34 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
         audio_only = bool(cfg.get("audio_only", False))
     proxy = None
     proxy_route = None
+    explicit_route = False
     plan_cookie = plan.extra.get("cookie_file") or ""
     try:
         from . import relay
         stored = plan.extra.get("proxy_route")
         if stored is not None:
+            explicit_route = True
             if isinstance(stored, relay.ProxyRoute):
                 proxy_route = stored
             else:
-                proxy_route = relay.untrusted_route(str(stored), "unknown")
+                text = str(stored).strip()
+                proxy_route = (relay.untrusted_route(text, "unknown")
+                               if text else relay.ProxyRoute())
         elif "proxy" in plan.extra:
             # resolvers set "" to force a direct download (worldwide streams)
             # or a resolver-supplied proxy (untrusted: never gets credentials)
-            proxy = plan.extra.get("proxy") or None
-            proxy_route = (relay.untrusted_route(proxy, "resolver")
-                           if proxy else relay.ProxyRoute())
+            explicit_route = True
+            purl = str(plan.extra.get("proxy") or "").strip()
+            proxy_route = (relay.untrusted_route(purl, "resolver")
+                           if purl else relay.ProxyRoute())
         else:
             if plan.service:
                 proxy_route = relay.route_proxy(plan.service, log=log)
             if not proxy_route.url:
                 proxy_route = relay.route_proxy_for_url(plan.page_url, log=log)
-        if proxy_route and proxy_route.url:
-            proxy = proxy_route
+        # keep an empty ProxyRoute as an explicit "direct" decision: None lets
+        # engines fall back to transport-level auto routing
+        proxy = proxy_route if (explicit_route or proxy_route.url) else None
     except Exception:
         proxy, proxy_route = None, None
     if proxy and proxy_route is not None and not proxy_route.trusted and plan_cookie:
@@ -555,40 +575,44 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
                                            write_subs=write_subs, progress=progress, log=log,
                                            proxy=proxy,
                                            archive_metadata=archive_metadata,
+                                           duration=duration or None,
+                                           container=container,
                                            sub_langs=sub_langs, sub_mode=sub_mode,
                                            audio_lang=audio_lang,
                                            audio_codec=audio_codec, threads=threads,
                                            rate_limit_kbps=rate_limit_kbps,
                                            cancel_event=cancel_event)
-        elif v.drm:
-            keys = _ensure_keys(plan, v, log)
-            stem = engines.safe_stem(name or layout_base or plan.extra.get("download_name") or plan.title or "video")
-            out = engines.nm3u8dl_download(v.url, outdir, stem, headers=v.headers or None,
-                                           keys=keys, progress=progress, log=log, proxy=proxy,
-                                           cookie_file=plan_cookie or None,
-                                           cancel_event=cancel_event)
-            files = [out]
-        elif v.kind in ("hls", "dash"):
-            n = _default_file_name()
-            if engines.find_tool("N_m3u8DL-RE"):
+        elif (v.drm or v.kind in ("hls", "dash")
+              or urllib.parse.urlsplit(v.url or "").path.lower().endswith((".mpd", ".m3u8"))):
+            key_strings = _ensure_keys(plan, v, log)
+            if v.drm:
                 stem = engines.safe_stem(name or layout_base or plan.extra.get("download_name") or plan.title or "video")
                 out = engines.nm3u8dl_download(v.url, outdir, stem, headers=v.headers or None,
-                                               progress=progress, log=log, proxy=proxy,
+                                               keys=key_strings, progress=progress, log=log, proxy=proxy,
                                                cookie_file=plan_cookie or None,
-                                               live_limit=duration or None,
                                                cancel_event=cancel_event)
                 files = [out]
             else:
-                files = engines.ytdlp_download(
-                    v.url, outdir, name=n,
-                    headers=v.headers or None, write_subs=write_subs,
-                    progress=progress, log=log, proxy=proxy,
-                    archive_metadata=archive_metadata, duration=duration or None,
-                    sub_langs=sub_langs, fmt=ytdlp_format_for(q_cap),
-                    container=container, sub_mode=sub_mode, audio_lang=audio_lang,
-                    audio_codec=audio_codec, threads=threads,
-                    rate_limit_kbps=rate_limit_kbps,
-                    cancel_event=cancel_event)
+                n = _default_file_name()
+                if engines.find_tool("N_m3u8DL-RE"):
+                    stem = engines.safe_stem(name or layout_base or plan.extra.get("download_name") or plan.title or "video")
+                    out = engines.nm3u8dl_download(v.url, outdir, stem, headers=v.headers or None,
+                                                   progress=progress, log=log, proxy=proxy,
+                                                   cookie_file=plan_cookie or None,
+                                                   live_limit=duration or None,
+                                                   cancel_event=cancel_event)
+                    files = [out]
+                else:
+                    files = engines.ytdlp_download(
+                        v.url, outdir, name=n,
+                        headers=v.headers or None, write_subs=write_subs,
+                        progress=progress, log=log, proxy=proxy,
+                        archive_metadata=archive_metadata, duration=duration or None,
+                        sub_langs=sub_langs, fmt=ytdlp_format_for(q_cap),
+                        container=container, sub_mode=sub_mode, audio_lang=audio_lang,
+                        audio_codec=audio_codec, threads=threads,
+                        rate_limit_kbps=rate_limit_kbps,
+                        cancel_event=cancel_event)
         else:  # mp4 / webm / direct
             n = _default_file_name()
             if n.endswith(".mp4") and "%(" not in n:
@@ -629,7 +653,8 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
     if files and archive_mode:
         try:
             from . import archiver
-            result["capture"] = archiver.capture_page(plan, result, log=log)
+            result["capture"] = archiver.capture_page(plan, result, log=log,
+                                                      outdir=outdir)
         except Exception:
             result["capture"] = {}
     if files and cfg.get("write_sidecar", True):
@@ -650,10 +675,16 @@ def _download_inner(plan_or_url, outdir=None, variant=None, progress=None, log=N
                 s = s.replace(ch, " ")
             return s
 
+        values = {
+            "file": '"%s"' % _hook_safe(result["files"][0]),
+            "title": '"%s"' % _hook_safe(plan.title or ""),
+            "service": _hook_safe(plan.service or ""),
+        }
         for f in result["files"]:
-            cmd = (str(hook).replace("{file}", '"%s"' % _hook_safe(f))
-                   .replace("{title}", '"%s"' % _hook_safe(plan.title or ""))
-                   .replace("{service}", _hook_safe(plan.service or "")))
+            values["file"] = '"%s"' % _hook_safe(f)
+            cmd = re.sub(r"\{(file|title|service)\}",
+                         lambda m: values.get(m.group(1), m.group(0)),
+                         str(hook))
             try:
                 rc = subprocess.call(cmd, shell=True)
             except Exception:
@@ -748,7 +779,7 @@ def write_sidecar(plan: MediaPlan, result: dict, outdir=None) -> list:
         "title": plan.title,
         "service": plan.service,
         "service_name": plan.service_name,
-        "page_url": plan.page_url,
+        "page_url": _sidecar_url(plan.page_url, strip_query=False),
         "notes": plan.notes,
         "tvmaze": plan.extra.get("tvmaze") or None,
         "files": entries,

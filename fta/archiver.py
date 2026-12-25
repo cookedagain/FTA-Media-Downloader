@@ -14,7 +14,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import net
+from . import config, net
 from .model import ResolveError
 
 SOURCE_HEADERS = {
@@ -34,7 +34,7 @@ def metadata_sha256(doc: dict) -> str:
     return _sha256_bytes(blob)
 
 
-def capture_page(plan, result: dict, log=None) -> dict:
+def capture_page(plan, result: dict, log=None, outdir=None) -> dict:
     """Save the plan's source page as ``<first-file>.source.html`` and return
     the capture record stored in the sidecar. Never raises."""
     files = result.get("files") or []
@@ -42,6 +42,8 @@ def capture_page(plan, result: dict, log=None) -> dict:
         return {"mode": "archive", "ok": False, "error": "no downloaded file"}
     page_url = plan.page_url or ""
     base = Path(str(files[0]))
+    if outdir and not base.is_absolute():
+        base = Path(outdir) / base
     snap = base.with_name(base.name + ".source.html")
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     record = {
@@ -69,15 +71,23 @@ def capture_page(plan, result: dict, log=None) -> dict:
             log.warn("archive snapshot failed for %s: %s" % (page_url[:80], ex))
         return record
     try:
-        snap.parent.mkdir(parents=True, exist_ok=True)
-        snap.write_bytes(raw)
+        status_code = int(status or 0)
+    except (TypeError, ValueError):
+        status_code = 0
+    if status_code and not (200 <= status_code < 400):
+        record["status"] = status_code
+        record["final_url"] = final or page_url
+        record["error"] = "HTTP %s" % status_code
+        return record
+    try:
+        config.atomic_write_bytes(snap, raw)
     except OSError as ex:
         record["error"] = str(ex)[:200]
         return record
     record.update({
         "ok": True,
         "final_url": final or page_url,
-        "status": int(status or 0),
+        "status": status_code,
         "snapshot": snap.name,
         "snapshot_sha256": _sha256_bytes(raw),
         "snapshot_bytes": len(raw),
