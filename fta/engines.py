@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -138,6 +139,55 @@ def _run(cmd, timeout=None, env=None):
     return _register(p)
 
 
+def _read_process_lines(p, timeout, cancel_event, on_line):
+    """Stream p.stdout lines through on_line with a wall-clock timeout, so a
+    child that hangs while keeping stdout open still times out. Returns the
+    deadline (epoch seconds) or None when no timeout was set."""
+    q = queue.Queue()
+
+    def _reader():
+        try:
+            for line in p.stdout:
+                q.put(line)
+        except Exception:
+            pass
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, name="fta-stdout-reader",
+                     daemon=True).start()
+    deadline = None
+    try:
+        if timeout is not None and float(timeout) > 0:
+            deadline = time.time() + float(timeout)
+    except (TypeError, ValueError):
+        deadline = None
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCanceled("download canceled")
+        wait = 0.2
+        if deadline is not None:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(
+                    getattr(p, "args", "engine"), timeout)
+            wait = min(wait, remaining)
+        try:
+            line = q.get(timeout=wait)
+        except queue.Empty:
+            continue
+        if line is None:
+            return deadline
+        on_line(line.rstrip("\r\n"))
+
+
+def _safe_mtime(path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 # ---------- yt-dlp extract -------------------------------------------------
 
 _PROTO_KIND = {
@@ -148,16 +198,24 @@ _PROTO_KIND = {
 
 def parse_ytdlp_info(info: dict, page_url: str = "") -> MediaPlan:
     """Turn `yt-dlp -J` output into a MediaPlan."""
+    if not isinstance(info, dict):
+        info = {}
     fmts = info.get("formats") or []
+    if not isinstance(fmts, list):
+        fmts = []
     streams = []
     for f in fmts:
+        if not isinstance(f, dict):
+            continue
         url = f.get("url") or ""
         if not url:
             continue
-        if f.get("protocol") == "mhtml":
+        url = str(url)
+        protocol = str(f.get("protocol") or "")
+        if protocol == "mhtml":
             continue
-        kind = _PROTO_KIND.get(f.get("protocol") or "", "mp4")
-        ext = f.get("ext") or ""
+        kind = _PROTO_KIND.get(protocol, "mp4")
+        ext = str(f.get("ext") or "")
         if ext in ("m3u8",):
             kind = "hls"
         elif ext == "mpd":
@@ -165,28 +223,43 @@ def parse_ytdlp_info(info: dict, page_url: str = "") -> MediaPlan:
         elif ext in ("mp4", "webm", "mkv", "mov") and kind == "mp4":
             kind = "webm" if ext == "webm" else "mp4"
         h = f.get("height")
-        quality = ("%dp" % h) if h else (f.get("format_note") or f.get("resolution") or "")
+        if isinstance(h, (int, float)) and h:
+            quality = "%dp" % int(h)
+        else:
+            quality = str(f.get("format_note") or f.get("resolution") or "")
         has_drm = bool(f.get("has_drm")) or bool(info.get("has_drm"))
         streams.append(StreamVariant(
             url=url, kind=kind, quality=str(quality),
             drm="widevine" if has_drm else "",
             source="yt-dlp",
-            note=f.get("format_id") or "",
+            note=str(f.get("format_id") or ""),
             headers={"Referer": page_url} if page_url else {},
         ))
+    subs = info.get("subtitles")
+    sub_urls = []
+    if isinstance(subs, dict):
+        for tracks in subs.values():
+            if not isinstance(tracks, list):
+                continue
+            for s in tracks:
+                if isinstance(s, dict) and s.get("url"):
+                    sub_urls.append(str(s["url"]))
+    web_url = str(info.get("webpage_url") or "")
     plan = MediaPlan(
-        title=(info.get("title") or "").strip(),
-        page_url=page_url or (info.get("webpage_url") or ""),
+        title=str(info.get("title") or "").strip(),
+        page_url=page_url or web_url,
         streams=streams,
-        subtitles=[s.get("url") for s in (info.get("subtitles") or {}).values() for s in s if s.get("url")],
-        poster=info.get("thumbnail") or "",
+        subtitles=sub_urls,
+        poster=str(info.get("thumbnail") or ""),
         engine="yt-dlp",
         auth="cookies" if (info.get("cookies") or False) else "none",
         extra={
-            "extractor": info.get("extractor_key") or info.get("extractor") or "",
-            "ytdlp_url": page_url or info.get("webpage_url") or "",
-            "format_id": info.get("format_id") or "",
-            "uploader": info.get("uploader") or info.get("channel") or "",
+            "extractor": str(info.get("extractor_key")
+                             or info.get("extractor") or ""),
+            "ytdlp_url": page_url or web_url,
+            "format_id": str(info.get("format_id") or ""),
+            "uploader": str(info.get("uploader")
+                            or info.get("channel") or ""),
         },
     )
     # media length for display/provenance only - never a taping cap
@@ -485,30 +558,38 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
     try:
         p = _run(cmd)
         _start_cancel_watch(p, cancel_event)
+
+        def handle_line(line):
+            nonlocal last_emit
+            if not line:
+                return
+            buf.append(line)
+            m = _PROGRESS_RE.search(line)
+            if m:
+                now = time.time()
+                if now - last_emit > 0.4:
+                    last_emit = now
+                    sp = _SPEED_RE.search(line)
+                    et = _ETA_RE.search(line)
+                    _emit(progress, "progress", percent=float(m.group(1)),
+                          speed=sp.group(1) if sp else "",
+                          eta=et.group(1) if et else "")
+            elif line.startswith(outdir_str(outdir)) or (
+                    len(line) > 3 and line[1:3] == ":\\" and Path(line).exists()):
+                files.append(line)
+
         try:
-            for line in p.stdout:
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
+            deadline = _read_process_lines(p, timeout, cancel_event, handle_line)
+            remaining = (None if deadline is None
+                         else max(0.0, deadline - time.time()))
+            p.wait(timeout=remaining)
+        except Exception as ex:
+            _kill_tree(p)
+            if isinstance(ex, subprocess.TimeoutExpired):
                 if cancel_event is not None and cancel_event.is_set():
                     raise DownloadCanceled("download canceled")
-                buf.append(line)
-                m = _PROGRESS_RE.search(line)
-                if m:
-                    now = time.time()
-                    if now - last_emit > 0.4:
-                        last_emit = now
-                        sp = _SPEED_RE.search(line)
-                        et = _ETA_RE.search(line)
-                        _emit(progress, "progress", percent=float(m.group(1)),
-                              speed=sp.group(1) if sp else "",
-                              eta=et.group(1) if et else "")
-                elif line.startswith(outdir_str(outdir)) or (
-                        len(line) > 3 and line[1:3] == ":\\" and Path(line).exists()):
-                    files.append(line)
-            p.wait(timeout=timeout)
-        except Exception:
-            _kill_tree(p)
+                raise DownloadError(
+                    "yt-dlp timed out after %s seconds" % timeout)
             raise
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCanceled("download canceled")
@@ -536,7 +617,7 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
         after = _media_snapshot(outdir)
         fresh = [name_ for name_, sig in after.items()
                  if before.get(name_) != sig and not _is_partial_media(name_)]
-        cands = sorted((outdir / n for n in fresh), key=lambda x: x.stat().st_mtime,
+        cands = sorted((outdir / n for n in fresh), key=_safe_mtime,
                        reverse=True)
         if cands:
             seen = [str(cands[0])]
@@ -613,20 +694,27 @@ def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None, keys=None,
     buf = []
     try:
         _start_cancel_watch(p, cancel_event)
+
+        def handle_line(line):
+            if not line:
+                return
+            buf.append(line)
+            m = re.search(r"(\d+(?:\.\d+)?)%", line)
+            if m:
+                _emit(progress, "progress", percent=float(m.group(1)))
+
         try:
-            for line in p.stdout:
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
+            deadline = _read_process_lines(p, timeout, cancel_event, handle_line)
+            remaining = (None if deadline is None
+                         else max(0.0, deadline - time.time()))
+            p.wait(timeout=remaining)
+        except Exception as ex:
+            _kill_tree(p)
+            if isinstance(ex, subprocess.TimeoutExpired):
                 if cancel_event is not None and cancel_event.is_set():
                     raise DownloadCanceled("download canceled")
-                buf.append(line)
-                m = re.search(r"(\d+(?:\.\d+)?)%", line)
-                if m:
-                    _emit(progress, "progress", percent=float(m.group(1)))
-            p.wait(timeout=timeout)
-        except Exception:
-            _kill_tree(p)
+                raise DownloadError(
+                    "stream engine timed out after %s seconds" % timeout)
             raise
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCanceled("download canceled")
@@ -641,13 +729,15 @@ def nm3u8dl_download(url: str, outdir: Path, name: str, headers=None, keys=None,
     cands = []
     try:
         for c in outdir.iterdir():
-            if (c.is_file() and c.name.startswith(name)
+            if (c.is_file()
+                    and (c.name == name + c.suffix
+                         or c.name.startswith(name + "."))
                     and c.suffix.lower() in (".mp4", ".mkv", ".ts", ".m4a")
                     and before.get(c.name) != after.get(c.name)):
                 cands.append(c)
     except OSError:
         cands = []
-    cands.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+    cands.sort(key=_safe_mtime, reverse=True)
     if cands:
         return str(cands[0])
     raise DownloadError("stream engine finished but produced no media file")

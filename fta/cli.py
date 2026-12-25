@@ -31,9 +31,19 @@ from . import VERSION, config, pipeline, registry, relay
 from .model import FtaError
 
 
+_utf8_wrappers = []
+
+
 def _utf8_out():
     try:
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+        if any(sys.stdout is w for w in _utf8_wrappers):
+            return
+        if not hasattr(sys.stdout, "buffer"):
+            return
+        w = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8",
+                            errors="replace")
+        _utf8_wrappers.append(w)
+        sys.stdout = w
     except Exception:
         pass
 
@@ -85,7 +95,7 @@ def cmd_probe(args):
     if eps:
         print("episodes: %d" % len(eps))
         for e in eps[:15]:
-            print("  ep:", (e.get("url") if isinstance(e, dict) else e)[:120])
+            print("  ep:", str((e.get("url") if isinstance(e, dict) else e) or "")[:120])
     return 0
 
 
@@ -243,7 +253,7 @@ def cmd_get(args):
                     p2 = pipeline.resolve(u, log=log)
                     r2 = pipeline.download(
                         p2, outdir=args.out, log=log, progress=lambda kind, d: None,
-                        audio_only=bool(getattr(args, "audio", False)),
+                        audio_only=(True if getattr(args, "audio", False) else None),
                         post_hook=(args.hook or None),
                         duration=int(getattr(args, "duration", 0) or 0),
                         archive_mode=(True if getattr(args, "archive", False) else None),
@@ -276,7 +286,7 @@ def cmd_get(args):
             return 0 if files else 1
         res = pipeline.download(plan, outdir=args.out, log=log,
                                 progress=lambda kind, d: None,
-                                audio_only=bool(getattr(args, "audio", False)),
+                                audio_only=(True if getattr(args, "audio", False) else None),
                                 post_hook=(args.hook or None),
                                 duration=int(getattr(args, "duration", 0) or 0),
                                 archive_mode=(True if getattr(args, "archive", False) else None),
@@ -404,8 +414,15 @@ def cmd_relay(args):
             from . import freeproxy
             cache = freeproxy.load_cache()
             for code, entry in sorted(cache.items()):
-                n = len(entry.get("proxies") or [])
-                age = int((__import__("time").time() - float(entry.get("checked") or 0)) // 60)
+                if not isinstance(entry, dict):
+                    continue
+                rows = entry.get("proxies")
+                n = len(rows) if isinstance(rows, list) else 0
+                try:
+                    checked = float(entry.get("checked") or 0)
+                except (TypeError, ValueError):
+                    checked = 0.0
+                age = int((__import__("time").time() - checked) // 60)
                 print("free pool %s: %d working (checked %d min ago)" % (code, n, age))
         except Exception:
             pass
@@ -473,7 +490,7 @@ def cmd_relay(args):
                 print("note: free relays are chosen automatically by region; "
                       "add a user relay to pin a route")
         return 0
-    print("usage: fta relay add|list|check|remove|route|free|speed|best")
+    print("usage: fta relay add|list|check|remove|route|free|speed|bench|best")
     return 1
 
 
@@ -537,27 +554,41 @@ def cmd_batch(args):
             eps = plan.extra.get("episodes") or []
             if eps and not plan.streams:
                 out("  (%d episodes - expanding)" % len(eps))
+                skipped_ep = 0
                 for j, ep in enumerate(eps, 1):
                     eu = ep.get("url") if isinstance(ep, dict) else ep
+                    if eu in done_urls:
+                        out("  ep %d/%d skipped (already downloaded, file exists)" % (
+                            j, len(eps)))
+                        skipped_ep += 1
+                        continue
                     try:
                         p2 = pipeline.resolve(eu, log=log)
                         r = pipeline.download(p2, outdir=args.out, log=log,
                                               progress=lambda *a: None, audio_only=audio,
                                               post_hook=hook, duration=duration,
                                               archive_mode=arch, **opts)
+                        got = r.get("files", []) if isinstance(r, dict) else []
                         out("  ep %d/%d -> %s" % (
-                            j, len(eps), ", ".join(r.get("files", [])) or "(nothing)"))
-                        okc += 1
+                            j, len(eps), ", ".join(got) or "(nothing)"))
+                        if got:
+                            okc += 1
+                        else:
+                            failc += 1
                     except Exception as ex:
                         out("  ep %d ERROR: %s" % (j, ex))
                         failc += 1
-                return okc, failc, 0
+                return okc, failc, skipped_ep
             res = pipeline.download(plan, outdir=args.out, log=log,
                                     progress=lambda *a: None, audio_only=audio,
                                     post_hook=hook, duration=duration,
                                     archive_mode=arch, **opts)
-            out("  saved: " + (", ".join(res.get("files", [])) or "(nothing)"))
-            okc += 1
+            got = res.get("files", []) if isinstance(res, dict) else []
+            out("  saved: " + (", ".join(got) or "(nothing)"))
+            if got:
+                okc += 1
+            else:
+                failc += 1
         except Exception as ex:
             out("  ERROR: %s" % ex)
             failc += 1
@@ -710,7 +741,8 @@ def cmd_license(args):
         if not rows:
             print("no license endpoints saved (add: fta license set SERVICE URL)")
         for sid, row in sorted(rows.items()):
-            print("%-16s %s" % (sid, (row or {}).get("url", "")))
+            url = row.get("url", "") if isinstance(row, dict) else ""
+            print("%-16s %s" % (sid, url))
         return 0
     if action == "set":
         if not args.service or not args.region:
@@ -834,8 +866,11 @@ def cmd_watch(args):
     if not rows:
         print("not watching anything yet (add: fta watch add <show-url>)")
     for it in rows:
+        eps = it.get("episodes")
         print("%-10s %-36s %3d episode(s)  %s" % (
-            it["id"], it["title"][:36], len(it.get("episodes") or []), it["url"]))
+            str(it.get("id") or ""), str(it.get("title") or "")[:36],
+            len(eps) if isinstance(eps, list) else 0,
+            str(it.get("url") or "")))
     return 0
 
 
@@ -1071,13 +1106,6 @@ def cmd_history(args):
     rows = library.search_history(
         query, limit=int(getattr(args, "limit", 0) or 0), ok=ok_filter,
         service=getattr(args, "service", "") or "", since=cutoff)
-    if getattr(args, "json", False) and getattr(args, "stats", False):
-        print(json.dumps(library.history_stats(rows), ensure_ascii=False,
-                         indent=1))
-        return 0
-    if getattr(args, "json", False):
-        print(json.dumps(rows, ensure_ascii=False, indent=1))
-        return 0
     csv_path = getattr(args, "csv", "") or ""
     if csv_path:
         try:
@@ -1085,7 +1113,15 @@ def cmd_history(args):
         except OSError as ex:
             print("history export failed:", ex)
             return 1
-        print("exported %d history row(s) to %s" % (n, csv_path))
+        if not getattr(args, "json", False):
+            print("exported %d history row(s) to %s" % (n, csv_path))
+    if getattr(args, "json", False) and getattr(args, "stats", False):
+        print(json.dumps(library.history_stats(rows), ensure_ascii=False,
+                         indent=1))
+        return 0
+    if getattr(args, "json", False):
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
     if getattr(args, "stats", False):
         st = library.history_stats(rows)
         print("history: %d download(s), %d ok, %d failed, %d file(s)" % (
@@ -1453,12 +1489,20 @@ def cmd_dvr(args):
     if not rows:
         print("no scheduled recordings (add: fta dvr add <url> --at 'YYYY-MM-DD HH:MM')")
     for it in rows:
-        when = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(int(it.get("start_at") or 0)))
+        try:
+            start_at = int(it.get("start_at") or 0)
+        except (TypeError, ValueError):
+            start_at = 0
+        try:
+            duration = int(it.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        when = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(start_at))
         print("%-10s %-16s %-10s %-9s %5ds %-8s %-30s %s" % (
-            it["id"], when, it.get("status", ""),
-            it.get("recur") or "once", int(it.get("duration") or 0),
-            it.get("service") or "-", (it.get("title") or "")[:30],
-            it.get("url") or ""))
+            str(it.get("id") or ""), when, str(it.get("status") or ""),
+            it.get("recur") or "once", duration,
+            it.get("service") or "-", str(it.get("title") or "")[:30],
+            str(it.get("url") or "")))
     return 0
 
 
@@ -1647,7 +1691,7 @@ def _main(argv=None):
     s.add_argument("--json", action="store_true", help="print services/report as JSON")
     r = sub.add_parser("relay")
     r.add_argument("action", choices=["add", "list", "check", "remove", "route", "free",
-                                      "speed", "best"])
+                                      "speed", "bench", "best"])
     r.add_argument("id", nargs="?", default=None)
     r.add_argument("region", nargs="?", default="")
     r.add_argument("url", nargs="?", default="")

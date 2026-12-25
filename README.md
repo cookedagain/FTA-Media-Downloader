@@ -313,7 +313,7 @@ cookies list | import | remove | check | from-browser
 cdm status | set <file|base64|@file> | remote on|off|URL
 key list | add KID:KEY | remove KID | fetch <pssh|url> [license-url]
 license list | set <service> <url> [--header K=V] | remove <service>
-relay add|list|check|remove|route|free|speed|best ...
+relay add|list|check|remove|route|free|speed|bench|best ...
 backup [--out FILE] | restore <file> [--dry-run]
 log export [FILE] | tail [-n N] [--redact]
 settings list [--json] | get KEY | set KEY VALUE

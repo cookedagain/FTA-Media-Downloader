@@ -10,6 +10,7 @@ import json
 import os
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 from . import VERSION, config
@@ -85,16 +86,17 @@ def restore_backup(path, dry_run: bool = False) -> dict:
             with zf as z:
                 pending = []
                 seen_dest = set()
-                for name in z.namelist():
+                for raw_name in z.namelist():
+                    name = raw_name.replace("\\", "/")
                     if name == "manifest.json":
                         continue
                     parts = name.split("/")
                     if len(parts) != 2 or parts[0] not in ("config", "data"):
-                        out["skipped"].append(name)
+                        out["skipped"].append(raw_name)
                         continue
                     ready = cfg_names if parts[0] == "config" else data_names
-                    if parts[1] not in ready or ".." in parts[1] or "\\" in parts[1]:
-                        out["skipped"].append(name)
+                    if parts[1] not in ready or ".." in parts[1]:
+                        out["skipped"].append(raw_name)
                         continue
                     dest = (config.config_dir() if parts[0] == "config"
                             else config.data_dir()) / parts[1]
@@ -104,7 +106,17 @@ def restore_backup(path, dry_run: bool = False) -> dict:
                             seen_dest.add(key)
                             out["restored"].append(key)
                         continue
-                    data = z.read(name)
+                    try:
+                        info = z.getinfo(raw_name)
+                        if info.file_size > 64 * 1024 * 1024:
+                            raise ResolveError(
+                                "backup entry is too large: %s" % raw_name)
+                        data = z.read(raw_name)
+                    except (zipfile.BadZipFile, RuntimeError, OSError,
+                            zlib.error) as ex:
+                        raise ResolveError(
+                            "couldn't read %s from that backup: %s"
+                            % (raw_name, ex))
                     if key in seen_dest:
                         for i, (d, _old) in enumerate(pending):
                             if d == dest:

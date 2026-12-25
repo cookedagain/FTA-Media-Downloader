@@ -6996,6 +6996,459 @@ class FeatureBatchTests(TempHome):
                          "exported 2 history row(s) to visible.csv")
 
 
+class AuditFollowupTests(TempHome):
+    """Second audit round: CLI parity, malformed state, engine and backup edge cases."""
+
+    def test_cli_get_audio_only_inherits_setting(self):
+        import contextlib
+        from fta import cli as fcli
+        plan = MediaPlan(title="Opts", service="netflix", service_name="Netflix",
+                         page_url="https://www.netflix.com/title/1",
+                         streams=[StreamVariant("https://cdn/a.mp4", kind="mp4")])
+        calls = []
+
+        def fake_dl(plan, **kw):
+            calls.append(kw)
+            return {"ok": True, "files": ["C:/o.mp4"]}
+
+        with mock.patch.object(pipeline, "resolve", return_value=plan), \
+                mock.patch.object(pipeline, "download", side_effect=fake_dl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = fcli.main(["get", "https://www.netflix.com/title/1"])
+        self.assertEqual(rc, 0)
+        self.assertIsNone(calls[0]["audio_only"])
+        calls.clear()
+        with mock.patch.object(pipeline, "resolve", return_value=plan), \
+                mock.patch.object(pipeline, "download", side_effect=fake_dl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = fcli.main(["get", "https://www.netflix.com/title/1", "--audio"])
+        self.assertEqual(rc, 0)
+        self.assertIs(calls[0]["audio_only"], True)
+
+    def test_history_newest_last_csv_with_json_and_invalid_utf8(self):
+        import contextlib
+        from fta import cli as fcli, library
+        library.save_history_raw([
+            {"at": "2026-12-24 10:00", "service": "abc", "title": "Old",
+             "url": "https://x/1", "files": ["C:/old.mp4"], "ok": True},
+            {"at": "2026-12-24 12:00", "service": "abc", "title": "New",
+             "url": "https://x/2", "files": ["C:/new.mp4"], "ok": True},
+        ])
+        st = library.history_stats([
+            {"at": "2026-12-24 12:00", "service": "abc"},
+            {"at": "2026-12-24 10:00", "service": "abc"},
+        ])
+        self.assertEqual(st["last"], "2026-12-24 12:00")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--stats"])
+        self.assertEqual(rc, 0)
+        self.assertIn("last download: 2026-12-24 12:00", buf.getvalue())
+
+        csv_out = Path(self.tmp.name) / "hist.csv"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["history", "--json", "--csv", str(csv_out)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())[0]["title"], "New")
+        text = csv_out.read_text(encoding="utf-8-sig")
+        self.assertIn("Old", text)
+        self.assertIn("New", text)
+
+        hp = library.history_path()
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_bytes(
+            b'{"title":"bad\xff","files":[],"at":"2026-12-24 13:00"}\n')
+        rows = library.load_history_raw()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("bad", rows[0]["title"])
+
+    def test_license_list_skips_non_dict_and_quotes_content_id(self):
+        import contextlib
+        from fta import cli as fcli, licenses
+        uf = licenses.user_file()
+        uf.parent.mkdir(parents=True, exist_ok=True)
+        uf.write_text(json.dumps({
+            "broken": "not-a-dict",
+            "svc-a": {"url": "https://lic.example/{content_id}"},
+        }), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["license", "list"])
+        self.assertEqual(rc, 0)
+        self.assertIn("https://lic.example/{content_id}", buf.getvalue())
+        plan = MediaPlan(service="svc-a", title="T",
+                         streams=[StreamVariant("https://x", kind="dash",
+                                                drm="widevine")],
+                         extra={"content_id": "A B/C?D&E"})
+        lic = licenses.for_plan(plan)
+        self.assertEqual(lic["url"],
+                         "https://lic.example/A%20B%2FC%3FD%26E")
+
+    def test_batch_empty_files_and_episode_skip_existing(self):
+        import contextlib
+        from fta import cli as fcli, library
+        root = Path(self.tmp.name) / "libbatch"
+        root.mkdir()
+        have_ep2 = root / "ep2.mp4"
+        have_ep2.write_bytes(b"ep2")
+        library.save_history_raw([
+            {"title": "Show E2", "url": "https://x.test/ep2",
+             "files": [str(have_ep2)], "ok": True},
+        ])
+        listing = Path(self.tmp.name) / "show.txt"
+        listing.write_text("https://x.test/show\n", encoding="utf-8")
+        show = MediaPlan(title="Show", page_url="https://x.test/show",
+                         streams=[], extra={"episodes": [
+                             {"title": "E1", "url": "https://x.test/ep1"},
+                             {"title": "E2", "url": "https://x.test/ep2"}]})
+        calls = []
+
+        def fake_resolve(url, log=None):
+            if url == "https://x.test/show":
+                return show
+            return MediaPlan(title=url, page_url=url, streams=[
+                StreamVariant(url, kind="mp4")])
+
+        def fake_dl(plan, **kw):
+            calls.append(plan.page_url)
+            return {"ok": True, "files": [str(root / "ep1.mp4")]}
+
+        buf = io.StringIO()
+        with mock.patch.object(pipeline, "resolve", side_effect=fake_resolve), \
+                mock.patch.object(pipeline, "download", side_effect=fake_dl), \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["batch", str(listing), "--skip-existing"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["https://x.test/ep1"])
+        out = buf.getvalue()
+        self.assertIn("ep 2/2 skipped", out)
+        self.assertIn("batch done: 1 ok, 0 failed, 1 skipped", out)
+
+        empty_list = Path(self.tmp.name) / "empty.txt"
+        empty_list.write_text("https://x.test/empty\n", encoding="utf-8")
+
+        def empty_resolve(url, log=None):
+            return MediaPlan(title="Empty", page_url=url, streams=[
+                StreamVariant(url, kind="mp4")])
+
+        buf = io.StringIO()
+        with mock.patch.object(pipeline, "resolve", side_effect=empty_resolve), \
+                mock.patch.object(pipeline, "download",
+                                  return_value={"ok": True, "files": []}), \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["batch", str(empty_list)])
+        self.assertEqual(rc, 1)
+        self.assertIn("batch done: 0 ok, 1 failed", buf.getvalue())
+
+    def test_cli_relay_bench_action(self):
+        import contextlib
+        from fta import cli as fcli, relay
+        with mock.patch.object(relay, "load_relays", return_value=[]), \
+                mock.patch.object(relay, "benchmark_relays", return_value=[{
+                    "id": "r1", "region": "GB", "country": "GB",
+                    "latency": 1.25, "url": "http://u:p@h:1", "ok": True,
+                }]) as bench:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = fcli.main(["relay", "bench"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(bench.call_count, 1)
+        self.assertIn("r1", buf.getvalue())
+        self.assertIn("1.25s", buf.getvalue())
+
+    def test_duplicate_locked_media_keeps_sidecar_and_history(self):
+        from fta import library
+        root = Path(self.tmp.name) / "duplock"
+        root.mkdir()
+        a = root / "a.mp4"
+        b = root / "b.mp4"
+        a.write_bytes(b"same")
+        b.write_bytes(b"same")
+        h = hashlib.sha256(b"same").hexdigest()
+        for p in (a, b):
+            Path(str(p) + ".fta.json").write_text(json.dumps({
+                "files": [{"file": p.name, "sha256": h}]}), encoding="utf-8")
+        library.save_history_raw([{"title": "Dup", "files": [str(a), str(b)]}])
+        real_unlink = Path.unlink
+
+        def locked_media(self):
+            if self.suffix.lower() == ".mp4":
+                raise OSError("media locked")
+            return real_unlink(self)
+
+        with mock.patch.object(Path, "unlink", locked_media):
+            res = library.remove_duplicates(root=str(root))
+        self.assertEqual(res["removed"], [])
+        self.assertTrue(a.is_file() and b.is_file())
+        self.assertTrue(Path(str(a) + ".fta.json").is_file())
+        self.assertTrue(Path(str(b) + ".fta.json").is_file())
+        files = [f for r in library.load_history_raw()
+                 for f in (r.get("files") or [])]
+        self.assertEqual(sorted(files), sorted([str(a), str(b)]))
+
+    def test_backup_restores_windows_backslash_entries(self):
+        import zipfile
+        from fta import backup
+        zp = Path(self.tmp.name) / "win.zip"
+        with zipfile.ZipFile(zp, "w") as z:
+            z.writestr("manifest.json", "{}")
+            z.writestr("config/settings.json", '{"max_concurrent": 4}')
+            z.writestr("data/history.jsonl", '{"title": "T"}\n')
+            z.writestr("other/ignored.txt", "x")
+        real_zip = zipfile.ZipFile
+
+        class BackslashZip:
+            def __init__(self, path):
+                self.z = real_zip(path)
+                self.map = {n.replace("/", "\\"): n
+                            for n in self.z.namelist()}
+
+            def __enter__(self):
+                self.z.__enter__()
+                return self
+
+            def __exit__(self, *a):
+                return self.z.__exit__(*a)
+
+            def namelist(self):
+                return list(self.map)
+
+            def getinfo(self, name):
+                return self.z.getinfo(self.map.get(name, name))
+
+            def read(self, name):
+                return self.z.read(self.map.get(name, name))
+
+        with mock.patch.object(backup.zipfile, "ZipFile", BackslashZip):
+            dry = backup.restore_backup(zp, dry_run=True)
+            self.assertEqual(len(dry["restored"]), 2)
+            self.assertIn("other\\ignored.txt", dry["skipped"])
+            res = backup.restore_backup(zp)
+        self.assertEqual(len(res["restored"]), 2)
+        self.assertEqual(
+            (config.config_dir() / "settings.json").read_text(encoding="utf-8"),
+            '{"max_concurrent": 4}')
+        self.assertEqual(
+            (config.data_dir() / "history.jsonl").read_text(encoding="utf-8"),
+            '{"title": "T"}\n')
+
+    def test_library_repair_bad_duration_and_organize_sidecar_collision(self):
+        from fta import library
+        root = Path(self.tmp.name) / "repairbad"
+        root.mkdir()
+        missing = root / "old.mp4"
+        new = root / "new.mp4"
+        library.save_history_raw([{
+            "title": "T", "url": "https://x.test/v", "files": [str(missing)],
+            "duration": "not-a-number", "ok": True,
+        }])
+
+        def dl(url, outdir):
+            new.write_bytes(b"fresh")
+            return {"ok": True, "files": [str(new)]}
+
+        res = library.repair(root=root, downloader=dl)
+        self.assertEqual(res["repaired"], 1)
+
+        org = Path(self.tmp.name) / "orgcollide"
+        org.mkdir()
+        media = org / "Show S01E02 - Ep.mp4"
+        media.write_bytes(b"video")
+        src_side = Path(str(media) + ".fta.json")
+        src_side.write_text(json.dumps({
+            "title": "Show S01E02 - Ep", "page_url": "https://x.test/v",
+            "files": [],
+        }), encoding="utf-8")
+        dst_media = org / "Show" / "Season 01" / "Show S01E02 - Ep.mp4"
+        dst_side = Path(str(dst_media) + ".fta.json")
+        dst_side.parent.mkdir(parents=True)
+        dst_side.write_text("OLD", encoding="utf-8")
+        out = library.organize(layout="plex", root=str(org))
+        self.assertEqual(out["moved"], 1)
+        self.assertTrue(dst_media.is_file())
+        self.assertTrue(src_side.is_file())
+        self.assertEqual(dst_side.read_text(encoding="utf-8"), "OLD")
+        self.assertTrue(any(s.get("reason") == "sidecar target exists"
+                            and s.get("file") == str(src_side)
+                            for s in out["skipped"]))
+
+    def test_freeproxy_malformed_cache_entries_tolerated(self):
+        from fta import freeproxy
+        freeproxy.cache_path().parent.mkdir(parents=True, exist_ok=True)
+        freeproxy.cache_path().write_text(json.dumps({
+            "GB": "not-a-dict",
+            "US": {"checked": "bad", "proxies": "nope"},
+            "NZ": {"checked": [], "proxies": [
+                None, {"url": "http://198.51.100.10:80"}]},
+        }), encoding="utf-8")
+        self.assertEqual(freeproxy.prune_expired(0), 1)
+        entry, rows = freeproxy._get_code_entries("GB")
+        self.assertEqual((entry, rows), ({}, []))
+        _entry, rows = freeproxy._get_code_entries("US")
+        self.assertEqual(rows, [])
+        with mock.patch.object(freeproxy, "discover", return_value={}):
+            self.assertIsNone(freeproxy.pick(["NZ"]))
+            self.assertIsNone(freeproxy.pick(["GB"]))
+
+    def test_discovery_corrupt_cache_and_string_genres(self):
+        from fta import discovery
+        config.data_dir().mkdir(parents=True, exist_ok=True)
+        discovery._save_cache({"q": "not-a-list"})
+        payload = json.dumps([{"show": {
+            "id": 1, "name": "X", "genres": "Comedy"}}])
+        with mock.patch("fta.net.fetch_text", return_value=payload) as fetch:
+            rows = discovery.search_shows("q")
+        self.assertTrue(fetch.called)
+        self.assertEqual(rows[0]["genres"], [])
+        discovery._save_cache({"q": ["bad", {"name": "Cached",
+                                             "genres": ["Drama"]}]})
+        with mock.patch("fta.net.fetch_text",
+                        side_effect=AssertionError("should use cache")):
+            rows2 = discovery.search_shows("q")
+        self.assertEqual(rows2, [{"name": "Cached", "genres": ["Drama"]}])
+        res = discovery.discover("q", fetch_shows=lambda q: "bad")
+        self.assertEqual(res["shows"], [])
+
+    def test_cli_malformed_watch_dvr_lists_and_probe_episodes(self):
+        import contextlib
+        from fta import cli as fcli, watch, dvr
+        wp = watch.store_path()
+        wp.parent.mkdir(parents=True, exist_ok=True)
+        wp.write_text(json.dumps([
+            {"id": "w1", "title": None, "url": None, "episodes": "bad"},
+            {"id": "w2", "title": 1234, "url": ["x"], "episodes": []},
+        ]), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["watch", "list"])
+        self.assertEqual(rc, 0)
+        self.assertIn("w1", buf.getvalue())
+
+        dp = dvr.store_path()
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        dp.write_text(json.dumps([
+            {"id": "d1", "url": "https://x.test/d1", "title": None,
+             "start_at": "not-a-number", "duration": "bad",
+             "status": "scheduled"},
+            {"id": "d2", "url": "https://x.test/d2", "title": 5,
+             "start_at": {}, "duration": None, "status": None},
+        ]), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fcli.main(["dvr", "list"])
+        self.assertEqual(rc, 0)
+        self.assertIn("d1", buf.getvalue())
+
+        plan = MediaPlan(title="Ep", streams=[
+            StreamVariant("https://x/s.mp4", kind="mp4")],
+            extra={"episodes": [{"title": "no url"}, None, 123]})
+        buf = io.StringIO()
+        with mock.patch.object(pipeline, "resolve", return_value=plan), \
+                contextlib.redirect_stdout(buf):
+            rc = fcli.main(["probe", "https://x.test/ep"])
+        self.assertEqual(rc, 0)
+        self.assertIn("episodes: 3", buf.getvalue())
+
+    def test_engine_parse_malformed_timeout_and_prefix_collision(self):
+        p = engines.parse_ytdlp_info({
+            "title": None,
+            "formats": [
+                "bad", None,
+                {"url": "https://x/a.mp4", "protocol": "https",
+                 "ext": "mp4", "height": "1080", "format_id": 7},
+            ],
+            "subtitles": {"en": [{"url": "https://x/s.vtt"}, "x"],
+                          "fr": "bad"},
+            "thumbnail": 5,
+        }, "")
+        self.assertEqual(p.title, "")
+        self.assertEqual(len(p.streams), 1)
+        self.assertEqual(p.streams[0].quality, "")
+        self.assertEqual(p.streams[0].note, "7")
+        self.assertEqual(p.subtitles, ["https://x/s.vtt"])
+        self.assertEqual(p.poster, "5")
+
+        class SlowLines:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                time.sleep(1)
+                raise StopIteration
+
+        class HungProc:
+            returncode = 0
+
+            def __init__(self):
+                self.stdout = SlowLines()
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        out = Path(self.tmp.name) / "hung"
+        out.mkdir()
+        with mock.patch.object(engines, "ytdlp_path", return_value="y.exe"), \
+                mock.patch.object(engines, "_run",
+                                  side_effect=lambda cmd, **k: HungProc()), \
+                mock.patch.object(engines, "_kill_tree") as kill:
+            with self.assertRaises(engines.DownloadError) as cm:
+                engines.ytdlp_download("https://x/y", out, timeout=0.1)
+        self.assertIn("timed out", str(cm.exception))
+        kill.assert_called_once()
+        with mock.patch.object(engines, "find_tool", return_value="N.exe"), \
+                mock.patch.object(engines, "_run",
+                                  side_effect=lambda cmd, **k: HungProc()), \
+                mock.patch.object(engines, "_kill_tree") as kill2:
+            with self.assertRaises(engines.DownloadError) as cm:
+                engines.nm3u8dl_download("https://x/y.m3u8", out, "v",
+                                         timeout=0.1)
+        self.assertIn("timed out", str(cm.exception))
+        kill2.assert_called_once()
+
+        nmdir = Path(self.tmp.name) / "prefix"
+        nmdir.mkdir()
+        (nmdir / "Ep 10.mp4").write_bytes(b"old")
+
+        class ShortProc:
+            returncode = 0
+
+            def __init__(self):
+                self.stdout = iter([])
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_run(cmd, **k):
+            (nmdir / "Ep 10.mp4").write_bytes(b"changed new contents")
+            return ShortProc()
+
+        with mock.patch.object(engines, "find_tool", return_value="N.exe"), \
+                mock.patch.object(engines, "_run", side_effect=fake_run):
+            with self.assertRaises(engines.DownloadError):
+                engines.nm3u8dl_download("https://x/y.m3u8", nmdir, "Ep 1")
+
+    def test_utf8_out_wrapper_is_idempotent(self):
+        from fta import cli as fcli
+        orig = sys.stdout
+        raw = io.BytesIO()
+        outer = io.TextIOWrapper(raw, encoding="ascii")
+        try:
+            sys.stdout = outer
+            fcli._utf8_out()
+            first = sys.stdout
+            fcli._utf8_out()
+            self.assertIs(sys.stdout, first)
+            print("snowman \u2603")
+            sys.stdout.flush()
+            self.assertIn("snowman \u2603".encode("utf-8"), raw.getvalue())
+        finally:
+            sys.stdout = orig
+
+
 class RelayPrivacyTests(TempHome):
     """Relay request tracing: no cookies/auth headers to free relays, TLS on."""
 

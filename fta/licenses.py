@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from urllib.parse import quote
 
 from . import config
 
@@ -91,6 +92,6 @@ def for_plan(plan) -> dict | None:
         return None
     cid = ""
     cid = str(extra.get("content_id") or extra.get("video_id") or "")
-    url = str(entry["url"]).replace("{content_id}", cid)
+    url = str(entry["url"]).replace("{content_id}", quote(cid, safe=""))
     headers = entry.get("headers") if isinstance(entry.get("headers"), dict) else {}
     return {"url": url, "headers": dict(headers), "note": entry.get("note", "")}

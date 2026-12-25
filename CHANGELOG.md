@@ -37,8 +37,12 @@
   malformed subscription/relay/archive/metadata/key-service responses,
   UTF-8 BOM cookie exports, malformed DVR numeric fields,
   UTF-16 dropped shortcut support,
-  midnight schedule handling, and GUI dialog/onboarding/sweep/export edge
-  cases plus a more resilient UI event pump.
+  midnight schedule handling, engine timeout/output-prefix handling,
+  history stats newest-first timestamps, Windows-separator backup entries,
+  malformed free-relay cache entries and license placeholders,
+  audio-only setting inheritance for `fta get`, and GUI
+  dialog/onboarding/sweep/export edge cases plus a more resilient UI event
+  pump.
 - **Protected streams**: restored the Widevine key layer. Protected titles
   crack their content keys with a user-supplied `.wvd`/base64 device file,
   cached or manual `KID:KEY` entries, learned/configured license endpoints, or

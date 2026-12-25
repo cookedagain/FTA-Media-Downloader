@@ -26,7 +26,8 @@ def history_path() -> Path:
 def load_history_raw() -> list:
     rows = []
     try:
-        text = history_path().read_text(encoding="utf-8").replace("\r\n", "\n")
+        text = history_path().read_text(
+            encoding="utf-8", errors="replace").replace("\r\n", "\n")
         for line in text.split("\n"):
             line = line.strip()
             if not line:
@@ -225,6 +226,9 @@ def _remove_related(p: Path) -> list:
                 target.unlink()
                 out.append(str(target))
         except OSError:
+            if target == p:
+                # keep sidecars with the media when the media itself is locked
+                return out[:-1]
             pass
     return out
 
@@ -298,7 +302,10 @@ def repair(root=None, dry_run: bool = False, downloader=None, log=None) -> dict:
         side, doc = sidecar_for(p)
         if not url and doc:
             url = str(doc.get("page_url") or "")
-        duration = int(rec.get("duration") or 0)
+        try:
+            duration = int(rec.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0
         entry = {"file": str(p), "status": r["status"], "url": url,
                  "action": "", "files": [], "error": ""}
         if not url:
@@ -445,6 +452,10 @@ def organize(layout: str = "plex", root=None, dry_run: bool = False, log=None) -
                     continue
                 if extra.is_file() and not dst_extra.exists():
                     srcs.append((extra, dst_extra))
+                elif extra.is_file():
+                    out["skipped"].append({
+                        "file": str(extra), "target": str(dst_extra),
+                        "reason": "sidecar target exists"})
             for src, dst in srcs:
                 src.rename(dst)
                 if src == p:
@@ -503,7 +514,7 @@ def remove_duplicates(root=None, dry_run: bool = False, log=None) -> dict:
                     out["planned"].append(dup)
                     continue
                 removed = _remove_related(Path(dup))
-                if removed:
+                if removed and not Path(dup).is_file():
                     out["removed"].append(dup)
                     remove_history_paths([dup])
                     if log:
@@ -650,9 +661,9 @@ def history_stats(rows=None) -> dict:
             failed += 1
             bucket["failed"] += 1
         files += len(rec.get("files") or [])
+    last = max((str(r.get("at") or "") for r in rows), default="")
     return {"total": len(rows), "ok": ok, "failed": failed, "files": files,
-            "services": dict(sorted(services.items())),
-            "last": str(rows[-1].get("at") or "") if rows else ""}
+            "services": dict(sorted(services.items())), "last": last}
 
 
 def downloaded_urls(require_files: bool = True) -> set:

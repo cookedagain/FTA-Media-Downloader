@@ -192,6 +192,22 @@ def discover(codes: list, candidates: int = MAX_CANDIDATES, log=None) -> dict:
     return found
 
 
+def _entry_checked(entry) -> float:
+    if not isinstance(entry, dict):
+        return 0.0
+    try:
+        return float(entry.get("checked") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _entry_rows(entry) -> list:
+    if not isinstance(entry, dict):
+        return []
+    rows = entry.get("proxies")
+    return rows if isinstance(rows, list) else []
+
+
 def prune_expired(max_age: float = 0) -> int:
     """Drop empty pool entries older than RETRY_AGE (or max_age) so dead regions
     are rediscovered instead of served stale empties. Returns pruned count."""
@@ -204,8 +220,8 @@ def prune_expired(max_age: float = 0) -> int:
             entry = cache.get(code) or {}
             if not isinstance(entry, dict):
                 continue
-            rows = entry.get("proxies") or []
-            if not rows and (now - float(entry.get("checked") or 0)) > limit:
+            rows = _entry_rows(entry)
+            if not rows and (now - _entry_checked(entry)) > limit:
                 cache.pop(code, None)
                 pruned += 1
         if pruned:
@@ -216,8 +232,11 @@ def prune_expired(max_age: float = 0) -> int:
 def _get_code_entries(code: str):
     cache = load_cache()
     entry = cache.get(code) or {}
-    rows = [r for r in entry.get("proxies") or []
-            if now_ok(r) and (time.time() - float(entry.get("checked") or 0)) < TTL]
+    if not isinstance(entry, dict):
+        entry = {}
+    age = time.time() - _entry_checked(entry)
+    rows = [r for r in _entry_rows(entry)
+            if now_ok(r) and age < TTL]
     return entry, rows
 
 
@@ -238,7 +257,7 @@ def pick(regions, log=None):
         entry, rows = _get_code_entries(code)
         if rows:
             return rows[0]["url"]
-        if time.time() - float(entry.get("checked") or 0) >= RETRY_AGE:
+        if time.time() - _entry_checked(entry) >= RETRY_AGE:
             need.append(code)
     if not need:
         return None

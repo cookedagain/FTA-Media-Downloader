@@ -80,8 +80,9 @@ def search_shows(query: str, timeout: int = 15) -> list:
         return []
     cache = _load_cache()
     key = q.lower()
-    if key in cache:
-        return cache[key]
+    cached = cache.get(key)
+    if isinstance(cached, list):
+        return [r for r in cached if isinstance(r, dict)]
     from . import net
     try:
         raw = net.fetch_text(TVMAZE_SEARCH.format(q=quote(q)), timeout=timeout)
@@ -101,7 +102,8 @@ def search_shows(query: str, timeout: int = 15) -> list:
             "year": int(premiered[:4]) if premiered[:4].isdigit() else None,
             "premiered": premiered,
             "network": str((net_obj or {}).get("name") or "") if isinstance(net_obj, dict) else "",
-            "genres": list(show.get("genres") or []),
+            "genres": list(show.get("genres"))
+            if isinstance(show.get("genres"), list) else [],
             "summary": _clean_html(show.get("summary") or "")[:800],
             "url": str(show.get("url") or ""),
             "image": ((show.get("image") or {}).get("medium")
@@ -239,6 +241,8 @@ def discover(query: str, region: str = "", fetch_shows=None, limit: int = 5) -> 
     if not q:
         raise ValueError("type a show or movie title")
     shows = (fetch_shows or search_shows)(q) or []
+    if not isinstance(shows, list):
+        shows = []
     out_shows = []
     matched_all = []
     for show in shows[:max(1, int(limit or 5))]:
