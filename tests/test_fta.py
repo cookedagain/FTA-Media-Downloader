@@ -3808,11 +3808,94 @@ class DiscoveryTests(TempHome):
         self.assertEqual(res["shows"][0]["services"][0]["id"], "netflix")
         self.assertIn("netflix.com/search", res["shows"][0]["services"][0]["search_url"])
         ids = [l["id"] for l in res["search_links"]]
-        self.assertIn("youtube", ids)
+        self.assertNotIn("youtube", ids)
         self.assertIn("archive", ids)
         self.assertIn("7plus", [l["id"] for l in discovery.search_links("x", region="AU")])
+        self.assertNotIn("youtube", [l["id"] for l in discovery.search_links("x", region="AU")])
         self.assertEqual(res["local"][0]["kind"], "library")
         self.assertEqual(res["local"][0]["title"], "Hudson & Rex S01E01")
+
+    JW_PAYLOAD = json.dumps({"data": {"popularTitles": {"edges": [
+        {"node": {
+            "objectType": "SHOW", "objectId": 1,
+            "content": {"title": "Gogglebox", "originalReleaseYear": 2013,
+                        "shortDescription": "People watch TV.",
+                        "fullPath": "/au/tv-show/gogglebox",
+                        "posterUrl": "/poster/1/{profile}/gogglebox.{format}"},
+            "offers": [
+                {"monetizationType": "FLATRATE", "presentationType": "HD",
+                 "retailPrice": None, "standardWebURL": "https://binge.com.au/x",
+                 "package": {"clearName": "BINGE", "technicalName": "binge"}},
+                {"monetizationType": "ADS", "presentationType": "SD",
+                 "retailPrice": None,
+                 "standardWebURL": "https://10.com.au/gogglebox/ep?x=1&amp;y=2",
+                 "package": {"clearName": "10", "technicalName": "tenplay"}},
+                {"monetizationType": "FREE", "presentationType": "SD",
+                 "retailPrice": None,
+                 "standardWebURL": "https://www.youtube.com/watch?v=x",
+                 "package": {"clearName": "YouTube", "technicalName": "youtube"}},
+            ]}},
+        {"node": {
+            "objectType": "SHOW", "objectId": 2,
+            "content": {"title": "The Block", "originalReleaseYear": 2003,
+                        "shortDescription": "Renovation show.",
+                        "fullPath": "/au/tv-show/the-block",
+                        "posterUrl": "/poster/2/{profile}/block.{format}"},
+            "offers": [
+                {"monetizationType": "ADS", "presentationType": "SD",
+                 "retailPrice": None, "standardWebURL": "https://9now.com.au/the-block",
+                 "package": {"clearName": "9Now", "technicalName": "ninenow"}}]}},
+    ]}}})
+
+    def test_search_availability_groups_providers_and_excludes_youtube(self):
+        from fta import discovery
+        with mock.patch("fta.net.fetch_bytes", return_value=self.JW_PAYLOAD.encode()) as fb:
+            rows = discovery.search_availability("gogglebox", region="AU")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(fb.call_args.kwargs["headers"]["User-Agent"][:3], "FTA")
+        first = rows[0]
+        self.assertEqual(first["title"], "Gogglebox")
+        self.assertEqual(first["year"], 2013)
+        self.assertEqual(first["object_type"], "Show")
+        self.assertEqual(first["justwatch_url"], "https://www.justwatch.com/au/tv-show/gogglebox")
+        self.assertEqual(first["poster"],
+                         "https://images.justwatch.com/poster/1/s332/gogglebox.jpg")
+        names = [p["name"] for p in first["providers"]]
+        self.assertNotIn("YouTube", names)
+        self.assertEqual(names[0], "10")  # FTA free source sorts first
+        ten = first["providers"][0]
+        self.assertTrue(ten["queueable"])
+        self.assertEqual(ten["id"], "10play")
+        self.assertEqual(ten["url"], "https://10.com.au/gogglebox/ep?x=1&y=2")
+        binge = next(p for p in first["providers"] if p["name"] == "BINGE")
+        self.assertFalse(binge["queueable"])
+        self.assertEqual(rows[1]["providers"][0]["id"], "9now")
+
+    def test_discover_with_availability_and_cli_output(self):
+        from fta import discovery, cli as fcli
+        import contextlib
+        import io as _io
+        with mock.patch("fta.net.fetch_bytes", return_value=self.JW_PAYLOAD.encode()):
+            res = discovery.discover(
+                "gogglebox", region="AU",
+                fetch_shows=lambda q: [{"name": "Gogglebox", "year": 2013,
+                                        "network": "Network 10", "summary": "s",
+                                        "services": [], "url": ""}],
+                fetch_availability=discovery.search_availability)
+        self.assertEqual(len(res["availability"]), 2)
+        self.assertEqual(res["shows"][0]["providers"][0]["name"], "10")
+        self.assertEqual(res["shows"][0]["justwatch_url"],
+                         "https://www.justwatch.com/au/tv-show/gogglebox")
+        with mock.patch("fta.net.fetch_bytes", return_value=self.JW_PAYLOAD.encode()):
+            buf = _io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = fcli.main(["find", "gogglebox", "--region", "AU"])
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("Available across services (AU)", out)
+        self.assertIn("Gogglebox (2013) [Show]", out)
+        self.assertIn("10", out)
+        self.assertIn("BINGE", out)
 
     def test_cli_find_text_json_and_region_filter(self):
         from fta import discovery, cli as fcli
@@ -3820,7 +3903,8 @@ class DiscoveryTests(TempHome):
         import io as _io
         with mock.patch.object(discovery, "search_shows", return_value=[
                 {"name": "Hudson & Rex", "year": 2019, "network": "Netflix",
-                 "summary": "Detective dog", "services": [], "url": ""}]):
+                 "summary": "Detective dog", "services": [], "url": ""}]), \
+                mock.patch.object(discovery, "search_availability", return_value=[]):
             buf = _io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = fcli.main(["find", "Hudson", "--region", "US", "--json"])
@@ -3834,7 +3918,8 @@ class DiscoveryTests(TempHome):
         self.assertNotIn("netflix", [s["id"] for s in svcs])
         with mock.patch.object(discovery, "search_shows", return_value=[
                 {"name": "Hudson & Rex", "year": 2019, "network": "Netflix",
-                 "summary": "Detective dog", "url": ""}]):
+                 "summary": "Detective dog", "url": ""}]), \
+                mock.patch.object(discovery, "search_availability", return_value=[]):
             buf = _io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = fcli.main(["find", "Hudson", "--region", "US"])

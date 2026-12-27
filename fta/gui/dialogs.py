@@ -6,6 +6,7 @@ import os
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from urllib.parse import quote
 
 from .. import VERSION, config, cookies, keys, registry, relay
 from . import theme
@@ -1784,11 +1785,11 @@ def dvr_dialog(root, url_provider=None, queue=None):
 
 
 def discover_dialog(root, query="", region="", queue=None):
-    """Paste-a-title discovery: TVmaze matches + registry services + local hits."""
+    """Plex-style cross-service search: titles plus every provider carrying them."""
     from .. import discovery
     win = tk.Toplevel(root)
     win.title("Find a show or movie")
-    win.geometry("780x520")
+    win.geometry("900x640")
     win.configure(bg=theme.col("bg"))
     win.transient(root)
     bind_escape(win)
@@ -1802,23 +1803,39 @@ def discover_dialog(root, query="", region="", queue=None):
     ent = ttk.Entry(top, textvariable=q_var, width=42)
     ent.pack(side="left", padx=(6, 0))
     ttk.Label(top, text="Region").pack(side="left", padx=(10, 0))
-    reg_var = tk.StringVar(value=(region or "").upper())
+    reg_var = tk.StringVar(value=(region or "AU").upper())
     ttk.Combobox(top, textvariable=reg_var, width=5, state="readonly",
-                 values=["", "AU", "NZ", "UK", "US", "CA"]).pack(side="left", padx=(4, 0))
+                 values=["AU", "NZ", "UK", "US", "CA"]).pack(side="left", padx=(4, 0))
     status = ttk.Label(top, text="", style="Muted.TLabel")
     status.pack(side="right")
 
-    cols = ("name", "year", "network", "services")
-    tree = ttk.Treeview(frm, columns=cols, show="headings", height=7)
-    for c, w, t in (("name", 240, "Title"), ("year", 60, "Year"),
-                    ("network", 150, "Network"), ("services", 260, "Matched services")):
+    cols = ("title", "year", "kind", "available")
+    tree = ttk.Treeview(frm, columns=cols, show="headings", height=9)
+    for c, w, t in (("title", 260, "Title"), ("year", 60, "Year"),
+                    ("kind", 80, "Type"), ("available", 420, "Available on")):
         tree.heading(c, text=t, anchor="w")
-        tree.column(c, width=w, anchor="w", stretch=(c in ("name", "services")))
+        tree.column(c, width=w, anchor="w", stretch=(c in ("title", "available")))
     tree.pack(fill="x")
-    detail = tk.Text(frm, height=14, **theme.text_kw(),
+    detail = tk.Text(frm, height=11, **theme.text_kw(),
                      relief="flat", wrap="word", font=("Consolas", 9), state="disabled",
                      padx=6, pady=4)
     detail.pack(fill="both", expand=True, pady=(8, 0))
+
+    source_bar = ttk.Frame(frm)
+    source_bar.pack(fill="x", pady=(6, 0))
+    ttk.Label(source_bar, text="Source").pack(side="left")
+    source_var = tk.StringVar()
+    source_box = ttk.Combobox(source_bar, textvariable=source_var, state="readonly",
+                              width=58, values=[])
+    source_box.pack(side="left", padx=(6, 0))
+    btn_queue_source = ttk.Button(source_bar, text="Queue selected source",
+                                  command=lambda: queue_source())
+    btn_queue_source.pack(side="left", padx=(6, 0))
+    btn_open_source = ttk.Button(source_bar, text="Open source",
+                                 command=lambda: open_source())
+    btn_open_source.pack(side="left", padx=(4, 0))
+    if queue is None:
+        btn_queue_source.state(["disabled"])
 
     local_bar = ttk.Frame(frm)
     local_bar.pack(fill="x", pady=(6, 0))
@@ -1828,6 +1845,76 @@ def discover_dialog(root, query="", region="", queue=None):
                              width=54, values=[])
     local_box.pack(side="left", padx=(6, 0))
     local_map = {}
+
+    current = {"res": None, "rows": [], "sources": {}}
+
+    def selected_row():
+        sel = tree.selection()
+        if not sel:
+            return None
+        try:
+            idx = int(sel[0])
+        except ValueError:
+            return None
+        rows = current.get("rows") or []
+        return rows[idx] if 0 <= idx < len(rows) else None
+
+    def source_selected():
+        return current["sources"].get(source_var.get()) or {}
+
+    def update_source_buttons():
+        src = source_selected()
+        url = str(src.get("url") or "")
+        if url:
+            btn_open_source.state(["!disabled"])
+        else:
+            btn_open_source.state(["disabled"])
+        if queue is not None and url and src.get("queueable"):
+            btn_queue_source.state(["!disabled"])
+        else:
+            btn_queue_source.state(["disabled"])
+
+    def queue_source():
+        src = source_selected()
+        url = str(src.get("url") or "")
+        if not url:
+            status.configure(text="no source selected")
+            return
+        if queue is None:
+            status.configure(text="download queue unavailable")
+            return
+        if not src.get("queueable"):
+            status.configure(text="%s isn't an FTA-downloadable source - use Open source" % (
+                src.get("name") or "that service"))
+            return
+        try:
+            queue.add(url)
+            status.configure(text="queued from %s: %s" % (
+                src.get("name") or "service", url[:60]))
+        except Exception as ex:
+            status.configure(text="queue failed: %s" % str(ex)[:60])
+
+    def open_source():
+        src = source_selected()
+        url = str(src.get("url") or "")
+        if not url:
+            status.configure(text="no source selected")
+            return
+        import webbrowser
+        webbrowser.open(url)
+        status.configure(text="opened %s" % (src.get("name") or url[:60]))
+
+    def open_justwatch():
+        row = selected_row()
+        url = ""
+        if row:
+            data = row.get("data") or {}
+            url = str(data.get("justwatch_url") or "")
+        if not url:
+            url = "https://www.justwatch.com/au/search?q=" + quote(q_var.get().strip())
+        import webbrowser
+        webbrowser.open(url)
+        status.configure(text="opened JustWatch")
 
     def queue_local():
         url = local_map.get(local_var.get()) or ""
@@ -1843,30 +1930,99 @@ def discover_dialog(root, query="", region="", queue=None):
         except Exception as ex:
             status.configure(text="queue failed: %s" % str(ex)[:60])
 
+    def set_sources(sources):
+        current["sources"] = {}
+        labels = []
+        for src in sources:
+            url = str(src.get("url") or "")
+            if not url:
+                continue
+            label = "%s [%s]%s" % (
+                src.get("name") or "service",
+                src.get("kind_label") or src.get("kind") or "",
+                " - FTA queue" if src.get("queueable") else "")
+            base = label
+            n = 2
+            while label in current["sources"]:
+                label = "%s (%d)" % (base, n)
+                n += 1
+            current["sources"][label] = src
+            labels.append(label)
+        source_box["values"] = labels
+        if labels:
+            # Prefer the first FTA-downloadable source, otherwise the first offer.
+            pick = labels[0]
+            for label in labels:
+                if current["sources"][label].get("queueable"):
+                    pick = label
+                    break
+            source_var.set(pick)
+        else:
+            source_var.set("")
+        update_source_buttons()
+
     def show_detail(_e=None):
-        sel = tree.selection()
-        if not sel:
+        row = selected_row()
+        if not row:
+            set_sources([])
             return
-        res = current.get("res") or {}
-        idx = int(sel[0])
-        shows = res.get("shows") or []
-        if idx >= len(shows):
-            return
-        sh = shows[idx]
-        lines = ["%s%s%s" % (sh.get("name") or "", (" (%s)" % sh["year"]) if sh.get("year") else "",
-                             (" - " + sh["network"]) if sh.get("network") else ""),
-                 sh.get("summary") or "", ""]
-        for svc in sh.get("services") or []:
-            lines.append("service: %s (%s)  %s" % (svc["name"], svc["id"],
-                                                   svc.get("search_url") or ""))
+        data = row.get("data") or {}
+        lines = []
+        sources = []
+        if row.get("kind") == "availability":
+            year = (" (%s)" % data["year"]) if data.get("year") else ""
+            lines.append("%s%s - %s" % (data.get("title") or "?", year,
+                                        data.get("object_type") or "Title"))
+            if data.get("summary"):
+                lines.append(data["summary"])
+            lines.append("")
+            lines.append("Available on:")
+            providers = data.get("providers") or []
+            if not providers:
+                lines.append("  No streaming providers listed for this region.")
+            for p in providers:
+                tag = "  [FTA queue]" if p.get("queueable") else ""
+                lines.append("  %s - %s%s" % (
+                    p.get("name") or "?", p.get("kind_label") or "", tag))
+                for o in p.get("offers") or []:
+                    extra = " ".join(x for x in (o.get("label"), o.get("quality"),
+                                                 o.get("price")) if x)
+                    lines.append("      %s  %s" % (extra, o.get("url") or ""))
+                if not p.get("offers") and p.get("url"):
+                    lines.append("      " + p["url"])
+                sources.append(p)
+            if data.get("justwatch_url"):
+                lines.append("")
+                lines.append("More info: " + data["justwatch_url"])
+        else:
+            year = (" (%s)" % data["year"]) if data.get("year") else ""
+            net = (" - " + data["network"]) if data.get("network") else ""
+            lines.append("%s%s%s" % (data.get("name") or "?", year, net))
+            if data.get("summary"):
+                lines.append(data["summary"])
+            if data.get("providers"):
+                lines.append("")
+                lines.append("Available on:")
+                for p in data.get("providers") or []:
+                    tag = "  [FTA queue]" if p.get("queueable") else ""
+                    lines.append("  %s - %s%s" % (
+                        p.get("name") or "?", p.get("kind_label") or "", tag))
+                    sources.append(p)
+            if data.get("services"):
+                lines.append("")
+                for svc in data.get("services") or []:
+                    lines.append("service: %s (%s)  %s" % (
+                        svc.get("name") or "", svc.get("id") or "",
+                        svc.get("search_url") or ""))
+                    if svc.get("search_url"):
+                        sources.append({"name": svc.get("name") or svc.get("id"),
+                                        "url": svc.get("search_url"),
+                                        "kind_label": "search", "queueable": False})
         detail.configure(state="normal")
         detail.delete("1.0", "end")
         detail.insert("1.0", "\n".join(lines))
         detail.configure(state="disabled")
-
-    tree.bind("<<TreeviewSelect>>", show_detail)
-
-    current = {"res": None}
+        set_sources(sources)
 
     def populate(res):
         current["res"] = res
@@ -1885,45 +2041,50 @@ def discover_dialog(root, query="", region="", queue=None):
                 local_labels.append(label)
         local_box["values"] = local_labels
         local_var.set(local_labels[0] if local_labels else "")
+        current["rows"] = []
         if res.get("error"):
             detail.configure(state="normal")
             detail.delete("1.0", "end")
             detail.insert("1.0", "Search failed: %s" % res["error"])
             detail.configure(state="disabled")
+            set_sources([])
             return
-        for i, sh in enumerate(res.get("shows") or []):
-            svcs = ", ".join(s["name"] for s in (sh.get("services") or []))
-            tree.insert("", "end", iid=str(i), values=(
-                sh.get("name") or "", sh.get("year") or "",
-                sh.get("network") or "", svcs))
-        lines = []
-        for i, sh in enumerate(res.get("shows") or [], 1):
-            lines.append("%d. %s%s%s" % (
-                i, sh.get("name") or "?",
-                (" (%s)" % sh["year"]) if sh.get("year") else "",
-                (" - %s" % sh["network"]) if sh.get("network") else ""))
-            if sh.get("summary"):
-                lines.append("   " + sh["summary"][:220])
-            for svc in sh.get("services") or []:
-                lines.append("   service: %s (%s)%s" % (
-                    svc["name"], svc["id"],
-                    ("  " + svc["search_url"]) if svc.get("search_url") else ""))
-        if res.get("local"):
-            lines.append("")
-            lines.append("Local matches:")
-            for row in res["local"]:
-                lines.append("  [%s] %s  %s" % (row["kind"], row["title"], row["url"]))
-        if res.get("search_links"):
-            lines.append("")
-            lines.append("Search links:")
-            for row in res["search_links"]:
-                lines.append("  %-18s %s" % (row["name"][:18], row["url"]))
-        if not lines:
-            lines = ["No matches found."]
-        detail.configure(state="normal")
-        detail.delete("1.0", "end")
-        detail.insert("1.0", "\n".join(lines))
-        detail.configure(state="disabled")
+        availability = res.get("availability") or []
+        shows = res.get("shows") or []
+        if availability:
+            for a in availability:
+                i = len(current["rows"])
+                current["rows"].append({"kind": "availability", "data": a})
+                providers = a.get("providers") or []
+                names = [p.get("name") or "?" for p in providers]
+                avail = ", ".join(names[:4])
+                if len(names) > 4:
+                    avail += " +%d more" % (len(names) - 4)
+                tree.insert("", "end", iid=str(i), values=(
+                    a.get("title") or "", a.get("year") or "",
+                    a.get("object_type") or "", avail or "No providers listed"))
+        else:
+            for sh in shows:
+                i = len(current["rows"])
+                current["rows"].append({"kind": "show", "data": sh})
+                svcs = ", ".join(s.get("name") or "?"
+                                 for s in (sh.get("services") or []))
+                tree.insert("", "end", iid=str(i), values=(
+                    sh.get("name") or "", sh.get("year") or "",
+                    sh.get("network") or "", svcs))
+        if current["rows"]:
+            tree.selection_set("0")
+            show_detail()
+        else:
+            detail.configure(state="normal")
+            detail.delete("1.0", "end")
+            detail.insert("1.0", "No matches found.")
+            detail.configure(state="disabled")
+            set_sources([])
+
+    tree.bind("<<TreeviewSelect>>", show_detail)
+    tree.bind("<Double-1>", lambda _e: queue_source())
+    source_box.bind("<<ComboboxSelected>>", lambda _e: update_source_buttons())
 
     search_seq = {"n": 0}
 
@@ -1933,24 +2094,28 @@ def discover_dialog(root, query="", region="", queue=None):
             return
         search_seq["n"] += 1
         seq = search_seq["n"]
-        status.configure(text="searching...")
+        status.configure(text="searching across services...")
 
         def work():
             try:
-                return discovery.discover(q, region=reg_var.get())
+                return discovery.discover(
+                    q, region=reg_var.get(),
+                    fetch_availability=discovery.search_availability)
             except Exception as ex:
                 return {"shows": [], "local": [], "search_links": [],
-                        "error": str(ex)}
+                        "availability": [], "error": str(ex)}
 
         def done(ok, res):
             if seq != search_seq["n"]:
                 return  # a newer search already started; drop the stale reply
             if not ok:
                 res = {"shows": [], "local": [], "search_links": [],
-                       "error": str(res)}
+                       "availability": [], "error": str(res)}
             populate(res)
             if res.get("error"):
                 status.configure(text="search failed")
+            elif res.get("availability"):
+                status.configure(text="%d title(s) across services" % len(res["availability"]))
             else:
                 status.configure(text="%d result(s)" % len(res.get("shows") or []))
         _run_bg(win, work, done)
@@ -1959,10 +2124,11 @@ def discover_dialog(root, query="", region="", queue=None):
     btns = ttk.Frame(frm)
     btns.pack(fill="x", pady=(8, 0))
     ttk.Button(btns, text="Search", style="Accent.TButton", command=do_search).pack(side="left")
-    btn_queue_local = ttk.Button(btns, text="Queue local match", command=queue_local)
-    btn_queue_local.pack(side="left", padx=(8, 0))
+    btn_local = ttk.Button(btns, text="Queue local match", command=queue_local)
+    btn_local.pack(side="left", padx=(8, 0))
     if queue is None:
-        btn_queue_local.state(["disabled"])
+        btn_local.state(["disabled"])
+    ttk.Button(btns, text="Open JustWatch", command=open_justwatch).pack(side="left", padx=(8, 0))
     ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
     ent.focus_set()
     if (query or "").strip():

@@ -141,6 +141,14 @@ window unless noted.
   Sign in / Region. 10 Play is different: its account tokens live in browser
   local storage, so its button says **Import session & retry** and reads only
   those tokens from Firefox after you sign in to 10.com.au.
+- **Cross-service search (Plex-style)**: type a show or movie title into the
+  Home box, or open **Find a show or movie...**, to see every streaming
+  provider carrying it in AU, NZ, UK, US or CA (YouTube excluded). Each
+  result lists providers with Free / Subscription / Rent / Buy labels and
+  links; FTA-native sources (ABC iView, 7plus, 9Now, 10 Play, SBS, TVNZ+,
+  ThreeNow, Pluto, Xumo, CBC Gem) can be queued directly, while other
+  providers open in the browser. TVmaze metadata and local library/watchlist
+  matches stay included.
 - **First-run wizard** installs the helper tools with progress and verified
   SHA-256 checks, picks the download folder, and offers a desktop shortcut.
 - **Friendly errors**: failed downloads show plain-language messages with

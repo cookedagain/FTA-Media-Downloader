@@ -5,7 +5,7 @@ Commands:
   get URL                    resolve and download (see --help for flags)
   batch FILE                 download a list of URLs/playlists (one per line, - for stdin)
   services                   list or check the service registry
-  find <title>               title search (TVmaze, registry, local library)
+  find <title>               title search across streaming services (TVmaze, local library)
   history [query]            list/search download history, stats, JSON or CSV
   playlist                   export existing library files as an .m3u8 playlist
   verify | repair | organize | dupes   library maintenance
@@ -1606,7 +1606,8 @@ def cmd_dvr(args):
 
 
 def cmd_find(args):
-    """Paste-a-title discovery (TVmaze + registry + local library)."""
+    """Paste-a-title discovery across streaming services (JustWatch), TVmaze,
+    the FTA registry and the local library."""
     import json as _json
     from . import discovery
     q = " ".join(args.query or []).strip()
@@ -1615,35 +1616,55 @@ def cmd_find(args):
         return 2
     region = getattr(args, "region", "") or ""
     try:
-        res = discovery.discover(q, region=region)
+        res = discovery.discover(
+            q, region=region,
+            fetch_availability=discovery.search_availability)
     except Exception as ex:
         print("failed:", ex)
         return 2
     if getattr(args, "json", False):
         print(_json.dumps(res, indent=2, ensure_ascii=False))
-        return 0 if (res["shows"] or res["local"]) else 1
+        return 0 if (res["shows"] or res["local"] or res.get("availability")) else 1
     print("Search: %s%s" % (res["query"], (" [%s]" % res["region"]) if res["region"] else ""))
-    if not res["shows"]:
-        print("  no TVmaze shows/movies matched")
-    for i, show in enumerate(res["shows"], 1):
-        year = (" (%s)" % show["year"]) if show.get("year") else ""
-        net = (" - %s" % show["network"]) if show.get("network") else ""
-        print("%d. %s%s%s" % (i, show.get("name") or "?", year, net))
-        if show.get("summary"):
-            print("   " + show["summary"][:150])
-        for svc in show.get("services") or []:
-            print("   service: %s (%s)%s" % (
-                svc["name"], svc["id"],
-                ("  " + svc["search_url"]) if svc.get("search_url") else ""))
+    availability = res.get("availability") or []
+    if availability:
+        print("Available across services%s:" % (
+            (" (%s)" % (res["region"] or "AU"))))
+        for i, row in enumerate(availability, 1):
+            year = (" (%s)" % row["year"]) if row.get("year") else ""
+            print("%d. %s%s [%s]" % (i, row.get("title") or "?",
+                                      year, row.get("object_type") or "Title"))
+            if row.get("summary"):
+                print("   " + row["summary"][:150])
+            for p in row.get("providers") or []:
+                print("   %-32s %-14s%s  %s" % (
+                    (p.get("name") or "?")[:32], p.get("kind_label") or "",
+                    (" [FTA queue]" if p.get("queueable") else ""),
+                    p.get("url") or ""))
+            if row.get("justwatch_url"):
+                print("   more info: " + row["justwatch_url"])
+    if not res["shows"] and not availability:
+        print("  no shows/movies matched")
+    if not availability:
+        for i, show in enumerate(res["shows"], 1):
+            year = (" (%s)" % show["year"]) if show.get("year") else ""
+            net = (" - %s" % show["network"]) if show.get("network") else ""
+            print("%d. %s%s%s" % (i, show.get("name") or "?", year, net))
+            if show.get("summary"):
+                print("   " + show["summary"][:150])
+            for svc in show.get("services") or []:
+                print("   service: %s (%s)%s" % (
+                    svc["name"], svc["id"],
+                    ("  " + svc["search_url"]) if svc.get("search_url") else ""))
     if res["local"]:
         print("Local matches:")
         for row in res["local"]:
             print("  [%s] %s  %s" % (row["kind"], row["title"], row["url"]))
-    if res["search_links"]:
+    if res["search_links"] and not availability:
         print("Search links:")
         for row in res["search_links"]:
             print("  %-18s %s" % (row["name"][:18], row["url"]))
-    return 0 if (res["shows"] or res["local"]) else 1
+    return 0 if (res["shows"] or res["local"] or availability) else 1
 
 
 def cmd_doctor(args):

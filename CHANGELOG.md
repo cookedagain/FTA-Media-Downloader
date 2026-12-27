@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Cross-service search (Plex-style)**: the Find dialog and `fta find` now
+  query JustWatch's public catalogue for the selected region (AU default) and
+  list every provider carrying each matching title with Free / Subscription /
+  Rent / Buy labels and direct provider links. YouTube is excluded. FTA-native
+  providers show an **FTA queue** marker and can be queued straight from the
+  dialog; other providers open in the browser. TVmaze network matches and
+  local library/watchlist hits remain available.
 - **9Now**: show pages now include shortform clips as well as full episodes,
   and `/show/season-N` pages use the API's `season=` parameter instead of
   falling through to yt-dlp's unsupported-URL error. Episode and clip titles
