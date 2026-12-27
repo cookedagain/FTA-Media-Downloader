@@ -138,7 +138,9 @@ window unless noted.
   not supported; use Firefox or paste manually. On a login-required error the
   error bar offers **Import cookies & retry** for that service only and
   retries the download once automatically. Tiles show Ready / Signed in /
-  Sign in / Region.
+  Sign in / Region. 10 Play is different: its account tokens live in browser
+  local storage, so its button says **Import session & retry** and reads only
+  those tokens from Firefox after you sign in to 10.com.au.
 - **First-run wizard** installs the helper tools with progress and verified
   SHA-256 checks, picks the download folder, and offers a desktop shortcut.
 - **Friendly errors**: failed downloads show plain-language messages with
@@ -249,7 +251,9 @@ window unless noted.
   saved-session check and an "Open sign-in page" shortcut. When a download
   says login is required, the error bar offers **Import cookies & retry** for
   that service only: it imports once and retries the download once
-  automatically.
+  automatically. For 10 Play, sign in to 10.com.au in Firefox and use
+  **Import session & retry** instead: 10 Play uses local-storage JWTs rather
+  than cookies, stored locally at `config/sessions/10play.json`.
 - **Region relays**: split-tunnel routing for region-locked services, with
   user relays (HTTP/SOCKS5/Tor, or the bundled `tools/relay_server.py`),
   per-service route overrides and `FTA_PROXY`. Free public relay pools (run by
@@ -443,7 +447,8 @@ resolution path:
    **From browser**, `fta cookies ...`, or the error bar's **Import cookies &
    retry**). FTA only reads browsers on that click, only uses cookies for that
    service's hosts, and reports v20 app-bound cookies as unsupported (use
-   Firefox or paste manually).
+   Firefox or paste manually). 10 Play instead imports its Firefox
+   local-storage session tokens on the same explicit click.
 4. **Generic page reader**: extracts media from pages outside the registry.
 5. **Key layer**: handles protected streams found in manifests.
 

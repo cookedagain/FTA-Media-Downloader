@@ -46,6 +46,7 @@ resolvers/pluto.py
 resolvers/previews.py
 sizes.py
 subscriptions.py
+tenplay_auth.py
 tray.py
 updater.py
 versioning.py

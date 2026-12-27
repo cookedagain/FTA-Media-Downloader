@@ -64,9 +64,20 @@ def resolve(url: str, log=None, allow_generic=True) -> MediaPlan:
     sid = svc.id if svc else ""
     cookies = cookie_file_for(svc)
     needs_session = bool(svc and (svc.access == "signin" or svc.auth == "cookies"))
-    if needs_session and not cookies:
-        log.warn("hint: %s needs your own account session - import cookies with Tools > "
-                 "Import cookies, or: fta cookies from-browser %s" % (svc.name, svc.id))
+    session_ready = bool(cookies)
+    if svc and svc.id == "10play":
+        try:
+            from . import tenplay_auth
+            session_ready = tenplay_auth.session_exists()
+        except Exception:
+            session_ready = False
+    if needs_session and not session_ready:
+        if svc.id == "10play":
+            log.warn("hint: 10 Play needs your 10 account session - sign in to "
+                     "10.com.au in Firefox, then use Tools > Sign in / Import session")
+        else:
+            log.warn("hint: %s needs your own account session - import cookies with Tools > "
+                     "Import cookies, or: fta cookies from-browser %s" % (svc.name, svc.id))
     if cookies and svc and relay_uses_free(svc.id):
         # never send user cookies through a third-party free relay
         log.warn("free public relay in use - cookies are not sent through it")
@@ -172,9 +183,13 @@ def resolve(url: str, log=None, allow_generic=True) -> MediaPlan:
         msg = "could not resolve this link"
         if errs:
             msg += " (" + errs[0] + ")"
-        if needs_session and not cookies:
-            msg += (" - %s needs your own account session: import cookies with Tools > "
-                    "Import cookies, or `fta cookies from-browser %s`" % (svc.name, svc.id))
+        if needs_session and not session_ready:
+            if svc.id == "10play":
+                msg += (" - 10 Play needs your 10 account session: sign in to "
+                        "10.com.au in Firefox, then use Import session & retry")
+            else:
+                msg += (" - %s needs your own account session: import cookies with Tools > "
+                        "Import cookies, or `fta cookies from-browser %s`" % (svc.name, svc.id))
         raise ResolveError(msg)
     if plan.engine == "yt-dlp":
         extractor = str(plan.extra.get("extractor") or "").strip()

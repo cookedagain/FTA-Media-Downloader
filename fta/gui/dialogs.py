@@ -258,17 +258,25 @@ def service_help_dialog(root, service_id, on_changed=None):
     ttk.Label(frm, text=svc.name, style="Head.TLabel").pack(anchor="w")
     status_var = tk.StringVar()
     ttk.Label(frm, textvariable=status_var).pack(anchor="w", pady=(4, 8))
-    ttk.Label(
-        frm,
-        text="1. Open the service's own sign-in page in your browser.\n"
-             "2. Sign in there (FTA never sees your password).\n"
-             "3. Click 'I've signed in - import from browser'.\n\n"
-             "Only this service's cookies are read, and only when you click. "
-             "Firefox-family browsers are read automatically; Chrome/Edge v20 "
-             "app-bound cookies are not supported, so use Firefox or paste "
-             "cookies manually. On a login-required download, the error bar's "
-             "'Import cookies & retry' imports this service once and retries once.",
-        style="Muted.TLabel", justify="left", wraplength=590).pack(anchor="w", pady=(0, 10))
+    ten_session = svc.id == "10play"
+    help_text = (
+        "1. Open 10.com.au in Firefox and sign in to your 10 account.\n"
+        "2. Click 'I've signed in - import from browser'.\n\n"
+        "10 Play stores its sign-in tokens in Firefox local storage, not "
+        "cookies. FTA reads only those tokens, only when you click; it never "
+        "sees your password. On a login-required download, 'Import session & "
+        "retry' imports the session once and retries once."
+        if ten_session else
+        "1. Open the service's own sign-in page in your browser.\n"
+        "2. Sign in there (FTA never sees your password).\n"
+        "3. Click 'I've signed in - import from browser'.\n\n"
+        "Only this service's cookies are read, and only when you click. "
+        "Firefox-family browsers are read automatically; Chrome/Edge v20 "
+        "app-bound cookies are not supported, so use Firefox or paste "
+        "cookies manually. On a login-required download, the error bar's "
+        "'Import cookies & retry' imports this service once and retries once.")
+    ttk.Label(frm, text=help_text, style="Muted.TLabel", justify="left",
+              wraplength=590).pack(anchor="w", pady=(0, 10))
 
     def refresh_status():
         try:
@@ -292,21 +300,22 @@ def service_help_dialog(root, service_id, on_changed=None):
         status_var.set("Sign in in your browser, then import from browser.")
 
     def from_browser():
-        from .. import browsers
-
         def done(ok, res):
             if not ok:
                 res = {"ok": False, "error": str(res)}
             if res.get("ok"):
                 changed()
                 messagebox.showinfo(
-                    "FTA", "Imported %d cookie(s) for %s from your browser."
-                    % (res["written"], svc.name), parent=win)
+                    "FTA", ("Imported your 10 Play session from Firefox."
+                            if ten_session else
+                            "Imported %d cookie(s) for %s from your browser."
+                            % (res["written"], svc.name)), parent=win)
             else:
                 messagebox.showerror("FTA", res.get("error", "Import failed."),
                                      parent=win)
-        status_var.set("Reading %s cookies from your browser..." % svc.name)
-        _run_bg(win, lambda: browsers.import_from_browser(svc.id), done)
+        status_var.set("Reading your 10 Play session from Firefox..." if ten_session
+                       else "Reading %s cookies from your browser..." % svc.name)
+        _run_bg(win, lambda: simple.import_service_cookies(svc.id), done)
 
     def check_saved():
         def done(ok, res):

@@ -1231,6 +1231,46 @@ class AustraliaTests(TempHome):
                           "https://www.9now.com.au/married-at-first-sight/season-13/episode-2"])
         self.assertIsNone(au.ninenow("https://www.9now.com.au/married-at-first-sight/season-13/episode-1"))
 
+    def test_ninenow_clips_and_season_pages(self):
+        from fta.resolvers import au
+        payload = {"data": {"getTvSeriesPage": {"content": {"tabs": [{
+            "cards": [{
+                "primaryTitle": {"metadata": [{"text": "Your News | Sydney Fish Market"}]},
+                "actions": [{"location": {
+                    "tvSeriesSlug": "today", "seasonSlug": "season-2026",
+                    "slug": "clip-cmy4ybk0s00200goyzsna68d1",
+                    "locationType": "SHORTFORM_WATCH"}}]
+            }]
+        }]}}}}
+        raw = json.dumps(payload)
+        seen = []
+        with mock.patch.object(au.net, "fetch_text",
+                               side_effect=lambda url, **kw: seen.append(url) or raw):
+            plan = au.ninenow("https://www.9now.com.au/today/season-2026")
+        self.assertIn("season=season-2026", seen[0])
+        self.assertEqual(len(plan.extra["episodes"]), 1)
+        ep = plan.extra["episodes"][0]
+        self.assertEqual(ep["title"], "Your News | Sydney Fish Market")
+        self.assertTrue(ep["url"].endswith("/today/season-2026/clip-cmy4ybk0s00200goyzsna68d1"))
+        self.assertIsNone(au.ninenow(
+            "https://www.9now.com.au/today/season-2026/clip-cmy4ybk0s00200goyzsna68d1"))
+
+    def test_tenplay_show_dedupes_and_titles(self):
+        from fta.resolvers import au
+        page = ('<a href="/gogglebox/sh190320ozn/video/tpv261217topdc">Watch Latest</a>'
+                '<a aria-label="Play Ep.12" href="/show/gogglebox/season-24/episodes/video/tpv261217topdc">'
+                '<span>1h 9m Ep.12</span></a>'
+                '<a aria-label="Play Ep.11" href="/show/gogglebox/season-24/episodes/video/tpv261210uyhkw">'
+                '<span>47m Ep.11</span></a>')
+        plan = self._run(lambda: au.tenplay("https://10.com.au/show/gogglebox"),
+                         {"10.com.au": page})
+        eps = plan.extra["episodes"]
+        self.assertEqual(len(eps), 2)
+        self.assertEqual(eps[0]["title"], "Ep.12")
+        self.assertEqual(eps[0]["url"],
+                         "https://10.com.au/show/gogglebox/season-24/episodes/video/tpv261217topdc")
+        self.assertEqual(eps[1]["title"], "Ep.11")
+
     def test_tenplay_show_expands(self):
         from fta.resolvers import au
         page = ('<a href="/show/big-brother/season-1/episodes/video/tpv261203fhtcp">Ep</a>'
@@ -1241,6 +1281,68 @@ class AustraliaTests(TempHome):
         self.assertEqual(plan.extra["episodes"][0]["url"],
                          "https://10.com.au/show/big-brother/season-1/episodes/video/tpv261203fhtcp")
         self.assertIsNone(au.tenplay("https://10.com.au/show/big-brother/season-1/episodes/video/tpv261203fhtcp"))
+
+    def test_tenplay_video_uses_saved_browser_session(self):
+        from fta import tenplay_auth
+        from fta.resolvers import au
+        tenplay_auth.save_session({"accessToken": "access-old",
+                                   "refreshToken": "refresh-old",
+                                   "expiresAt": str(time.time() + 3600)})
+        url = "https://10.com.au/gogglebox/sh190320ozn/video/tpv261217topdc"
+        meta = {"subtitle": "Gogglebox - S24 Ep. 12",
+                "playbackApiEndpoint": "https://10.com.au/api/v1/videos/playback/tpv261217topdc"}
+        calls = []
+
+        def fake_json(url, **kw):
+            if "pubads.g.doubleclick.net" in url:
+                return {"stream_manifest": "https://dai.example/master.m3u8"}
+            return meta
+
+        def fake_bytes(url, **kw):
+            calls.append(kw)
+            return (url, 200,
+                    b'{"dai":{"contentSourceId":"cs1","videoId":"vv1"}}',
+                    {"x-dai-auth": "dai-secret"})
+
+        with mock.patch.object(au.net, "fetch_json", side_effect=fake_json), \
+                mock.patch.object(au.net, "request_bytes", side_effect=fake_bytes):
+            plan = au.tenplay(url)
+        self.assertEqual(plan.title, "Gogglebox - S24 Ep. 12")
+        self.assertEqual(plan.auth, "session")
+        self.assertEqual(plan.streams[0].url, "https://dai.example/master.m3u8")
+        self.assertEqual(calls[0]["headers"]["Authorization"], "Bearer access-old")
+        self.assertTrue(calls[0]["with_headers"])
+
+    def test_tenplay_video_without_session_still_delegates(self):
+        from fta.resolvers import au
+        self.assertIsNone(au.tenplay(
+            "https://10.com.au/gogglebox/sh190320ozn/video/tpv261217topdc"))
+
+    def test_tenplay_firefox_storage_import_and_refresh(self):
+        import sqlite3
+        from fta import browsers, tenplay_auth
+        root = Path(self.tmp.name) / "firefox-profiles"
+        storage = root / "abc.default" / "storage" / "default" / "https+++10.com.au" / "ls"
+        storage.mkdir(parents=True)
+        db = storage / "data.sqlite"
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE data (key TEXT, value TEXT)")
+        con.executemany("INSERT INTO data VALUES (?, ?)", [
+            ("tu_accesstoken", "access-old"),
+            ("tu_refreshtoken", "refresh-old"),
+            ("tu_expiresat", "1"),
+        ])
+        con.commit()
+        con.close()
+        with mock.patch.object(browsers, "_FIREFOX_ROOTS", (("firefox", root),)):
+            res = tenplay_auth.import_browser_session()
+        self.assertTrue(res["ok"])
+        self.assertTrue(tenplay_auth.session_exists())
+        with mock.patch("fta.net.fetch_json", return_value={
+                "accessToken": "access-new", "refreshToken": "refresh-new",
+                "expiresAt": str(time.time() + 3600)}):
+            self.assertEqual(tenplay_auth.access_token(), "access-new")
+        self.assertEqual(tenplay_auth.load_session()["refreshToken"], "refresh-new")
 
     def test_sbs_show_expands_from_ldjson(self):
         from fta.resolvers import au
@@ -6816,7 +6918,7 @@ class FeatureBatchTests(TempHome):
         from fta import cli as fcli, library
         now = datetime.now()
         recent = (now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
-        old = (now - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
+        old = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
         library.save_history_raw([
             {"at": "2026-12-24 10:00", "service": "abc", "title": "Old Blue",
              "url": "https://x/1", "files": ["C:/a.mp4"], "ok": True},
@@ -7922,14 +8024,22 @@ class SimpleModeTests(TempHome):
         cookies.import_text("7plus", "session=abc", domain="7plus.com.au")
         self.assertEqual(simple.service_status(seven), "Signed in")
         self.assertEqual(simple.service_status(registry.get("tvnz")), "Sign in")
+        from fta import tenplay_auth
+        self.assertEqual(simple.service_status(registry.get("10play")), "Sign in")
+        tenplay_auth.save_session({"accessToken": "a", "refreshToken": "r"})
+        self.assertEqual(simple.service_status(registry.get("10play")), "Signed in")
+        self.assertTrue(cookies.check("10play")["ok"])
 
     def test_friendly_error_maps_common_failures(self):
         from fta.gui import simple
         r = simple.friendly_error("HTTP 401 login required", "10 Play", "10play")
         self.assertEqual(r["action"], "signin")
         self.assertIn("sign in", r["message"].lower())
-        self.assertIn("import cookies & retry", r["message"].lower())
+        self.assertIn("import session & retry", r["message"].lower())
+        self.assertNotIn("import cookies & retry", r["message"].lower())
         self.assertEqual(r["service_id"], "10play")
+        r_sbs = simple.friendly_error("HTTP 401 login required", "SBS", "sbs-ondemand")
+        self.assertIn("import cookies & retry", r_sbs["message"].lower())
         r = simple.friendly_error("This video is not available in your region", "CBC Gem")
         self.assertEqual(r["action"], "region")
         r = simple.friendly_error("not a valid url", "FTA")
@@ -7948,6 +8058,14 @@ class SimpleModeTests(TempHome):
         self.assertIn("protected", r["message"].lower())
         r = simple.friendly_error("boom", "7plus")
         self.assertEqual(r["action"], "retry")
+
+    def test_tenplay_import_uses_session_not_cookies(self):
+        from fta.gui import simple
+        with mock.patch("fta.tenplay_auth.import_browser_session",
+                        return_value={"ok": True, "session": True}) as imp:
+            res = simple.import_service_cookies("10play")
+        self.assertTrue(res["ok"])
+        imp.assert_called_once_with()
 
     def test_import_service_cookies_only_runs_when_called(self):
         from fta.gui import simple

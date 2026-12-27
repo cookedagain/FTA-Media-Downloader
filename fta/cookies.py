@@ -247,10 +247,22 @@ CHECK_URLS = {
 
 
 def check(service_id: str, timeout: int = 25) -> dict:
-    """Check a saved cookie file: are cookies present for the service's hosts, and
-    does the service answer without bouncing to a sign-in page?
+    """Check a saved session: cookies for most services, localStorage JWTs for 10 Play.
     -> {'ok', 'expired', 'sent', 'status', 'final', 'message'}"""
     from . import net
+    if service_id == "10play":
+        from . import tenplay_auth
+        if not tenplay_auth.session_exists():
+            return {"ok": False, "expired": False, "sent": 0,
+                    "message": "no 10 Play session - sign in to 10.com.au in "
+                               "Firefox, then import the session"}
+        token = tenplay_auth.access_token()
+        if token:
+            return {"ok": True, "expired": False, "sent": 1,
+                    "message": "10 Play session is saved and ready"}
+        return {"ok": False, "expired": True, "sent": 0,
+                "message": "the saved 10 Play session could not be refreshed - "
+                           "sign in again and re-import it"}
     svc = registry.get(service_id)
     if not svc:
         return {"ok": False, "expired": False, "sent": 0,

@@ -1002,14 +1002,14 @@
       "tenplay.com.au",
       "10.com.au"
     ],
-    "home": "https://10play.com.au/",
+    "home": "https://10.com.au/",
     "category": "fta",
     "resolver": "10play",
     "engine": "auto",
     "auth": "none",
-    "access": "open",
+    "access": "signin",
     "priority": 50,
-    "note": "episode pages via yt-dlp; show pages expand natively"
+    "note": "10 account session for member-gated episodes; show pages expand natively"
   },
   {
     "id": "abc-listen",

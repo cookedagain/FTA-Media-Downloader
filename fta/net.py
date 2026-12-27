@@ -208,7 +208,7 @@ def _report_dead_proxy(proxy):
 
 
 def _proxy_request(url, req_headers, data, method, timeout, proxy,
-                   max_bytes=None, cookie_file=None):
+                   max_bytes=None, cookie_file=None, with_headers=False):
     """One request through an HTTP/SOCKS proxy via requests (libs/), tolerant of
     partial bodies. Redirects are followed manually so credentials are stripped
     when a redirect changes host, trusted-relay cookie headers are rebuilt for
@@ -272,6 +272,8 @@ def _proxy_request(url, req_headers, data, method, timeout, proxy,
             body = b"".join(chunks)
             if limit:
                 body = body[:limit]
+            if with_headers:
+                return r.url or current, status, body, dict(r.headers or {})
             return r.url or current, status, body
         finally:
             try:
@@ -352,7 +354,7 @@ def _read_body(resp, max_bytes=None):
 
 def request_bytes(url, headers=None, data=None, method=None, timeout=25,
                   referer=None, cookie_file=None, max_bytes=None,
-                  direct=False, allow_free=True, route=None):
+                  direct=False, allow_free=True, route=None, with_headers=False):
     """Fetch a URL, returning (final_url, status, bytes).
 
     Raises HttpError on HTTP 4xx/5xx; other network errors propagate.
@@ -363,6 +365,7 @@ def request_bytes(url, headers=None, data=None, method=None, timeout=25,
     the direct connection before falling back to a relay). Free public
     relays never receive login cookies or auth headers; `allow_free=False`
     bypasses a free relay for credentialed requests such as cookie checks.
+    `with_headers=True` appends the response headers as a fourth return value.
     """
     req_headers = make_headers(headers, referer=referer)
     if data is not None and "Content-Type" not in req_headers and isinstance(data, (dict, list)):
@@ -391,10 +394,9 @@ def request_bytes(url, headers=None, data=None, method=None, timeout=25,
         # every hop so same-origin redirects still respect cookie paths.
         proxy_cookie_file = cookie_file
     if proxy:
-        final, status, raw = _proxy_request(
+        return _proxy_request(
             url, req_headers, data, method, timeout, proxy, max_bytes=max_bytes,
-            cookie_file=proxy_cookie_file)
-        return final, status, raw
+            cookie_file=proxy_cookie_file, with_headers=with_headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     opener = build_opener(cookie_file)
     try:
@@ -405,6 +407,9 @@ def request_bytes(url, headers=None, data=None, method=None, timeout=25,
                 raw = _decode_body(e.partial or b"", resp.headers)
                 if max_bytes:
                     raw = raw[:int(max_bytes)]
+            if with_headers:
+                return (resp.geturl(), getattr(resp, "status", 200), raw,
+                        dict(resp.headers or {}))
             return resp.geturl(), getattr(resp, "status", 200), raw
     except urllib.error.HTTPError as e:
         try:
@@ -414,6 +419,8 @@ def request_bytes(url, headers=None, data=None, method=None, timeout=25,
         raise HttpError(e.code, url, body) from None
     except http.client.IncompleteRead as e:
         partial = e.partial or b""
+        if with_headers:
+            return url, 200, partial, {}
         return url, 200, partial
 
 

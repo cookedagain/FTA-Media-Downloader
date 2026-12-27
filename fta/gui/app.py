@@ -980,6 +980,9 @@ class FtaApp:
             for w in list(self.err_leaving.pack_slaves()):
                 w.pack_forget()
             if info.get("action") == "signin" and item.service:
+                self.err_import_btn.configure(
+                    text=("Import session & retry" if item.service == "10play"
+                          else "Import cookies & retry"))
                 self.err_import_btn.pack(side="left", padx=(4, 0))
                 self.err_signin_btn.pack(side="left", padx=(4, 0))
             self.err_retry_btn.pack(side="left", padx=(4, 0))
@@ -1014,7 +1017,10 @@ class FtaApp:
         url = item.url
         label = item.service_name or service_id
         self._hide_error()
-        self.status_lbl.configure(text="importing cookies for %s..." % label)
+        session_login = service_id == "10play"
+        self.status_lbl.configure(
+            text=("importing 10 Play session..." if session_login
+                  else "importing cookies for %s..." % label))
         from . import dialogs, simple as _simple
 
         def done(ok, res):
@@ -1023,17 +1029,25 @@ class FtaApp:
             if res.get("ok"):
                 self.q.add(url)
                 self.status_lbl.configure(
-                    text="imported %d cookie(s) for %s - retrying once..."
-                    % (int(res.get("written") or 0), label))
+                    text=("imported 10 Play session - retrying once..." if session_login
+                          else "imported %d cookie(s) for %s - retrying once..."
+                          % (int(res.get("written") or 0), label)))
             else:
                 from tkinter import messagebox
                 messagebox.showwarning(
                     "FTA",
-                    "Couldn't import cookies for %s:\n%s\n\nSign in with Firefox "
-                    "or paste cookies manually, then press Retry."
-                    % (label, res.get("error") or "no cookies found"),
+                    ("Couldn't import the 10 Play session:\n%s\n\nSign in to "
+                     "10.com.au in Firefox, then try Import session again."
+                     if session_login else
+                     "Couldn't import cookies for %s:\n%s\n\nSign in with Firefox "
+                     "or paste cookies manually, then press Retry.")
+                    % ((res.get("error") or "no 10 Play session found",)
+                       if session_login else
+                       (label, res.get("error") or "no cookies found")),
                     parent=self.root)
-                self.status_lbl.configure(text="cookie import failed for %s" % label)
+                self.status_lbl.configure(
+                    text=("10 Play session import failed" if session_login
+                          else "cookie import failed for %s" % label))
 
         dialogs._run_bg(self.root,
                         lambda: _simple.import_service_cookies(service_id), done)

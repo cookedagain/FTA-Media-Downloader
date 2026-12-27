@@ -35,6 +35,16 @@ def service_status(svc) -> str:
     """Short human status for a service tile ('Ready', 'Sign in', ...)."""
     if svc is None:
         return "Unavailable"
+    if svc.id == "10play":
+        # 10.com.au keeps JWTs in localStorage; a cookies.txt alone does not
+        # mean the user can play member-gated titles.
+        try:
+            from .. import tenplay_auth
+            if tenplay_auth.session_exists():
+                return "Signed in"
+        except Exception:
+            pass
+        return "Sign in"
     try:
         if cookies.file_for(svc.id):
             return "Signed in"
@@ -67,6 +77,12 @@ def friendly_error(raw: str, service_name: str = "", service_id: str = "") -> di
             "no session", "signed in", "signed-in", "cookie",
             "not logged in", "authentication", "account required",
             "needs an account")):
+        if service_id == "10play":
+            return {"message": "10 Play needs your 10 account session. Sign in "
+                              "to 10.com.au in Firefox, then use 'Import session "
+                              "& retry' (10 Play uses browser-storage tokens, "
+                              "not cookies).",
+                    "action": "signin", "service_id": service_id}
         return {"message": "%s needs you to sign in. Use 'Import cookies & "
                           "retry' to import this service from your browser, "
                           "or Sign in for the sign-in page." % name,
@@ -102,14 +118,20 @@ def friendly_error(raw: str, service_name: str = "", service_id: str = "") -> di
 
 
 def import_service_cookies(service_id: str, import_fn=None) -> dict:
-    """Import cookies for exactly one service, only after an explicit click.
+    """Import one service's session, only after an explicit click.
+
+    Most services use cookies; 10 Play needs its localStorage JWTs instead.
     Never called at startup or implicitly for other services."""
     sid = (service_id or "").strip()
     if not sid:
         return {"ok": False, "error": "no service selected"}
     if import_fn is None:
-        from .. import browsers
-        import_fn = browsers.import_from_browser
+        if sid == "10play":
+            from .. import tenplay_auth
+            import_fn = lambda _sid: tenplay_auth.import_browser_session()
+        else:
+            from .. import browsers
+            import_fn = browsers.import_from_browser
     try:
         res = import_fn(sid)
     except Exception as ex:

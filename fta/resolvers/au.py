@@ -28,10 +28,12 @@ SEVEN_SHOW_RX = re.compile(r"7plus\.com\.au/([a-z0-9][a-z0-9-]*)/?(?:\?|$)", re.
 SEVEN_NOT_SHOWS = {"live", "shows", "movies", "sport", "news", "search", "account", "login",
                    "signin", "signup", "register", "tv-guide", "guide", "categories", "category"}
 
-NINE_SHOW_RX = re.compile(r"9now\.com\.au/([a-z0-9][a-z0-9-]*)/?(?:\?|$)", re.I)
+NINE_SHOW_RX = re.compile(
+    r"9now\.com\.au/([a-z0-9][a-z0-9-]*)(?:/(season-\d+))?/?(?:[?#]|$)", re.I)
 NINE_NOT_SHOWS = {"live", "shows", "search", "account", "login", "signin", "signup", "register",
                   "tv-guide", "guide", "categories", "category", "catch-up", "movies", "sport", "news"}
-NINE_EP_RX = re.compile(r"9now\.com\.au/([a-z0-9-]+/season-\d+/episode-\d+)", re.I)
+NINE_EP_RX = re.compile(
+    r"9now\.com\.au/[a-z0-9-]+/season-\d+/(?:episode-\d+|clip-[a-z0-9]+)(?:[/?#]|$)", re.I)
 
 TEN_SHOW_RX = re.compile(r"10(?:play)?\.com\.au/show/([a-z0-9][a-z0-9-]*)(?:/[a-z0-9]+)?/?$", re.I)
 TEN_EP_RX = re.compile(r"10(?:play)?\.com\.au/(?:show/[a-z0-9-]+/(?:season-\d+/episodes/)?video|([a-z0-9-]+)/sh[a-z0-9]+/video)/?(tpv[a-z0-9]+)", re.I)
@@ -176,36 +178,115 @@ def sevenplus(url, log=None):
 
 # ---------- 9Now ------------------------------------------------------------
 
-def _nine_slug(url):
+def _nine_page(url):
+    """(show slug, optional season slug) for a 9Now show or season page."""
     m = NINE_SHOW_RX.search(url)
     if not m:
-        return ""
+        return "", ""
     slug = m.group(1).lower()
-    return "" if slug in NINE_NOT_SHOWS else slug
+    if slug in NINE_NOT_SHOWS:
+        return "", ""
+    return slug, (m.group(2) or "").lower()
+
+
+def _nine_slug(url):
+    return _nine_page(url)[0]
+
+
+def _nine_card_title(node):
+    """Best human title on a 9Now card (primaryTitle is the episode/clip name)."""
+    if not isinstance(node, dict):
+        return ""
+    for key in ("primaryTitle", "secondaryTitle"):
+        obj = node.get(key)
+        if not isinstance(obj, dict):
+            continue
+        for md in obj.get("metadata") or []:
+            if isinstance(md, dict) and str(md.get("text") or "").strip():
+                return str(md["text"]).strip()
+    for key in ("contentTitle", "title", "name", "heading"):
+        val = node.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _nine_watch_titles(node, slug, season, out, inherited=""):
+    """Map show/season/item paths to the card titles around their watch actions."""
+    if isinstance(node, list):
+        for item in node:
+            _nine_watch_titles(item, slug, season, out, inherited)
+        return
+    if not isinstance(node, dict):
+        return
+    title = _nine_card_title(node) or inherited
+    loc = node.get("location")
+    if isinstance(loc, dict) and loc.get("locationType") in (
+            "LONGFORM_WATCH", "SHORTFORM_WATCH"):
+        series = str(loc.get("tvSeriesSlug") or "").lower()
+        ss = str(loc.get("seasonSlug") or "").lower()
+        tail = str(loc.get("slug") or "")
+        if (series == slug and (not season or ss == season)
+                and re.match(r"(?:episode-\d+|clip-[a-z0-9]+)$", tail, re.I)):
+            path = "%s/%s/%s" % (series, ss, tail)
+            if title:
+                out[path.lower()] = title
+    for child in node.values():
+        _nine_watch_titles(child, slug, season, out, title)
 
 
 def ninenow(url, log=None):
     if NINE_EP_RX.search(url):
-        return None  # single episode -> yt-dlp (Brightcove)
-    slug = _nine_slug(url)
+        return None  # single episode/clip -> yt-dlp (Brightcove)
+    slug, season = _nine_page(url)
     if not slug:
         return None
+    query = {"region": "nsw", "tvSeries": slug}
+    if season:
+        query["season"] = season
     try:
         data = net.fetch_text(
-            "https://api.9now.com.au/web/tv-series?region=nsw&tvSeries=%s"
-            % urllib.parse.quote(slug), timeout=30)
+            "https://api.9now.com.au/web/tv-series?" + urllib.parse.urlencode(query),
+            timeout=30)
     except Exception as e:
         raise ResolveError("couldn't read 9Now's show data: %s" % e)
+    titles = {}
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        payload = None
+    if payload is not None:
+        _nine_watch_titles(payload, slug, season, titles)
     eps, seen = [], set()
-    for m in re.finditer(r"(%s/season-\d+/episode-\d+)" % re.escape(slug), data):
+    # Keep the raw-link pass too: older API responses only expose destinationUri
+    # strings, and it preserves the ordering used by the episode picker.
+    for m in re.finditer(
+            r"(%s/season-\d+/(?:episode-\d+|clip-[a-z0-9]+))" % re.escape(slug),
+            data, re.I):
         path = m.group(1)
-        if path not in seen:
-            seen.add(path)
-            tail = path.rsplit("/", 1)[-1]
-            eps.append({"title": "%s %s" % (slug.replace("-", " ").title(), tail.replace("-", " ").title()),
-                        "url": "https://www.9now.com.au/" + path})
+        low = path.lower()
+        if season and not low.startswith(slug + "/" + season + "/"):
+            continue
+        if low in seen:
+            continue
+        seen.add(low)
+        tail = path.rsplit("/", 1)[-1]
+        if tail.lower().startswith("episode-"):
+            fallback = "%s %s" % (slug.replace("-", " ").title(),
+                                  tail.replace("-", " ").title())
+        else:
+            fallback = "%s Clip" % slug.replace("-", " ").title()
+        eps.append({"title": titles.get(low) or fallback,
+                    "url": "https://www.9now.com.au/" + path})
+    # Some responses carry only structured location actions, without a
+    # destinationUri string for the raw pass above.
+    for low, title in titles.items():
+        if low in seen:
+            continue
+        seen.add(low)
+        eps.append({"title": title, "url": "https://www.9now.com.au/" + low})
     if not eps:
-        raise ResolveError("9Now listed no episodes for that show")
+        raise ResolveError("9Now listed no episodes or clips for that show")
     return _episodes_plan("9now", "9Now", slug.replace("-", " ").title(), url, eps, log)
 
 
@@ -223,9 +304,95 @@ def _ten_slug(url):
     return ""
 
 
+def _tenplay_video(url, log=None):
+    """Single 10 Play episode using the imported 10.com.au browser session.
+
+    10 Play stores JWTs in localStorage, not cookies, so stock yt-dlp cannot
+    use FTA's cookie import for member-gated titles. With no saved session we
+    return None and retain the old yt-dlp path (including public videos).
+    """
+    from .. import tenplay_auth
+    m = TEN_EP_RX.search(url)
+    if not m or not tenplay_auth.session_exists():
+        return None
+    vid = m.group(2)
+    auth_header = tenplay_auth.xnetwork_ten_auth()
+    try:
+        meta = net.fetch_json(
+            "https://10.com.au/api/v1/videos/" + vid,
+            headers={"X-Network-Ten-Auth": auth_header}, timeout=30)
+    except Exception as ex:
+        raise ResolveError("couldn't read 10 Play's episode data: %s" % ex)
+    playback = str(meta.get("playbackApiEndpoint")
+                   or ("https://10.com.au/api/v1/videos/playback/" + vid))
+    token = tenplay_auth.access_token()
+    if not token:
+        raise ResolveError("your 10 Play session expired - sign in to 10.com.au "
+                           "in Firefox and import the session again")
+
+    def fetch_playback(bearer):
+        headers = {"X-Network-Ten-Auth": auth_header,
+                   "TP-AcceptFeature": "v1/fw;v1/drm",
+                   "Authorization": "Bearer " + bearer,
+                   "Referer": url}
+        return net.request_bytes(playback.rstrip("/") + "/", headers=headers,
+                                 timeout=30, allow_free=False, with_headers=True)
+
+    try:
+        _final, _status, raw, headers = fetch_playback(token)
+    except Exception as ex:
+        status = getattr(ex, "status", None)
+        if status not in (401, 403):
+            raise ResolveError("10 Play playback didn't answer: %s" % ex)
+        token = tenplay_auth.access_token(force_refresh=True)
+        if not token:
+            raise ResolveError("your 10 Play session expired - sign in to "
+                               "10.com.au in Firefox and import it again")
+        try:
+            _final, _status, raw, headers = fetch_playback(token)
+        except Exception as ex2:
+            raise ResolveError("10 Play rejected the saved session - sign in "
+                               "again and re-import it (%s)" % ex2)
+    try:
+        video_data = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        raise ResolveError("10 Play playback returned an unreadable reply")
+    dai = video_data.get("dai") or {}
+    source_id = str(dai.get("contentSourceId") or "")
+    video_id = str(dai.get("videoId") or "")
+    dai_auth = ""
+    for key, value in (headers or {}).items():
+        if str(key).lower() == "x-dai-auth":
+            dai_auth = str(value or "")
+            break
+    if not (source_id and video_id and dai_auth):
+        raise ResolveError("10 Play playback returned no stream token")
+    dai_url = ("https://pubads.g.doubleclick.net/ondemand/hls/content/%s/vid/%s/streams"
+               % (source_id, video_id))
+    try:
+        dai_data = net.fetch_json(
+            dai_url, data=urllib.parse.urlencode({"auth-token": dai_auth}),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=30, allow_free=False)
+    except Exception as ex:
+        raise ResolveError("10 Play's stream service didn't answer: %s" % ex)
+    manifest = str(dai_data.get("stream_manifest") or "")
+    if not manifest:
+        raise ResolveError("10 Play listed no playable streams for this episode")
+    title = str(meta.get("subtitle") or meta.get("title")
+                or meta.get("vodTitle") or vid).strip()
+    return MediaPlan(
+        service="10play", service_name="10 Play", title=title, page_url=url,
+        streams=[StreamVariant(url=manifest, kind="hls", quality="best",
+                               headers={"Referer": url}, source="10 Play playback",
+                               note="10 Play DAI HLS")],
+        engine="auto", auth="session",
+        extra={"download_name": _safe(title, vid) + " [10 Play].mp4"})
+
+
 def tenplay(url, log=None):
     if TEN_EP_RX.search(url):
-        return None  # single episode -> yt-dlp (login if the site wants one)
+        return _tenplay_video(url, log=log)
     slug = _ten_slug(url)
     if not slug:
         return None
@@ -233,24 +400,45 @@ def tenplay(url, log=None):
         text = net.fetch_text(url, timeout=30)
     except Exception as e:
         raise ResolveError("couldn't read the 10 Play page: %s" % e)
-    links = []
-    for m in re.finditer(r'href=["\']([^"\']*?/video/(tpv[a-z0-9]+))["\']', text):
-        href = m.group(1)
+    # The same episode is often linked twice: once by the hero's "Watch
+    # Latest" button and once by its episode card. Key by the tpv video ID,
+    # prefer the episode-card URL and use its aria-label/body as the title.
+    links, order = {}, []
+    for m in re.finditer(
+            r'<a\b([^>]*?)href=["\']([^"\']*?/video/(tpv[a-z0-9]+))["\']'
+            r'([^>]*)>(.*?)</a>', text, re.S | re.I):
+        attrs, href, vid, tail_attrs, body = m.groups()
         u = urllib.parse.urljoin(url, href)
-        if u not in links:
-            links.append(u)
+        label = re.search(r'aria-label=["\']([^"\']+)["\']', attrs + tail_attrs, re.I)
+        title = html.unescape(label.group(1)).strip() if label else ""
+        title = re.sub(r"^Play\s+", "", title, flags=re.I).strip()
+        if not title:
+            title = html.unescape(re.sub(r"<[^>]+>", " ", body))
+            title = re.sub(r"\s+", " ", title).strip()
+        if title.lower() in ("watch latest", "watch now", "play", "play now"):
+            title = ""
+        entry = {"title": title or vid, "url": u}
+        if vid not in links:
+            links[vid] = entry
+            order.append(vid)
+        else:
+            old = links[vid]
+            if "/show/" in u and "/show/" not in old["url"]:
+                old["url"] = u
+            if title and old["title"] in (vid, "Watch Latest"):
+                old["title"] = title
     if not links:
         tpv = []
         for m in re.finditer(r'tpv\d{6}[a-z]{5}', text):
             if m.group(0) not in tpv:
                 tpv.append(m.group(0))
         for t in tpv:
-            u = "https://10.com.au/show/%s/season-1/episodes/video/%s" % (slug, t)
-            if u not in links:
-                links.append(u)
+            links[t] = {"title": t,
+                        "url": "https://10.com.au/%s/video/%s" % (slug, t)}
+            order.append(t)
     if not links:
         raise ResolveError("10 Play listed no episodes for that show")
-    eps = [{"title": u.rsplit("/", 1)[-1], "url": u} for u in links]
+    eps = [links[vid] for vid in order]
     return _episodes_plan("10play", "10 Play", slug.replace("-", " ").title(), url, eps, log)
 
 

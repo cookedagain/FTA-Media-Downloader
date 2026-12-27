@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **9Now**: show pages now include shortform clips as well as full episodes,
+  and `/show/season-N` pages use the API's `season=` parameter instead of
+  falling through to yt-dlp's unsupported-URL error. Episode and clip titles
+  come from 9Now's own cards.
+- **10 Play**: show pages no longer queue the same episode twice or label it
+  only with its `tpv...` ID; episode-card titles and canonical links are used.
+- **10 Play sign-in**: fixed the recovery loop that imported cookies, claimed
+  the service was signed in, then failed again. 10.com.au stores JWTs in
+  browser local storage, so an explicit Import session click now reads those
+  tokens from Firefox-family profiles, saves them under
+  `config/sessions/10play.json`, refreshes them when needed and uses 10 Play's
+  playback/DAI APIs for member-gated episodes. Other services keep the same
+  cookie-import flow.
+- **Tests**: made a history-filter test independent of the current date.
+
 ## 1.1.5 - 2026-12-26
 
 Updates/rollback, queue quality-of-life, all yt-dlp services and optional extra tools.
