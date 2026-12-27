@@ -557,7 +557,7 @@ class FtaApp:
         self._lmenu.add_command(label="Play in default player", command=self._lib_play)
         self._lmenu.add_command(label="Show in folder", command=self.on_open_lib_item)
         self._lmenu.add_command(label="Open folder", command=self._lib_open_folder)
-        self._lmenu.add_command(label="Create .torrent...", command=self._lib_create_torrent)
+        self._lmenu.add_command(label="Create torrent in client...", command=self._lib_create_torrent)
         self._lmenu.add_command(label="Copy source link", command=self._lib_copy_url)
         self._lmenu.add_separator()
         self._lmenu.add_command(label="Export history list...", command=self.on_lib_export)
@@ -1840,10 +1840,45 @@ class FtaApp:
         files = [f for f in ((rec or {}).get("files") or []) if Path(f).is_file()]
         if not files:
             self.status_lbl.configure(
-                text="select a library file first to create a .torrent")
+                text="select a library file first to create a torrent")
             return
-        from . import dialogs
-        dialogs.torrent_dialog(self.root, files[0])
+        self._open_client_torrent_window(files[0])
+
+    def _open_client_torrent_window(self, path):
+        from tkinter import messagebox
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(path))
+        except Exception:
+            pass
+        try:
+            from .. import torrent as torrent_mod
+            res = torrent_mod.open_create_torrent_window(
+                path,
+                configured=str(config.settings().get("torrent_client") or ""),
+                log=self.log)
+        except Exception as ex:
+            res = {"ok": False, "error": str(ex)}
+        if res.get("ok"):
+            msg = res.get("message") or "opened torrent client"
+            try:
+                self.status_lbl.configure(text=msg)
+            except Exception:
+                pass
+            try:
+                self.log.info(msg)
+            except Exception:
+                pass
+            return True
+        try:
+            self.status_lbl.configure(text="couldn't open torrent client")
+        except Exception:
+            pass
+        messagebox.showwarning(
+            "Torrent client",
+            res.get("error") or "Couldn't open the torrent client.",
+            parent=self.root)
+        return False
 
     def on_lib_export(self):
         from tkinter import messagebox
@@ -2074,33 +2109,33 @@ class FtaApp:
             pending = []
             self._torrent_pending = pending
         pending.append(files[0])
-        self._open_next_torrent_prompt()
+        if not getattr(self, "_torrent_asking", False):
+            self._ask_next_torrent()
 
-    def _open_next_torrent_prompt(self):
-        if getattr(self, "_torrent_dialog_open", False) or getattr(self, "_quitting", False):
+    def _ask_next_torrent(self):
+        if getattr(self, "_quitting", False):
             return
         pending = getattr(self, "_torrent_pending", None) or []
         if not pending:
             return
-        path = pending.pop(0)
-        self._torrent_dialog_open = True
-
-        def closed():
-            self._torrent_dialog_open = False
-            try:
-                self.root.after(60, self._open_next_torrent_prompt)
-            except Exception:
-                pass
-
+        from tkinter import messagebox
+        self._torrent_asking = True
         try:
-            from . import dialogs
-            dialogs.torrent_dialog(self.root, path, on_closed=closed)
-        except Exception as ex:
-            self._torrent_dialog_open = False
-            try:
-                self.log.warn("Couldn't open the .torrent dialog: %s" % ex)
-            except Exception:
-                pass
+            while pending and not getattr(self, "_quitting", False):
+                path = pending.pop(0)
+                if not Path(path).is_file():
+                    continue
+                yes = messagebox.askyesno(
+                    "Create a torrent?",
+                    "Would you like to create a torrent for this download?\n\n%s\n\n"
+                    "Yes opens your torrent client's own Create Torrent window. "
+                    "Only share content you own or have permission to distribute."
+                    % Path(path).name,
+                    parent=self.root)
+                if yes:
+                    self._open_client_torrent_window(path)
+        finally:
+            self._torrent_asking = False
 
     def _fill_library(self):
         for iid in self.lib.get_children():

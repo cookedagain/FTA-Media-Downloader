@@ -2,11 +2,14 @@
 
 ## Unreleased
 
-- **Create .torrent after downloads**: after a successful download FTA offers a
-  Create .torrent dialog (local `.torrent` generation with optional trackers,
-  comment and private flag). It never uploads, seeds, or opens ports. Toggle it
-  in Settings (`torrent_prompt`), or use Library context menu > Create
-  .torrent... for any existing file.
+- **Create torrent after downloads**: after a successful download FTA asks
+  whether you would like it as a torrent; answering Yes opens your installed
+  torrent client's own Create Torrent window (qBittorrent, Transmission or
+  Deluge, or a client path set in Advanced settings) with the file path copied
+  to the clipboard. FTA does not embed a torrent engine, generate generic
+  `.torrent` files, upload, seed or open ports. Toggle the prompt in Settings
+  (`torrent_prompt`), or use Library context menu > Create torrent in client...
+  for any existing file.
 
 ## 1.1.6 - 2026-12-27
 

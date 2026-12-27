@@ -1,189 +1,303 @@
-"""Create standard .torrent files for local media (no uploading or seeding).
+"""Open a torrent client's own Create Torrent window for a downloaded file.
 
-This module only writes a BitTorrent metainfo file. It does not open ports,
-join DHT, contact trackers, upload data, or embed a torrent engine. Trackers
-are optional; when none are supplied the torrent is DHT/PEX-only. Users are
-responsible for sharing only content they own or may legally distribute.
+FTA does not embed a torrent engine, generate generic .torrent files, upload,
+seed, or open ports. It only launches the user's torrent client and invokes
+its Create Torrent UI; the file path is placed on the clipboard so it can be
+pasted straight into the client's window.
 """
 from __future__ import annotations
 
-import hashlib
+import ctypes
+import os
+import shutil
+import subprocess
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from . import VERSION
-
-MIN_PIECE = 16 * 1024
-MAX_PIECE = 4 * 1024 * 1024
-TARGET_PIECES = 2000
-_ALLOWED_SCHEMES = {"udp", "http", "https", "ws", "wss"}
-
-
-def bencode(value) -> bytes:
-    """Encode ints/bytes/str/lists/dicts using canonical BitTorrent bencoding."""
-    if isinstance(value, bool):
-        value = int(value)
-    if isinstance(value, int):
-        return b"i%de" % value
-    if isinstance(value, str):
-        value = value.encode("utf-8")
-    if isinstance(value, bytes):
-        return b"%d:%s" % (len(value), value)
-    if isinstance(value, (list, tuple)):
-        return b"l" + b"".join(bencode(v) for v in value) + b"e"
-    if isinstance(value, dict):
-        items = []
-        for key, val in value.items():
-            kb = key.encode("utf-8") if isinstance(key, str) else bytes(key)
-            items.append((kb, bencode(val)))
-        items.sort(key=lambda kv: kv[0])
-        return b"d" + b"".join(b"%d:%s%s" % (len(k), k, v) for k, v in items) + b"e"
-    raise TypeError("cannot bencode %r" % type(value).__name__)
+# (display name, exe basename, window title fragments)
+_CLIENTS = (
+    ("qBittorrent", "qbittorrent.exe", ("qbittorrent",)),
+    ("Transmission", "transmission-qt.exe", ("transmission",)),
+    ("Deluge", "deluge.exe", ("deluge",)),
+)
+_COMMON_PATHS = (
+    r"C:\Program Files\qBittorrent\qbittorrent.exe",
+    r"C:\Program Files (x86)\qBittorrent\qbittorrent.exe",
+    r"C:\Program Files\Transmission\transmission-qt.exe",
+    r"C:\Program Files (x86)\Transmission\transmission-qt.exe",
+    r"C:\Program Files\Deluge\deluge.exe",
+    r"C:\Program Files (x86)\Deluge\deluge.exe",
+)
 
 
-def piece_length_for(total_size: int) -> int:
-    """Smallest power-of-two piece size keeping the piece list reasonable."""
-    pl = MIN_PIECE
-    size = max(0, int(total_size or 0))
-    while pl < MAX_PIECE and size > pl * TARGET_PIECES:
-        pl *= 2
-    return pl
+def _registry_app_paths(exe_name: str):
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+    except Exception:
+        return ""
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for sub in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths" + "\\" + exe_name,
+                    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths" + "\\" + exe_name):
+            try:
+                k = winreg.OpenKey(root, sub)
+                try:
+                    val, _typ = winreg.QueryValueEx(k, "")
+                finally:
+                    winreg.CloseKey(k)
+                if val:
+                    return str(val).strip('"')
+            except OSError:
+                continue
+    return ""
 
 
-def parse_trackers(text: str) -> list:
-    """Split optional tracker URLs (newlines, commas or spaces) and validate."""
+def _candidate_paths():
+    """All plausible torrent-client executable paths on this machine."""
     out = []
-    for raw in str(text or "").replace(",", "\n").replace(" ", "\n").splitlines():
-        url = raw.strip()
-        if not url:
+    if os.name == "nt":
+        for _name, exe, _titles in _CLIENTS:
+            reg = _registry_app_paths(exe)
+            if reg:
+                out.append(reg)
+        local = os.environ.get("LOCALAPPDATA") or ""
+        if local:
+            for sub in ("Programs/qBittorrent/qbittorrent.exe",
+                        "qBittorrent/qbittorrent.exe",
+                        "Programs/Transmission/transmission-qt.exe",
+                        "Transmission/transmission-qt.exe",
+                        "Programs/Deluge/deluge.exe",
+                        "Deluge/deluge.exe"):
+                out.append(os.path.join(local, sub))
+        out.extend(_COMMON_PATHS)
+    else:
+        for name, _exe, _titles in _CLIENTS:
+            w = shutil.which(name.lower())
+            if w:
+                out.append(w)
+    seen, uniq = set(), []
+    for p in out:
+        k = os.path.normcase(os.path.abspath(p))
+        if k not in seen:
+            seen.add(k)
+            uniq.append(p)
+    return uniq
+
+
+def find_client(configured: str = "") -> dict:
+    """Locate the configured or installed torrent client.
+
+    Returns {'name', 'path', 'titles'} or {} when none is found.
+    """
+    configured = str(configured or "").strip().strip('"')
+    if configured:
+        p = Path(os.path.expandvars(os.path.expanduser(configured)))
+        if p.is_file():
+            base = p.name.lower()
+            for name, exe, titles in _CLIENTS:
+                if base == exe.lower():
+                    return {"name": name, "path": str(p), "titles": list(titles)}
+            return {"name": p.stem or "torrent client", "path": str(p),
+                    "titles": (p.stem.lower(),)}
+        return {}
+    for cand in _candidate_paths():
+        if not cand or not os.path.isfile(cand):
             continue
-        parts = urlsplit(url)
-        if parts.scheme.lower() not in _ALLOWED_SCHEMES or not parts.netloc:
-            raise ValueError("tracker URL must start with udp://, http://, https://, ws:// or wss://: %s"
-                             % url[:120])
-        if url not in out:
-            out.append(url)
-    return out
+        base = os.path.basename(cand).lower()
+        for name, exe, titles in _CLIENTS:
+            if base == exe.lower():
+                return {"name": name, "path": cand, "titles": list(titles)}
+    return {}
 
 
-def default_torrent_path(path) -> Path:
-    p = Path(path)
-    name = p.stem if p.is_file() else p.name
-    return p.parent / (name + ".torrent")
+if os.name == "nt":
+    _user32 = ctypes.windll.user32
+    _kernel32 = ctypes.windll.kernel32
+    _EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+else:
+    _user32 = None
+    _kernel32 = None
+    _EnumWindowsProc = None
 
 
-def _collect_files(path: Path) -> tuple:
-    """Return (single_file, [(path, rel_parts, length)])."""
-    if path.is_file():
-        return True, [(path, [path.name], path.stat().st_size)]
-    if path.is_dir():
-        files = []
-        for child in sorted(path.rglob("*")):
-            if child.is_file() and not child.is_symlink():
-                rel = child.relative_to(path).parts
-                files.append((child, list(rel), child.stat().st_size))
-        if not files:
-            raise ValueError("that folder has no files to put in a torrent")
-        return False, files
-    raise FileNotFoundError("source file or folder not found: %s" % path)
+def _window_title(hwnd) -> str:
+    try:
+        n = _user32.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(n + 1)
+        _user32.GetWindowTextW(hwnd, buf, n + 1)
+        return buf.value
+    except Exception:
+        return ""
 
 
-def create_torrent(path, output=None, trackers=None, comment: str = "",
-                   private: bool = False, created_by: str = "") -> dict:
-    """Write a .torrent for one file or a folder and return its details.
+def _window_pid(hwnd) -> int:
+    try:
+        pid = ctypes.c_ulong(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
 
-    |trackers| may be a list of URLs or text accepted by parse_trackers().
-    No network access happens here.
+
+def _process_image(pid: int) -> str:
+    if not pid or os.name != "nt":
+        return ""
+    try:
+        handle = _kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            size = ctypes.c_ulong(1024)
+            buf = ctypes.create_unicode_buffer(1024)
+            if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return buf.value
+        finally:
+            _kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return ""
+
+
+def _find_window(titles, pids=()):
+    """Find a visible top-level window matching client title fragments/pids."""
+    if os.name != "nt" or _user32 is None:
+        return 0
+    found = []
+
+    def cb(hwnd, _lparam):
+        try:
+            if not _user32.IsWindowVisible(hwnd):
+                return True
+            title = _window_title(hwnd).lower()
+            if not title:
+                return True
+            pid = _window_pid(hwnd)
+            exe = _process_image(pid).lower()
+            for term in titles:
+                if term and (term in title or term in exe):
+                    found.append((hwnd, _window_title(hwnd)))
+                    return False
+            if pid and pid in pids:
+                found.append((hwnd, _window_title(hwnd)))
+                return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        _user32.EnumWindows(_EnumWindowsProc(cb), 0)
+    except Exception:
+        pass
+    return found[0] if found else (0, "")
+
+
+def _force_foreground(hwnd) -> None:
+    """Best-effort foreground/focus handoff for a window we are about to key."""
+    try:
+        _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        fg = _user32.GetForegroundWindow()
+        cur_tid = _kernel32.GetCurrentThreadId()
+        tids = set()
+        if fg:
+            tids.add(_user32.GetWindowThreadProcessId(fg, None))
+        tids.add(_user32.GetWindowThreadProcessId(hwnd, None))
+        attached = []
+        for tid in tids:
+            if tid and tid != cur_tid:
+                try:
+                    if _user32.AttachThreadInput(cur_tid, tid, True):
+                        attached.append(tid)
+                except Exception:
+                    pass
+        try:
+            _user32.BringWindowToTop(hwnd)
+            _user32.SetForegroundWindow(hwnd)
+            _user32.SetActiveWindow(hwnd)
+            _user32.SetFocus(hwnd)
+        except Exception:
+            pass
+        for tid in attached:
+            try:
+                _user32.AttachThreadInput(cur_tid, tid, False)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _send_ctrl_n(hwnd) -> bool:
+    """Bring the client window forward and press Ctrl+N (New/Create torrent)."""
+    if os.name != "nt" or _user32 is None or not hwnd:
+        return False
+    try:
+        try:
+            _user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+        except Exception:
+            pass
+        _force_foreground(hwnd)
+        time.sleep(0.35)
+        VK_CONTROL, VK_N = 0x11, 0x4E
+        SC_CTRL, SC_N = 0x1D, 0x31
+        KEYUP = 2
+        _user32.keybd_event(VK_CONTROL, SC_CTRL, 0, 0)
+        _user32.keybd_event(VK_N, SC_N, 0, 0)
+        _user32.keybd_event(VK_N, SC_N, KEYUP, 0)
+        _user32.keybd_event(VK_CONTROL, SC_CTRL, KEYUP, 0)
+        return True
+    except Exception:
+        return False
+
+
+def open_create_torrent_window(path, configured: str = "", log=None,
+                               timeout: float = 8.0) -> dict:
+    """Launch/focus the torrent client and open its Create Torrent window.
+
+    The caller is responsible for copying |path| to the clipboard. Returns
+    {'ok', 'client', 'path', 'window', 'message'} or {'ok': False, 'error'}.
     """
     src = Path(path)
-    single, files = _collect_files(src)
-    total = sum(f[2] for f in files)
-    pl = piece_length_for(total)
-    pieces = bytearray()
-
-    def _hash_buf(buf: bytearray):
-        pieces.extend(hashlib.sha1(bytes(buf)).digest())
-        buf.clear()
-
-    buf = bytearray()
-    for file_path, _rel, _length in files:
-        try:
-            with open(file_path, "rb") as fh:
-                while True:
-                    need = pl - len(buf)
-                    chunk = fh.read(need)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    if len(buf) == pl:
-                        _hash_buf(buf)
-        except OSError as ex:
-            raise OSError("couldn't read %s: %s" % (file_path.name, ex))
-    if buf or total == 0:
-        _hash_buf(buf)
-
-    info = {
-        "name": src.name,
-        "piece length": pl,
-        "pieces": bytes(pieces),
-    }
-    if single:
-        info["length"] = total
-    else:
-        info["files"] = [
-            {"length": length, "path": rel}
-            for _file_path, rel, length in files
-        ]
-    if private:
-        info["private"] = 1
-
-    if isinstance(trackers, str) or trackers is None:
-        tracker_list = parse_trackers(trackers or "")
-    else:
-        tracker_list = []
-        for t in trackers:
-            t = str(t).strip()
-            if t and t not in tracker_list:
-                parts = urlsplit(t)
-                if parts.scheme.lower() not in _ALLOWED_SCHEMES or not parts.netloc:
-                    raise ValueError("tracker URL must start with udp://, http://, https://, ws:// or wss://: %s"
-                                     % t[:120])
-                tracker_list.append(t)
-
-    torrent = {"created by": created_by or ("FTA %s" % VERSION),
-               "creation date": int(time.time()),
-               "info": info}
-    if tracker_list:
-        torrent["announce"] = tracker_list[0]
-        torrent["announce-list"] = [[t] for t in tracker_list]
-    if str(comment or "").strip():
-        torrent["comment"] = str(comment).strip()
-
-    out = Path(output) if output else default_torrent_path(src)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    encoded = bencode(torrent)
-    tmp = out.with_name(out.name + ".tmp")
+    if not src.exists():
+        return {"ok": False, "error": "the downloaded file no longer exists: %s" % src}
+    client = find_client(configured)
+    if not client:
+        return {"ok": False,
+                "error": "No torrent client found. Install qBittorrent, Transmission "
+                         "or Deluge, or set the torrent client path in Settings > "
+                         "Advanced settings."}
+    if os.name != "nt":
+        return {"ok": False, "error": "opening the torrent client window is supported on Windows only"}
+    exe = client["path"]
+    if log:
+        log.info("opening %s's Create Torrent window for %s" % (client["name"], src.name))
+    popen = None
     try:
-        tmp.write_bytes(encoded)
-        tmp.replace(out)
-    except OSError:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-        raise
-
-    info_hash = hashlib.sha1(bencode(info)).hexdigest()
-    return {
-        "path": str(out),
-        "name": src.name,
-        "size": total,
-        "piece_length": pl,
-        "pieces": len(pieces) // 20,
-        "files": len(files),
-        "trackers": tracker_list,
-        "info_hash": info_hash,
-        "single_file": single,
-    }
+        popen = subprocess.Popen([exe], cwd=str(Path(exe).parent),
+                                 stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+    except OSError as ex:
+        return {"ok": False, "error": "Couldn't start %s: %s" % (client["name"], ex)}
+    deadline = time.time() + max(1.0, float(timeout or 8.0))
+    hwnd, title = 0, ""
+    while time.time() < deadline:
+        pids = []
+        if popen is not None and popen.poll() is None:
+            pids.append(popen.pid)
+        hwnd, title = _find_window(client.get("titles") or (), pids)
+        if hwnd:
+            break
+        time.sleep(0.25)
+    if not hwnd:
+        return {"ok": False,
+                "error": "%s started, but its window didn't appear in time. Open it "
+                         "manually and press Ctrl+N to create the torrent." % client["name"]}
+    if not _send_ctrl_n(hwnd):
+        return {"ok": False,
+                "error": "%s is open, but FTA couldn't send Ctrl+N. Press Ctrl+N "
+                         "there to open its Create Torrent window." % client["name"]}
+    return {"ok": True, "client": client["name"], "path": exe, "window": title,
+            "message": "Opened %s's Create Torrent window - file path copied to clipboard"
+                       % client["name"]}

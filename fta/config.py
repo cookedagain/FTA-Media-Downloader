@@ -129,7 +129,8 @@ DEFAULTS = {
     "layout": "{}",                 # remembered window/table layout (JSON object)
     "when_done": "Nothing",         # when the queue finishes: Nothing | Sleep | Shut down
     "size_estimates": True,         # estimate each queued row's size (nothing downloaded)
-    "torrent_prompt": True,         # offer a Create .torrent prompt after downloads
+    "torrent_prompt": True,         # ask after downloads whether to open the torrent client
+    "torrent_client": "",           # optional torrent client exe path (blank = auto-detect)
     "tools_autoupdate": True,       # weekly background check for newer helper tools
     "ytdlp_extractor_args": "",     # extra --extractor-args entries (;-separated)
     "ytdlp_impersonate": "",        # --impersonate CLIENT[:OS] (needs curl_cffi)
@@ -236,7 +237,7 @@ def _normalize_settings(out: dict) -> dict:
     if not isinstance(out.get("skipped_version"), str):
         out["skipped_version"] = ""
     for key in ("ytdlp_extractor_args", "ytdlp_impersonate", "ytdlp_xff",
-                "ytdlp_cookies_from_browser"):
+                "ytdlp_cookies_from_browser", "torrent_client"):
         if not isinstance(out.get(key), str):
             out[key] = DEFAULTS[key]
     if out.get("ytdlp_downloader") not in ("", "aria2c"):

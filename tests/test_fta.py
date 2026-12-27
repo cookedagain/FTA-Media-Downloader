@@ -11583,106 +11583,74 @@ class CatalogueAndExtrasTests(TempHome):
 
 
 class TorrentTests(TempHome):
-    @staticmethod
-    def _bdecode(data):
-        def dec(i):
-            c = data[i:i + 1]
-            if c == b"i":
-                j = data.index(b"e", i)
-                return int(data[i + 1:j]), j + 1
-            if c == b"l":
-                i += 1
-                out = []
-                while data[i:i + 1] != b"e":
-                    v, i = dec(i)
-                    out.append(v)
-                return out, i + 1
-            if c == b"d":
-                i += 1
-                out = {}
-                while data[i:i + 1] != b"e":
-                    k, i = dec(i)
-                    v, i = dec(i)
-                    out[k] = v
-                return out, i + 1
-            j = data.index(b":", i)
-            n = int(data[i:j])
-            return data[j + 1:j + 1 + n], j + 1 + n
-        value, pos = dec(0)
-        if pos != len(data):
-            raise ValueError("trailing bytes")
-        return value
-
-    def test_bencode_and_tracker_parsing(self):
+    def test_find_client_configured_and_discovered(self):
         from fta import torrent
-        self.assertEqual(torrent.bencode({"b": 2, "a": "x"}),
-                         b"d1:a1:x1:bi2ee")
-        self.assertEqual(torrent.bencode(["ab", 3]),
-                         b"l2:abi3ee")
-        self.assertEqual(torrent.parse_trackers(
-            "udp://a.example:80/announce, https://b.example/x\nudp://a.example:80/announce"),
-            ["udp://a.example:80/announce", "https://b.example/x"])
-        with self.assertRaises(ValueError):
-            torrent.parse_trackers("ftp://bad.example/x")
+        folder = Path(self.tmp.name)
+        qbit = folder / "qbittorrent.exe"
+        qbit.write_bytes(b"MZ")
+        res = torrent.find_client(str(qbit))
+        self.assertEqual(res["name"], "qBittorrent")
+        self.assertEqual(res["path"], str(qbit))
+        other = folder / "my-custom-client.exe"
+        other.write_bytes(b"MZ")
+        custom = torrent.find_client(str(other))
+        self.assertEqual(custom["name"], "my-custom-client")
+        with mock.patch.object(torrent, "_candidate_paths",
+                               return_value=[str(qbit)]):
+            self.assertEqual(torrent.find_client()["path"], str(qbit))
+        with mock.patch.object(torrent, "_candidate_paths", return_value=[]):
+            self.assertEqual(torrent.find_client(), {})
+        self.assertEqual(torrent.find_client(str(folder / "missing.exe")), {})
 
-    def test_create_single_file_torrent(self):
-        import hashlib as _hashlib
+    def test_open_create_window_launches_client_and_sends_ctrl_n(self):
         from fta import torrent
-        src = Path(self.tmp.name) / "sample.bin"
-        data = bytes(range(256)) * 160
-        src.write_bytes(data)
-        out = Path(self.tmp.name) / "sample.torrent"
-        res = torrent.create_torrent(
-            src, output=out,
-            trackers="udp://tracker.example:80/announce\nhttps://tracker.example/announce",
-            comment="my copy", private=True)
-        self.assertTrue(out.is_file())
-        self.assertEqual(res["size"], len(data))
-        self.assertEqual(res["files"], 1)
-        decoded = self._bdecode(out.read_bytes())
-        self.assertEqual(decoded[b"announce"], b"udp://tracker.example:80/announce")
-        self.assertEqual(decoded[b"announce-list"],
-                         [[b"udp://tracker.example:80/announce"],
-                          [b"https://tracker.example/announce"]])
-        self.assertEqual(decoded[b"comment"], b"my copy")
-        self.assertTrue(decoded[b"created by"].startswith(b"FTA "))
-        info = decoded[b"info"]
-        self.assertEqual(info[b"name"], b"sample.bin")
-        self.assertEqual(info[b"length"], len(data))
-        self.assertEqual(info[b"private"], 1)
-        pl = info[b"piece length"]
-        expected = b"".join(
-            _hashlib.sha1(data[i:i + pl]).digest()
-            for i in range(0, len(data), pl))
-        self.assertEqual(info[b"pieces"], expected)
-        self.assertEqual(res["info_hash"],
-                         _hashlib.sha1(torrent.bencode(info)).hexdigest())
+        src = Path(self.tmp.name) / "video.mp4"
+        src.write_bytes(b"x")
+        exe = Path(self.tmp.name) / "qbittorrent.exe"
+        exe.write_bytes(b"MZ")
+        client = {"name": "qBittorrent", "path": str(exe), "titles": ["qbittorrent"]}
 
-    def test_create_folder_torrent_without_trackers(self):
+        class P:
+            pid = 4242
+            def poll(self):
+                return None
+
+        with mock.patch.object(torrent, "find_client", return_value=client), \
+                mock.patch.object(torrent.subprocess, "Popen", return_value=P()) as pop, \
+                mock.patch.object(torrent, "_find_window",
+                                  return_value=(55, "qBittorrent v5")) as find, \
+                mock.patch.object(torrent, "_send_ctrl_n", return_value=True) as send:
+            res = torrent.open_create_torrent_window(src)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["client"], "qBittorrent")
+        pop.assert_called_once()
+        self.assertEqual(pop.call_args.args[0], [str(exe)])
+        find.assert_called()
+        send.assert_called_once_with(55)
+        self.assertIn("Create Torrent window", res["message"])
+
+    def test_open_create_window_errors_without_client_or_file(self):
         from fta import torrent
-        folder = Path(self.tmp.name) / "album"
-        folder.mkdir()
-        (folder / "b.txt").write_bytes(b"BBBB")
-        (folder / "a.txt").write_bytes(b"AAAA")
-        out = Path(self.tmp.name) / "album.torrent"
-        res = torrent.create_torrent(folder, output=out)
-        decoded = self._bdecode(out.read_bytes())
-        self.assertNotIn(b"announce", decoded)
-        info = decoded[b"info"]
-        self.assertEqual(info[b"name"], b"album")
-        self.assertEqual([f[b"path"] for f in info[b"files"]],
-                         [[b"a.txt"], [b"b.txt"]])
-        self.assertEqual([f[b"length"] for f in info[b"files"]], [4, 4])
-        self.assertEqual(info[b"pieces"], __import__("hashlib").sha1(b"AAAABBBB").digest())
-        self.assertEqual(res["files"], 2)
-        self.assertFalse(res["single_file"])
+        exe = Path(self.tmp.name) / "qbittorrent.exe"
+        exe.write_bytes(b"MZ")
+        src = Path(self.tmp.name) / "video.mp4"
+        src.write_bytes(b"x")
+        with mock.patch.object(torrent, "find_client", return_value={}):
+            res = torrent.open_create_torrent_window(src)
+        self.assertFalse(res["ok"])
+        self.assertIn("No torrent client found", res["error"])
+        res2 = torrent.open_create_torrent_window(
+            Path(self.tmp.name) / "missing.mp4")
+        self.assertFalse(res2["ok"])
+        self.assertIn("no longer exists", res2["error"])
 
-    def test_torrent_prompt_setting_and_post_download_hook(self):
+    def test_post_download_torrent_prompt_yes_and_no(self):
         from types import SimpleNamespace
-        from fta.gui import app as app_mod, dialogs
+        from fta.gui import app as app_mod
         self.assertIs(config.DEFAULTS["torrent_prompt"], True)
-        config.save_settings({"torrent_prompt": "yes"})
-        self.assertIs(config.settings()["torrent_prompt"], True)
+        self.assertEqual(config.DEFAULTS["torrent_client"], "")
+        config.save_settings({"torrent_client": 123})
+        self.assertEqual(config.settings()["torrent_client"], "")
         media = Path(self.tmp.name) / "video.mp4"
         media.write_bytes(b"x")
         fake = object.__new__(app_mod.FtaApp)
@@ -11690,24 +11658,26 @@ class TorrentTests(TempHome):
         fake._quitting = False
         fake.root = mock.Mock()
         fake.log = mock.Mock()
-        captured = {}
-
-        def fake_dialog(root, path, on_closed=None):
-            captured["path"] = path
-            captured["closed"] = on_closed
-
-        config.save_settings({"torrent_prompt": True})
+        fake.status_lbl = mock.Mock()
         item = SimpleNamespace(files=[str(media)])
-        with mock.patch.object(dialogs, "torrent_dialog", side_effect=fake_dialog):
+        opened = []
+        config.save_settings({"torrent_prompt": True})
+        with mock.patch("tkinter.messagebox.askyesno", return_value=True) as ask, \
+                mock.patch.object(app_mod.FtaApp, "_open_client_torrent_window",
+                                  side_effect=lambda p: opened.append(p)):
             fake._offer_torrent_prompt(item)
-        self.assertEqual(captured["path"], str(media))
-        self.assertTrue(fake._torrent_dialog_open)
-        captured["closed"]()
-        self.assertFalse(fake._torrent_dialog_open)
-        fake.root.after.assert_called_once()
+        self.assertEqual(opened, [str(media)])
+        self.assertIn("Create a torrent?", ask.call_args.args[0])
+        self.assertIn(media.name, ask.call_args.args[1])
+        self.assertFalse(fake._torrent_asking)
+        opened.clear()
+        with mock.patch("tkinter.messagebox.askyesno", return_value=False), \
+                mock.patch.object(app_mod.FtaApp, "_open_client_torrent_window",
+                                  side_effect=AssertionError("must not open")):
+            fake._offer_torrent_prompt(item)
         config.save_settings({"torrent_prompt": False})
-        with mock.patch.object(dialogs, "torrent_dialog",
-                               side_effect=AssertionError("disabled")):
+        with mock.patch("tkinter.messagebox.askyesno",
+                        side_effect=AssertionError("disabled")):
             fake._offer_torrent_prompt(item)
 
 

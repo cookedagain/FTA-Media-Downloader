@@ -229,11 +229,13 @@ window unless noted.
   (e.g. `Show/Season 01/Show S01E02 - Title.mp4`).
 - **Library tools**: verify hashes, repair missing/corrupt files (corrupt
   copies kept as `.corrupt`), organize into folders, remove duplicate copies.
-- **Create .torrent**: after a successful download FTA offers a Create
-  .torrent dialog (or right-click a library item > Create .torrent...). It
-  writes a standard local `.torrent` file with optional trackers, comment and
-  private flag; FTA does not upload, seed or open ports. Toggle the prompt in
-  Settings (`torrent_prompt`).
+- **Create torrent**: after a successful download FTA asks whether you would
+  like it as a torrent; answering Yes opens your torrent client's own Create
+  Torrent window (qBittorrent, Transmission or Deluge auto-detected, or a
+  client path set in Advanced settings) with the file path copied to the
+  clipboard. Right-click a library item > Create torrent in client... does the
+  same. FTA does not embed a torrent engine, upload, seed or open ports.
+  Toggle the prompt in Settings (`torrent_prompt`, `torrent_client`).
 - **Archive mode**: also saves the source page as `<file>.source.html` with a
   size and SHA-256 in the sidecar.
 - **Internet Archive** search, native archive.org item downloads, and Wayback
