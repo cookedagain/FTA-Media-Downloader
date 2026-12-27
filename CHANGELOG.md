@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **10 Play downloads**: fixed cached yt-dlp info selecting the synthetic
+  `upgrade-attempt-1080p` `data:` playlist, which produced an empty download;
+  such `__needs_testing` info is no longer reused via `--load-info-json`.
+- **Fallback safety**: Lux results that point at the webpage itself (HTML) are
+  rejected instead of becoming a fake MP4 stream.
+- **SBS On Demand**: the rotated `auth.refresh-token` cookie returned on every
+  token refresh is now saved back to the cookie file, so probes and downloads
+  keep working after the first refresh.
+- **Key layer**: compatible with pywidevine 1.9 (`get_license_challenge` +
+  `get_keys` instead of the removed `generate_challenge`), so Widevine titles
+  no longer crash before license exchange.
 - **Cross-service search (Plex-style)**: the Find dialog and `fta find` now
   query JustWatch's public catalogue for the selected region (AU default) and
   list every provider carrying each matching title with Free / Subscription /

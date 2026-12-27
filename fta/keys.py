@@ -525,14 +525,46 @@ class LicenseSession:
     def open(self, pssh_b64: str):
         self.session_id = self.cdm.open()
         self.cdm.set_service_certificate(self.session_id, self.cdm.common_privacy_cert)
-        challenge = self.cdm.generate_challenge(self.session_id, pssh_b64)
-        return challenge
+        if hasattr(self.cdm, "get_license_challenge"):
+            # pywidevine 1.9+ replaced generate_challenge(session, b64) with
+            # get_license_challenge(session, PSSH).
+            from pywidevine.pssh import PSSH
+            pssh = PSSH(pssh_b64)
+            return self.cdm.get_license_challenge(self.session_id, pssh)
+        return self.cdm.generate_challenge(self.session_id, pssh_b64)
 
     def parse_license(self, license_bytes: bytes) -> list:
         keys = self.cdm.parse_license(self.session_id, license_bytes)
+        if not isinstance(keys, list):
+            # pywidevine 1.9+ stores parsed keys on the session; fetch them
+            # explicitly with get_keys().
+            if hasattr(self.cdm, "get_keys"):
+                try:
+                    keys = self.cdm.get_keys(self.session_id, "CONTENT")
+                except Exception:
+                    keys = self.cdm.get_keys(self.session_id)
+            else:
+                keys = []
         out = []
         for k in keys:
-            out.append({"kid": k.kid.hex(), "key": k.key.hex(), "type": k.type})
+            if isinstance(k, dict):
+                out.append(dict(k))
+                continue
+            kid = getattr(k, "kid", "")
+            if isinstance(kid, bytes):
+                kid = kid.hex()
+            elif not isinstance(kid, str):
+                # UUID from pywidevine 1.9+ (hex is a property, not a method)
+                kid = str(getattr(kid, "hex", kid)).replace("-", "").lower()
+            else:
+                kid = kid.replace("-", "").lower()
+            key = getattr(k, "key", "")
+            if isinstance(key, bytes):
+                key = key.hex()
+            typ = getattr(k, "type", "")
+            if not isinstance(typ, str):
+                typ = str(typ)
+            out.append({"kid": kid, "key": str(key), "type": typ})
         return out
 
     def close(self):

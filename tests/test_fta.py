@@ -769,6 +769,62 @@ class DrmTests(TempHome):
         with mock.patch("fta.net.request_bytes", side_effect=AssertionError("should not call")):
             self.assertEqual(drm.fetch_keys("UFBZU1NI", "https://lic/x")[0]["key"], "aabbccdd")
 
+    def test_fetch_keys_with_pywidevine_1_9_api(self):
+        import types
+        import uuid
+        from fta import keys as drm
+
+        class K:
+            kid = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+            key = bytes.fromhex("aabbccdd")
+            type = "CONTENT"
+
+        class FakeCdm:
+            common_privacy_cert = "CERT"
+
+            def __init__(self):
+                self.pssh = None
+                self.parsed = False
+
+            def open(self):
+                return b"S1"
+
+            def set_service_certificate(self, *a):
+                pass
+
+            def get_license_challenge(self, sid, pssh):
+                self.pssh = pssh
+                return b"CHAL"
+
+            def parse_license(self, sid, body):
+                self.parsed = True
+                return None
+
+            def get_keys(self, sid, type_=None):
+                return [K()]
+
+            def close(self, sid):
+                pass
+
+        pkg = types.ModuleType("pywidevine")
+        pkg.__path__ = []
+        pssh_mod = types.ModuleType("pywidevine.pssh")
+
+        class PSSH:
+            def __init__(self, data):
+                self.data = data
+        pssh_mod.PSSH = PSSH
+        cdm = FakeCdm()
+        drm.put_cached_keys([], pssh="PSSH-NEW")
+        with mock.patch.dict(sys.modules, {"pywidevine": pkg, "pywidevine.pssh": pssh_mod}), \
+                mock.patch.object(drm, "_load_cdm", return_value=cdm), \
+                mock.patch("fta.net.request_bytes", return_value=("u", 200, b"LIC")):
+            keys = drm.fetch_keys("PSSH-NEW", "https://lic/x")
+        self.assertEqual(keys[0]["kid"], "00112233445566778899aabbccddeeff")
+        self.assertEqual(keys[0]["key"], "aabbccdd")
+        self.assertEqual(cdm.pssh.data, "PSSH-NEW")
+        self.assertTrue(cdm.parsed)
+
 
 class PipelineTests(TempHome):
     def test_resolve_uses_preview_resolver(self):
@@ -1426,18 +1482,26 @@ class AustraliaTests(TempHome):
         script = 'apiKey:"11111111-2222-3333-4444-555555555555"'
         seen = {}
 
-        def fake_json(url, **kw):
+        def fake_bytes(url, **kw):
             seen["url"] = url
             seen["headers"] = kw.get("headers") or {}
-            return {"accessToken": "tok"}
+            seen["with_headers"] = kw.get("with_headers")
+            return ("https://auth.sbs.com.au/refresh", 200,
+                    b'{"accessToken": "tok"}',
+                    {"Set-Cookie": "auth.refresh-token=rtNEW; Path=/; "
+                                   "Domain=sbs.com.au; HttpOnly; Secure"})
         with mock.patch.object(au.net, "fetch_text", return_value=script), \
-                mock.patch.object(au.net, "fetch_json", side_effect=fake_json):
+                mock.patch.object(au.net, "request_bytes", side_effect=fake_bytes):
             tok = au._sbs_access_token(page)
         self.assertEqual(tok, "tok")
         self.assertIn("auth.sbs.com.au/refresh", seen["url"])
         self.assertEqual(seen["headers"].get("Cookie"), "auth.refresh-token=rt123")
         self.assertEqual(seen["headers"].get("x-api-key"),
                          "11111111-2222-3333-4444-555555555555")
+        self.assertTrue(seen["with_headers"])
+        saved = (cookies / "sbs.txt").read_text(encoding="utf-8")
+        self.assertIn("auth.refresh-token\trtNEW", saved)
+        self.assertNotIn("rt123", saved)
 
 
     def test_sbs_live_guide_and_resolver(self):
@@ -4780,6 +4844,31 @@ class AuditFixTests(TempHome):
         self.assertEqual(seen["content"], '{"title": "T"}')
         self.assertNotIn("https://x/page", seen["cmd"])
         self.assertFalse(seen["info"].exists())
+
+    def test_ytdlp_synthetic_needs_testing_info_is_not_reused(self):
+        from fta import engines as eng
+        out = Path(self.tmp.name)
+
+        class P:
+            stdout = iter([])
+            returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        seen = {}
+        def fake_run(cmd, **kw):
+            seen["cmd"] = list(cmd)
+            return P()
+        info = json.dumps({"url": "data:application/x-mpegurl;base64,AA",
+                           "formats": [{"format_id": "upgrade",
+                                        "__needs_testing": True}]})
+        with mock.patch.object(eng, "ytdlp_path", return_value="yt-dlp"), \
+                mock.patch.object(eng, "find_tool", return_value=None), \
+                mock.patch.object(eng, "_run", side_effect=fake_run):
+            eng.ytdlp_download("https://x/page", out, info_json=info)
+        self.assertNotIn("--load-info-json", seen["cmd"])
+        self.assertIn("https://x/page", seen["cmd"])
 
     def test_subtitle_mode_is_single_source(self):
         from fta import engines as eng
@@ -11151,6 +11240,13 @@ class CatalogueAndExtrasTests(TempHome):
         self.assertEqual([s.kind for s in lp.streams if s.url.endswith("a.m3u8")], ["hls"])
         with self.assertRaises(ResolveError):
             eng.parse_lux_info({"err": "unsupported site"}, "https://site/e")
+        # Lux's universal extractor can report the HTML page itself as a
+        # downloadable part; that must never become a fake MP4 stream.
+        html_lux = [{"type": "text/html", "url": "https://site/page",
+                     "streams": {"default": {"parts": [
+                         {"url": "https://site/page", "ext": "html"}]}}}]
+        lp_html = eng.parse_lux_info(html_lux, "https://site/page")
+        self.assertEqual(lp_html.streams, [])
 
         cookie = Path(self.tmp.name) / "cookies.txt"
         cookie.write_text("# Netscape HTTP Cookie File\n"

@@ -631,7 +631,27 @@ def ytdlp_download(url: str, outdir: Path, name: str = "%(title)s.%(ext)s",
     if cancel_event is not None and cancel_event.is_set():
         raise DownloadCanceled("download canceled")
     info_file = None
-    if info_json:
+    reuse_info = bool(info_json)
+    if reuse_info:
+        # Some extractors (notably 10 Play) mark a synthetic best format as
+        # __needs_testing / a data: playlist that yt-dlp only resolves during
+        # a fresh extraction. Feeding that cached JSON back via
+        # --load-info-json selects it blindly and produces an empty download.
+        try:
+            cached = json.loads(info_json)
+            selected = str((cached or {}).get("url") or "") if isinstance(cached, dict) else ""
+            needs_testing = bool(isinstance(cached, dict)
+                                 and cached.get("__needs_testing"))
+            if isinstance(cached, dict):
+                for f in cached.get("formats") or []:
+                    if isinstance(f, dict) and f.get("__needs_testing"):
+                        needs_testing = True
+                        break
+            if selected.lower().startswith("data:") or needs_testing:
+                reuse_info = False
+        except (ValueError, TypeError):
+            pass
+    if reuse_info:
         # reuse the resolve step's extractor output instead of extracting again
         try:
             fd, info_file = tempfile.mkstemp(prefix="fta-", suffix=".info.json",
@@ -867,8 +887,19 @@ def parse_lux_info(data, page_url: str = "") -> MediaPlan:
             u = str(first.get("url") or "")
             if not u:
                 continue
-            ext = str(st.get("ext") or first.get("ext") or "").lower()
+            ext = str(st.get("ext") or first.get("ext") or "").lower().lstrip(".")
             low = u.lower()
+            # Lux's universal extractor sometimes reports the webpage itself
+            # as a downloadable stream (ext html). Never accept that as media.
+            if page_url and u.rstrip("/") == str(page_url).rstrip("/"):
+                continue
+            if ext in ("html", "htm", "php", "json", "txt", "xml"):
+                continue
+            if not (ext in ("m3u8", "mpd", "mp4", "m4v", "webm", "mkv", "flv",
+                            "ts", "m4s", "mp3", "m4a", "aac", "mov")
+                    or any(tok in low for tok in (".m3u8", ".mpd", ".mp4", ".webm",
+                                                  ".mkv", ".m4s", ".ts?"))):
+                continue
             kind = "hls" if ("m3u8" in low or ext == "m3u8") else (
                 "dash" if ("mpd" in low or ext == "mpd") else "mp4")
             headers = {"Referer": page_url} if page_url else {}

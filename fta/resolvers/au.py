@@ -532,8 +532,56 @@ def _sbs_auth_key(page_text=""):
     return ""
 
 
+def _sbs_store_refresh_token(value: str, set_cookie: str = "") -> None:
+    """Persist a rotated SBS refresh cookie so the next refresh still works.
+
+    SBS issues a fresh auth.refresh-token on every refresh and invalidates the
+    old one; keeping only the original imported cookie breaks downloads (and
+    any probe) after the first token exchange.
+    """
+    value = str(value or "").strip()
+    if not value:
+        return
+    expires = "0"
+    m = re.search(r"Expires=([^;]+)", set_cookie or "", re.I)
+    if m:
+        try:
+            from email.utils import parsedate_to_datetime
+            expires = str(int(parsedate_to_datetime(m.group(1)).timestamp()))
+        except Exception:
+            expires = "0"
+    cookies = config.config_dir() / "cookies"
+    cookies.mkdir(parents=True, exist_ok=True)
+    path = cookies / "sbs-ondemand.txt"
+    if not path.is_file() and (cookies / "sbs.txt").is_file():
+        path = cookies / "sbs.txt"
+    lines = []
+    if path.is_file():
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+    line = ".sbs.com.au\tTRUE\t/\tTRUE\t%s\tauth.refresh-token\t%s" % (expires, value)
+    kept, replaced = [], False
+    for old in lines:
+        chk = old[10:].strip() if old.startswith("#HttpOnly_") else old.strip()
+        parts = chk.split("\t")
+        if len(parts) >= 7 and parts[5] == "auth.refresh-token":
+            if not replaced:
+                kept.append(line)
+                replaced = True
+            continue
+        kept.append(old)
+    if not replaced:
+        if not kept:
+            kept = ["# Netscape HTTP Cookie File"]
+        kept.append(line)
+    config.atomic_write_text(path, "\n".join(kept) + "\n")
+
+
 def _sbs_access_token(page_text=""):
-    """Exchange the saved SBS refresh cookie for an access token."""
+    """Exchange the saved SBS refresh cookie for an access token, persisting
+    the rotated refresh cookie SBS sends back."""
     refresh = _sbs_cookie("auth.refresh-token")
     if not refresh:
         return ""
@@ -545,10 +593,16 @@ def _sbs_access_token(page_text=""):
     if key:
         headers["x-api-key"] = key
     try:
-        raw = net.fetch_json(
-            "https://auth.sbs.com.au/refresh", data=json.dumps({"deviceName": "Chrome - Linux"}),
-            headers=headers, timeout=20)
-        return (raw or {}).get("accessToken") or ""
+        _final, _status, raw, resp_headers = net.request_bytes(
+            "https://auth.sbs.com.au/refresh",
+            data=json.dumps({"deviceName": "Chrome - Linux"}),
+            headers=headers, timeout=20, allow_free=False, with_headers=True)
+        set_cookie = " | ".join(str(v) for k, v in (resp_headers or {}).items()
+                                if str(k).lower() == "set-cookie")
+        m = re.search(r"auth\.refresh-token=([^;\s,]+)", set_cookie)
+        if m and m.group(1) != refresh:
+            _sbs_store_refresh_token(m.group(1), set_cookie)
+        return (json.loads(raw.decode("utf-8", "replace")) or {}).get("accessToken") or ""
     except Exception:
         return ""
 
