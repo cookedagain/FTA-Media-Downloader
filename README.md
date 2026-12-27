@@ -466,10 +466,10 @@ resolvers are registered in `fta/resolvers/__init__.py`.
 
 ## Releases
 
-The current release, `FTA-v1.1.5.zip`, has SHA-256
-`012d348d5b116169ed05c9d14218442aa506c37e47b853267e1a05880d0d71f9`.
-VirusTotal: 0 of 65 security vendors flagged it as malicious (8 do not
-support archives, 1 failed to process the zip) — [scan report](https://www.virustotal.com/gui/file/012d348d5b116169ed05c9d14218442aa506c37e47b853267e1a05880d0d71f9/detection).
+The current release, `FTA-v1.1.6.zip`, has SHA-256
+`bc5c9b5b00b03770b43c1a07442c2ef752f8e9826c3e25cb19ba37b0d659dc2b`.
+VirusTotal: 0 of 66 security vendors flagged it as malicious (8 were unable
+to process the file type) — [scan report](https://www.virustotal.com/gui/file/bc5c9b5b00b03770b43c1a07442c2ef752f8e9826c3e25cb19ba37b0d659dc2b/detection).
 
 `python tools/make_release.py` builds `logs/rel<version digits>/FTA-v<version>.zip`
 and `SHA256SUMS.txt` from an explicit file list (`CORE_FILES` plus

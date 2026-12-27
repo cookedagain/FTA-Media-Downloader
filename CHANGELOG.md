@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.6 - 2026-12-27
 
 - **10 Play downloads**: fixed cached yt-dlp info selecting the synthetic
   `upgrade-attempt-1080p` `data:` playlist, which produced an empty download;
