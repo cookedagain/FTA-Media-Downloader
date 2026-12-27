@@ -23,6 +23,9 @@ IVIEW_VIDEO_LINK_RX = re.compile(r"/video/([A-Za-z0-9]+)")
 IVIEW_EP_TITLE_RX = re.compile(r'<title>([^<|]+?)(?:\s*:\s*(?:ABC iview|Watch[^<]*))?</title>', re.I)
 IVIEW_HLS_RX = re.compile(r'https://iview-vod-hls\.akamaized\.net/[^\s"\'<>\\]+?/hls/(?:v3/)?(\d+)\.m3u8')
 IVIEW_MPD_RX = re.compile(r'https://iview-vod\.akamaized\.net/[^\s"\'<>\\]+?/mpegdash-drm-free/(\d+)\.mpd')
+IVIEW_META_RX = re.compile(
+    r'"id":"([A-Za-z0-9]+)","key":"[^"]*","title":"((?:[^"\\]|\\.)*)",'
+    r'"subtitle":"((?:[^"\\]|\\.)*)"')
 
 SEVEN_SHOW_RX = re.compile(r"7plus\.com\.au/([a-z0-9][a-z0-9-]*)/?(?:\?|$)", re.I)
 SEVEN_NOT_SHOWS = {"live", "shows", "movies", "sport", "news", "search", "account", "login",
@@ -99,18 +102,34 @@ def iview(url, log=None):
     return iview_show(url, log)
 
 
+def _iview_titles(text):
+    """{video_id: episode/subtitle} from iView's embedded page data."""
+    plain = (text or "").replace('\\"', '"').replace("\\/", "/")
+    out = {}
+    for m in IVIEW_META_RX.finditer(plain):
+        vid = m.group(1)
+        title = html.unescape(m.group(2).replace('\\"', '"')).strip()
+        subtitle = html.unescape(m.group(3).replace('\\"', '"')).strip()
+        label = "%s - %s" % (title, subtitle) if title and subtitle and subtitle != title else (subtitle or title)
+        if label and vid not in out:
+            out[vid] = label
+    return out
+
+
 def iview_show(url, log=None):
     try:
         text = net.fetch_text(url, timeout=30)
     except Exception as e:
         raise ResolveError("couldn't read the iView show page: %s" % e)
+    titles = _iview_titles(text)
     ids = []
     for m in IVIEW_VIDEO_LINK_RX.finditer(text.replace("\\/", "/")):
         v = m.group(1)
         if v not in ids:
             ids.append(v)
     if ids:
-        eps = [{"title": v, "url": "https://iview.abc.net.au/video/" + v} for v in ids]
+        eps = [{"title": titles.get(v) or v,
+                "url": "https://iview.abc.net.au/video/" + v} for v in ids]
         return _episodes_plan("abc-iview", "ABC iView", _title_of(text, "ABC iView"), url, eps, log)
     # series pages list season links instead
     slug_m = re.search(r"/show/([a-z0-9-]+)", url)

@@ -15,6 +15,9 @@
   `config/sessions/10play.json`, refreshes them when needed and uses 10 Play's
   playback/DAI APIs for member-gated episodes. Other services keep the same
   cookie-import flow.
+- **ABC iView / previews**: show pages now use the episode titles embedded in
+  iView's data instead of raw video IDs; Netflix/Apple/Stan preview titles
+  strip the leading "Watch " and Apple's trailing " - Show".
 - **Tests**: made a history-filter test independent of the current date.
 
 ## 1.1.5 - 2026-12-26

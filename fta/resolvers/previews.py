@@ -77,9 +77,13 @@ def clean_title(raw: str, stan: bool = False) -> str:
     s = re.sub(r"\s+[\u2013-]\s+Apple[\s\u00a0]TV.*$", "", s)
     s = re.sub(r"\s*\|\s*Netflix.*$", "", s)
     s = re.sub(r"\s*\|.*$", "", s)
+    # Live og:title values often lead with "Watch " (Netflix, Apple, Stan);
+    # strip it for every preview service, not just Stan.
+    s = re.sub(r"^(?:Watch|Stream)\s+", "", s, flags=re.I)
     if stan:
-        s = re.sub(r"^(?:Watch|Stream)\s+", "", s)
         s = re.sub(r"\s+(?:TV Show|TV Series|Online|Movie|Movies)$", "", s, flags=re.I)
+    else:
+        s = re.sub(r"\s+-\s+(?:TV\s+)?(?:Show|Series|Movie)$", "", s, flags=re.I)
     return s.replace("\u00a0", " ").strip()
 
 

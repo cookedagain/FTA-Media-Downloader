@@ -466,6 +466,14 @@ class PreviewTests(TempHome):
         for raw, want in cases.items():
             self.assertEqual(previews.clean_title(raw, stan=True), want)
 
+    def test_live_og_titles_strip_watch_prefix(self):
+        self.assertEqual(previews.clean_title(
+            "Watch Stranger Things | Netflix Official Site"), "Stranger Things")
+        self.assertEqual(previews.clean_title(
+            "Watch Silo - Show - Apple TV"), "Silo")
+        self.assertEqual(previews.clean_title(
+            "NCIS - Watch on Paramount+ Australia"), "NCIS")
+
     def test_stan_no_trailer(self):
         with MockNet({"stan.com.au": '<meta property="og:title" content="Watch Alex Rider | Stan" />'}):
             with self.assertRaises(ResolveError):
@@ -1207,6 +1215,21 @@ class AustraliaTests(TempHome):
         self.assertEqual([e["url"] for e in plan.extra["episodes"]],
                          ["https://iview.abc.net.au/video/DO2563H001S00",
                           "https://iview.abc.net.au/video/DO2563H002S00"])
+
+    def test_iview_show_uses_embedded_episode_titles(self):
+        from fta.resolvers import au
+        page = ('<meta property="og:title" content="Call The Midwife: Christmas Special (2025)" />'
+                '<script>self.__next_f.push([1,"{\\"id\\":\\"ZW5251A001S00\\",'
+                '\\"key\\":\\"item-329218-series-329218-1-item-ZW5251A001S00\\",'
+                '\\"title\\":\\"Call The Midwife: Christmas Special (2025)\\",'
+                '\\"subtitle\\":\\"Episode 1\\"}"])</script>'
+                '<a href="/video/ZW5251A001S00">Watch</a>')
+        plan = self._run(lambda: au.iview("https://iview.abc.net.au/show/call-the-midwife-christmas-special-2025"),
+                         {"iview.abc.net.au": page})
+        self.assertEqual(plan.extra["episodes"][0]["title"],
+                         "Call The Midwife: Christmas Special (2025) - Episode 1")
+        self.assertEqual(plan.extra["episodes"][0]["url"],
+                         "https://iview.abc.net.au/video/ZW5251A001S00")
 
     def test_sevenplus_show_expands(self):
         from fta.resolvers import au
