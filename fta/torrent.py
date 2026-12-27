@@ -115,6 +115,37 @@ if os.name == "nt":
     _user32 = ctypes.windll.user32
     _kernel32 = ctypes.windll.kernel32
     _EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    # Explicit signatures keep HWND/HANDLE values pointer-sized on 64-bit.
+    _user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    _user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+    _user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    _user32.IsWindowVisible.restype = ctypes.c_bool
+    _user32.EnumWindows.argtypes = [_EnumWindowsProc, ctypes.c_void_p]
+    _user32.EnumWindows.restype = ctypes.c_bool
+    _user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _user32.ShowWindow.restype = ctypes.c_bool
+    _user32.GetForegroundWindow.restype = ctypes.c_void_p
+    _user32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+    _user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    _user32.SetActiveWindow.argtypes = [ctypes.c_void_p]
+    _user32.SetActiveWindow.restype = ctypes.c_void_p
+    _user32.SetFocus.argtypes = [ctypes.c_void_p]
+    _user32.SetFocus.restype = ctypes.c_void_p
+    _user32.AttachThreadInput.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_bool]
+    _user32.AllowSetForegroundWindow.argtypes = [ctypes.c_ulong]
+    _user32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_uint, ctypes.c_size_t]
+    _kernel32.GetCurrentThreadId.restype = ctypes.c_ulong
+    _kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+    _kernel32.OpenProcess.restype = ctypes.c_void_p
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+    _kernel32.QueryFullProcessImageNameW.restype = ctypes.c_bool
+    _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _kernel32.CloseHandle.restype = ctypes.c_bool
 else:
     _user32 = None
     _kernel32 = None
@@ -162,27 +193,34 @@ def _process_image(pid: int) -> str:
 
 
 def _find_window(titles, pids=()):
-    """Find a visible top-level window matching client title fragments/pids."""
+    """Find a top-level window matching client title fragments/pids.
+
+    Visible windows win; a hidden/tray window is still accepted so FTA can
+    restore it. Splash windows are skipped.
+    """
     if os.name != "nt" or _user32 is None:
         return 0
-    found = []
+    visible, hidden = [], []
 
     def cb(hwnd, _lparam):
         try:
-            if not _user32.IsWindowVisible(hwnd):
-                return True
-            title = _window_title(hwnd).lower()
+            title = _window_title(hwnd)
             if not title:
+                return True
+            low = title.lower()
+            if "splash" in low:
                 return True
             pid = _window_pid(hwnd)
             exe = _process_image(pid).lower()
-            for term in titles:
-                if term and (term in title or term in exe):
-                    found.append((hwnd, _window_title(hwnd)))
+            hit = any(term and (term in low or term in exe) for term in titles)
+            if not hit and pid and pid in pids:
+                hit = True
+            if hit:
+                rec = (hwnd, title)
+                if _user32.IsWindowVisible(hwnd):
+                    visible.append(rec)
                     return False
-            if pid and pid in pids:
-                found.append((hwnd, _window_title(hwnd)))
-                return False
+                hidden.append(rec)
         except Exception:
             pass
         return True
@@ -191,7 +229,7 @@ def _find_window(titles, pids=()):
         _user32.EnumWindows(_EnumWindowsProc(cb), 0)
     except Exception:
         pass
-    return found[0] if found else (0, "")
+    return visible[0] if visible else (hidden[0] if hidden else (0, ""))
 
 
 def _force_foreground(hwnd) -> None:
@@ -239,6 +277,8 @@ def _send_ctrl_n(hwnd) -> bool:
             pass
         _force_foreground(hwnd)
         time.sleep(0.35)
+        if _user32.GetForegroundWindow() != hwnd:
+            return False
         VK_CONTROL, VK_N = 0x11, 0x4E
         SC_CTRL, SC_N = 0x1D, 0x31
         KEYUP = 2

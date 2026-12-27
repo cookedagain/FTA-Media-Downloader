@@ -1846,39 +1846,54 @@ class FtaApp:
 
     def _open_client_torrent_window(self, path):
         from tkinter import messagebox
+        import threading
         try:
             self.root.clipboard_clear()
             self.root.clipboard_append(str(path))
         except Exception:
             pass
+        configured = str(config.settings().get("torrent_client") or "")
         try:
             from .. import torrent as torrent_mod
-            res = torrent_mod.open_create_torrent_window(
-                path,
-                configured=str(config.settings().get("torrent_client") or ""),
-                log=self.log)
         except Exception as ex:
-            res = {"ok": False, "error": str(ex)}
-        if res.get("ok"):
-            msg = res.get("message") or "opened torrent client"
-            try:
-                self.status_lbl.configure(text=msg)
-            except Exception:
-                pass
-            try:
-                self.log.info(msg)
-            except Exception:
-                pass
-            return True
+            messagebox.showwarning("Torrent client", str(ex), parent=self.root)
+            return False
         try:
-            self.status_lbl.configure(text="couldn't open torrent client")
+            self.status_lbl.configure(text="opening torrent client...")
         except Exception:
             pass
-        messagebox.showwarning(
-            "Torrent client",
-            res.get("error") or "Couldn't open the torrent client.",
-            parent=self.root)
-        return False
+
+        def runner():
+            try:
+                res = torrent_mod.open_create_torrent_window(
+                    path, configured=configured, log=self.log)
+            except Exception as ex:
+                res = {"ok": False, "error": str(ex)}
+            self._ui_call(lambda: report(res))
+
+        def report(res):
+            if res.get("ok"):
+                msg = res.get("message") or "opened torrent client"
+                try:
+                    self.status_lbl.configure(text=msg)
+                except Exception:
+                    pass
+                try:
+                    self.log.info(msg)
+                except Exception:
+                    pass
+                return
+            try:
+                self.status_lbl.configure(text="couldn't open torrent client")
+            except Exception:
+                pass
+            messagebox.showwarning(
+                "Torrent client",
+                res.get("error") or "Couldn't open the torrent client.",
+                parent=self.root)
+
+        threading.Thread(target=runner, name="fta-torrent-client", daemon=True).start()
+        return True
 
     def on_lib_export(self):
         from tkinter import messagebox
