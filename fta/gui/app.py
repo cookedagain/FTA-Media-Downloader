@@ -557,6 +557,7 @@ class FtaApp:
         self._lmenu.add_command(label="Play in default player", command=self._lib_play)
         self._lmenu.add_command(label="Show in folder", command=self.on_open_lib_item)
         self._lmenu.add_command(label="Open folder", command=self._lib_open_folder)
+        self._lmenu.add_command(label="Create .torrent...", command=self._lib_create_torrent)
         self._lmenu.add_command(label="Copy source link", command=self._lib_copy_url)
         self._lmenu.add_separator()
         self._lmenu.add_command(label="Export history list...", command=self.on_lib_export)
@@ -1833,6 +1834,17 @@ class FtaApp:
             except OSError:
                 pass
 
+    def _lib_create_torrent(self):
+        sel = self.lib.selection()
+        rec = self._lib_rows.get(sel[0]) if sel else None
+        files = [f for f in ((rec or {}).get("files") or []) if Path(f).is_file()]
+        if not files:
+            self.status_lbl.configure(
+                text="select a library file first to create a .torrent")
+            return
+        from . import dialogs
+        dialogs.torrent_dialog(self.root, files[0])
+
     def on_lib_export(self):
         from tkinter import messagebox
         from .. import library
@@ -1999,6 +2011,7 @@ class FtaApp:
             if kind == "done" and item.status == "done":
                 self._fill_library()
                 self._notify_done()
+                self._offer_torrent_prompt(item)
             if status == "error":
                 self._show_error_item(item)
             elif kind == "done" and item.status == "done" and \
@@ -2038,6 +2051,54 @@ class FtaApp:
                         "Download finished",
                         "FTA finished downloading. Double-click the tray icon "
                         "to open the library.")
+            except Exception:
+                pass
+
+    def _offer_torrent_prompt(self, item):
+        if getattr(self, "smoke", False) or getattr(self, "_quitting", False):
+            return
+        if not bool(config.settings().get("torrent_prompt", True)):
+            return
+        files = []
+        for f in getattr(item, "files", None) or []:
+            try:
+                p = Path(str(f))
+                if p.is_file() and p.stat().st_size > 0:
+                    files.append(str(p))
+            except OSError:
+                pass
+        if not files:
+            return
+        pending = getattr(self, "_torrent_pending", None)
+        if pending is None:
+            pending = []
+            self._torrent_pending = pending
+        pending.append(files[0])
+        self._open_next_torrent_prompt()
+
+    def _open_next_torrent_prompt(self):
+        if getattr(self, "_torrent_dialog_open", False) or getattr(self, "_quitting", False):
+            return
+        pending = getattr(self, "_torrent_pending", None) or []
+        if not pending:
+            return
+        path = pending.pop(0)
+        self._torrent_dialog_open = True
+
+        def closed():
+            self._torrent_dialog_open = False
+            try:
+                self.root.after(60, self._open_next_torrent_prompt)
+            except Exception:
+                pass
+
+        try:
+            from . import dialogs
+            dialogs.torrent_dialog(self.root, path, on_closed=closed)
+        except Exception as ex:
+            self._torrent_dialog_open = False
+            try:
+                self.log.warn("Couldn't open the .torrent dialog: %s" % ex)
             except Exception:
                 pass
 

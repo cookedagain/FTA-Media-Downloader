@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Create .torrent after downloads**: after a successful download FTA offers a
+  Create .torrent dialog (local `.torrent` generation with optional trackers,
+  comment and private flag). It never uploads, seeds, or opens ports. Toggle it
+  in Settings (`torrent_prompt`), or use Library context menu > Create
+  .torrent... for any existing file.
+
 ## 1.1.6 - 2026-12-27
 
 - **10 Play downloads**: fixed cached yt-dlp info selecting the synthetic

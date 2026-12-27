@@ -642,6 +642,9 @@ def _simple_settings_dialog(root, on_saved=None):
     size_var = tk.BooleanVar(value=bool(cfg.get("size_estimates", True)))
     ttk.Checkbutton(sec_opt, text="Estimate sizes before downloading",
                     variable=size_var).pack(anchor="w", pady=2)
+    torrent_var = tk.BooleanVar(value=bool(cfg.get("torrent_prompt", True)))
+    ttk.Checkbutton(sec_opt, text="Ask to create a .torrent after downloads",
+                    variable=torrent_var).pack(anchor="w", pady=2)
     beta_var = tk.BooleanVar(value=bool(cfg.get("beta_updates", False)))
     ttk.Checkbutton(sec_opt, text="Get beta updates",
                     variable=beta_var).pack(anchor="w", pady=2)
@@ -702,6 +705,7 @@ def _simple_settings_dialog(root, on_saved=None):
         start_var.set(bool(d.get("start_minimized", False)))
         tray_var.set(bool(d.get("tray_mode", False)))
         size_var.set(bool(d.get("size_estimates", True)))
+        torrent_var.set(bool(d.get("torrent_prompt", True)))
         beta_var.set(bool(d.get("beta_updates", False)))
         extras_var.set(bool(d.get("use_extras", True)))
         wd_var.set(_when_done_shown(d.get("when_done"), sleep_word))
@@ -719,6 +723,7 @@ def _simple_settings_dialog(root, on_saved=None):
             "start_minimized": bool(start_var.get()),
             "tray_mode": bool(tray_var.get()),
             "size_estimates": bool(size_var.get()),
+            "torrent_prompt": bool(torrent_var.get()),
             "beta_updates": bool(beta_var.get()),
             "use_extras": bool(extras_var.get()),
             "when_done": _when_done_stored(wd_var.get(), sleep_word),
@@ -1134,6 +1139,7 @@ def settings_dialog(root, on_saved=None, simple=None):
         ("check_updates", "Check GitHub once a day for a newer FTA release (offers one-click install)"),
         ("beta_updates", "Get beta updates: also offer GitHub pre-releases when checking for an update"),
         ("size_estimates", "Estimate each queued download's size before downloading (a quick lookup, nothing downloaded)"),
+        ("torrent_prompt", "Ask to create a .torrent after each successful download (local file only; no uploading or seeding)"),
         ("tools_autoupdate", "Weekly background update check for helper tools (ffmpeg, N_m3u8DL-RE)"),
         ("use_extras", "Use optional extra tools when installed (Streamlink, Lux, aria2c, Deno fallbacks)"),
     ]
@@ -1782,6 +1788,144 @@ def dvr_dialog(root, url_provider=None, queue=None):
     ttk.Button(btns, text="Cancel selected", command=cancel_sel).pack(side="left", padx=(8, 0))
     ttk.Button(btns, text="Remove selected", command=remove_sel).pack(side="left", padx=(8, 0))
     ttk.Label(btns, text="due recordings start automatically", style="Muted.TLabel").pack(side="right")
+
+
+def torrent_dialog(root, path, on_created=None, on_closed=None):
+    """Create a local .torrent file for one downloaded file or folder."""
+    from .. import torrent as torrent_mod
+    from ..sizes import size_text
+    src = Path(path)
+    win = tk.Toplevel(root)
+    win.title("Create .torrent")
+    win.geometry("680x580")
+    win.configure(bg=theme.col("bg"))
+    win.transient(root)
+    state = {"closed": False}
+
+    def close():
+        if state["closed"]:
+            return
+        state["closed"] = True
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        if on_closed:
+            try:
+                on_closed()
+            except Exception:
+                pass
+
+    win.protocol("WM_DELETE_WINDOW", close)
+    bind_escape(win, close)
+    frm = ttk.Frame(win, padding=12)
+    frm.pack(fill="both", expand=True)
+
+    ttk.Label(frm, text="Create a .torrent file", style="Head.TLabel").pack(anchor="w")
+    ttk.Label(
+        frm,
+        text="Only share content you own or have permission to distribute. "
+             "FTA creates a local .torrent file only - it does not upload, seed, "
+             "open ports, or contact trackers.",
+        style="Muted.TLabel", justify="left", wraplength=620).pack(anchor="w", pady=(4, 10))
+
+    try:
+        if src.is_dir():
+            size = sum(p.stat().st_size for p in src.rglob("*") if p.is_file())
+            kind = "Folder"
+        else:
+            size = src.stat().st_size
+            kind = "File"
+        source_text = "%s: %s (%s)" % (kind, src.name, size_text(size))
+    except OSError as ex:
+        source_text = "Source: %s (%s)" % (src, ex)
+    ttk.Label(frm, text=source_text, wraplength=620).pack(anchor="w")
+
+    out_row = ttk.Frame(frm)
+    out_row.pack(fill="x", pady=(10, 0))
+    ttk.Label(out_row, text="Save as").pack(side="left")
+    out_var = tk.StringVar(value=str(torrent_mod.default_torrent_path(src)))
+    out_entry = ttk.Entry(out_row, textvariable=out_var)
+    out_entry.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+    def browse():
+        current = Path(out_var.get().strip() or torrent_mod.default_torrent_path(src))
+        picked = filedialog.asksaveasfilename(
+            title="Save .torrent as", defaultextension=".torrent",
+            initialdir=str(current.parent), initialfile=current.name,
+            filetypes=[("Torrent files", "*.torrent"), ("All files", "*.*")],
+            parent=win)
+        if picked:
+            out_var.set(picked)
+
+    ttk.Button(out_row, text="Browse...", command=browse).pack(side="left", padx=(6, 0))
+
+    ttk.Label(frm, text="Trackers (optional; one URL per line; leave blank for DHT/PEX)").pack(
+        anchor="w", pady=(12, 0))
+    trackers = tk.Text(frm, height=4, wrap="word", **theme.text_kw(),
+                       relief="flat", font=("Consolas", 9), padx=4, pady=3)
+    trackers.pack(fill="x", pady=(4, 0))
+
+    comment_row = ttk.Frame(frm)
+    comment_row.pack(fill="x", pady=(10, 0))
+    ttk.Label(comment_row, text="Comment").pack(side="left")
+    comment_var = tk.StringVar()
+    ttk.Entry(comment_row, textvariable=comment_var).pack(
+        side="left", fill="x", expand=True, padx=(6, 0))
+
+    priv_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(frm, text="Private torrent (disable DHT and peer exchange)",
+                    variable=priv_var).pack(anchor="w", pady=(8, 0))
+
+    status = ttk.Label(frm, text="", style="Muted.TLabel", wraplength=620)
+    status.pack(anchor="w", pady=(10, 0))
+
+    def create():
+        out = out_var.get().strip()
+        if not out:
+            messagebox.showwarning("Create .torrent", "Choose a filename for the .torrent file.",
+                                   parent=win)
+            return
+        text = trackers.get("1.0", "end").strip()
+        try:
+            torrent_mod.parse_trackers(text)
+        except ValueError as ex:
+            messagebox.showerror("Create .torrent", str(ex), parent=win)
+            return
+        btn_create.state(["disabled"])
+        status.configure(text="Hashing file(s) and creating .torrent...")
+
+        def done(ok, res):
+            if not ok:
+                btn_create.state(["!disabled"])
+                status.configure(text="Couldn't create .torrent")
+                messagebox.showerror("Create .torrent",
+                                     "Couldn't create the torrent:\n%s" % str(res)[:500],
+                                     parent=win)
+                return
+            status.configure(text="Created: %s" % res.get("path", out))
+            if on_created:
+                try:
+                    on_created(res)
+                except Exception:
+                    pass
+            messagebox.showinfo(
+                "FTA",
+                "Created torrent:\n%s\n\nInfo hash: %s" % (
+                    res.get("path", out), res.get("info_hash", "")),
+                parent=win)
+            close()
+
+        _run_bg(win, lambda: torrent_mod.create_torrent(
+            src, output=out, trackers=text, comment=comment_var.get(),
+            private=bool(priv_var.get())), done)
+
+    btns = ttk.Frame(frm)
+    btns.pack(fill="x", pady=(14, 0))
+    btn_create = ttk.Button(btns, text="Create .torrent", style="Accent.TButton",
+                            command=create)
+    btn_create.pack(side="left")
+    ttk.Button(btns, text="Cancel", command=close).pack(side="right")
 
 
 def discover_dialog(root, query="", region="", queue=None):

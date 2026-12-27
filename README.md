@@ -229,6 +229,11 @@ window unless noted.
   (e.g. `Show/Season 01/Show S01E02 - Title.mp4`).
 - **Library tools**: verify hashes, repair missing/corrupt files (corrupt
   copies kept as `.corrupt`), organize into folders, remove duplicate copies.
+- **Create .torrent**: after a successful download FTA offers a Create
+  .torrent dialog (or right-click a library item > Create .torrent...). It
+  writes a standard local `.torrent` file with optional trackers, comment and
+  private flag; FTA does not upload, seed or open ports. Toggle the prompt in
+  Settings (`torrent_prompt`).
 - **Archive mode**: also saves the source page as `<file>.source.html` with a
   size and SHA-256 in the sidecar.
 - **Internet Archive** search, native archive.org item downloads, and Wayback

@@ -47,6 +47,7 @@ resolvers/previews.py
 sizes.py
 subscriptions.py
 tenplay_auth.py
+torrent.py
 tray.py
 updater.py
 versioning.py

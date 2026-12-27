@@ -129,6 +129,7 @@ DEFAULTS = {
     "layout": "{}",                 # remembered window/table layout (JSON object)
     "when_done": "Nothing",         # when the queue finishes: Nothing | Sleep | Shut down
     "size_estimates": True,         # estimate each queued row's size (nothing downloaded)
+    "torrent_prompt": True,         # offer a Create .torrent prompt after downloads
     "tools_autoupdate": True,       # weekly background check for newer helper tools
     "ytdlp_extractor_args": "",     # extra --extractor-args entries (;-separated)
     "ytdlp_impersonate": "",        # --impersonate CLIENT[:OS] (needs curl_cffi)
@@ -228,8 +229,8 @@ def _normalize_settings(out: dict) -> dict:
         out["layout"] = DEFAULTS["layout"]
     if out.get("when_done") not in WHEN_DONE_CHOICES:
         out["when_done"] = DEFAULTS["when_done"]
-    for key in ("beta_updates", "running_beta", "size_estimates", "tools_autoupdate",
-                "use_extras"):
+    for key in ("beta_updates", "running_beta", "size_estimates", "torrent_prompt",
+                "tools_autoupdate", "use_extras"):
         if not isinstance(out.get(key), bool):
             out[key] = DEFAULTS[key]
     if not isinstance(out.get("skipped_version"), str):
