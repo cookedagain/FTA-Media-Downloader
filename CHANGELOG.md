@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.7 - 2026-12-27
 
 - **Create torrent after downloads**: after a successful download FTA asks
   whether you would like it as a torrent; answering Yes opens your installed
